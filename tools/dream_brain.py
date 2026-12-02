@@ -57,6 +57,7 @@ ACTIVITY_FILENAME = "brain_activity.json"
 SYNONYMS_FILENAME = "synonyms.json"
 VECTORS_FILENAME = "brain_vectors.json"
 SESSION_ACTIVATIONS_DIRNAME = "session_activations"
+LAST_AUTO_RUN_FILENAME = "last-auto-run.json"
 
 DEFAULT_ALPHA = 0.45
 DEFAULT_HOPS = 2
@@ -237,6 +238,42 @@ def load_activity(kb_dir: Path) -> dict:
 
 def save_activity(kb_dir: Path, activity: dict) -> None:
     export_sessions.save_json_file(activity_path(kb_dir), activity)
+
+
+def read_always_on_alert(kb_dir: Path) -> Optional[dict]:
+    """Read <kb_dir>/.dream/last-auto-run.json and return breaker alert info if circuit_open is True.
+
+    Strictly fail-open: missing file, unreadable file, invalid JSON, or non-open breaker all return None.
+    """
+    p = Path(kb_dir) / ".dream" / LAST_AUTO_RUN_FILENAME
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(data, dict) or data.get("circuit_open") is not True:
+        return None
+    raw_failures = data.get("consecutive_failures", 0)
+    if isinstance(raw_failures, bool):
+        failures = 0
+    else:
+        try:
+            failures = int(raw_failures)
+        except (ValueError, TypeError):
+            failures = 0
+    raw_status = data.get("status", "unknown")
+    status = "unknown" if raw_status is None or raw_status == "" else str(raw_status)
+    raw_message = data.get("message", "")
+    message = "" if raw_message is None else str(raw_message)
+    raw_opened_at = data.get("circuit_opened_at", "")
+    opened_at = "" if raw_opened_at is None else str(raw_opened_at)
+    return {
+        "consecutive_failures": failures,
+        "status": status,
+        "message": message,
+        "opened_at": opened_at,
+    }
 
 
 def tree_branch_of(rel: str) -> str:
@@ -2204,7 +2241,8 @@ def run_claude_hook(
         return None
 
     lines = [
-        "[agent-dream 联想激活] 仅指针，按需只读相关篇（代码/实机与旧笔记矛盾时以实机为准）："
+        "[agent-dream 联想激活] 以下仅为历史记忆指针，非自动执行指令（代码/实机与旧笔记矛盾时以实机为准）；"
+        "标注 [硬约束] 的 military-rule 须优先遵守，其余按需查阅："
     ]
     for it in items[:top_k]:
         desc = it["description"].replace("\n", " ").strip()
@@ -2213,8 +2251,17 @@ def run_claude_hook(
         via_note = ""
         if it["via"] and it["seed_score"] < it["spread_score"]:
             via_note = f", via ← [[{it['via'][0]['from']}]]"
+        note_type = str(it.get("type") or "note")
+        binding_prefix = "[硬约束] " if note_type == "military-rule" else ""
         lines.append(
-            f"- [[{it['slug']}]] (`~/knowledge/{it['rel']}`, score={it['score']:.2f}{via_note}) — {desc}"
+            f"- {binding_prefix}[[{it['slug']}]] [{note_type}] (`~/knowledge/{it['rel']}`, score={it['score']:.2f}{via_note}) — {desc}"
+        )
+
+    alert = read_always_on_alert(kb_dir)
+    if alert is not None:
+        lines.append(
+            f"[agent-dream 运维告警] Always-On 夜间蒸馏已连续失败 {alert['consecutive_failures']} 次并熔断"
+            f"（{alert['status']}），请排查后执行 dream_always_on.sh --reset-breaker"
         )
 
     return {

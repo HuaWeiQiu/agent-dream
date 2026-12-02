@@ -5,7 +5,10 @@
 #   dream_gate.sh check              → 输出 RUN/SKIP + 待蒸馏队列数量(rc=0)
 #   dream_gate.sh pending            → 列出 .dream/pending.json 中待蒸馏 transcript
 #   dream_gate.sh export             → 导出多源增量会话到 .dream/transcripts/ 并记入 pending.json
-#   dream_gate.sh mark-done [file..] → 标记指定文件(或全部)蒸馏完成;队列清空时推进 last_run
+#   dream_gate.sh mark-done [file..]         → 标记指定文件(或全部)蒸馏完成;队列清空时推进 last_run
+#   dream_gate.sh history [--limit N]        → 查看最近蒸馏快照历史
+#   dream_gate.sh undo [--run-id ID] [--force] → 回滚指定(或最近)一次蒸馏快照
+#   dream_gate.sh salvage [list|dismiss|restore ...] → 管理治理闸门抢救出的高价值内容块
 # 环境变量:
 #   KB_DIR              知识库根目录(默认 ~/knowledge,兼容回退 ~/Documents/Alma/knowledge)
 #   MIN_HOURS           最小间隔小时数(默认 20)
@@ -53,6 +56,14 @@ if [ "$CMD" = "mark-done" ]; then
     exec python3 "$SCRIPT_DIR/export_sessions.py" --kb-dir "$KB_DIR" --complete "$@"
   else
     exec python3 "$SCRIPT_DIR/export_sessions.py" --kb-dir "$KB_DIR" --complete
+  fi
+fi
+
+if [ "$CMD" = "history" ] || [ "$CMD" = "undo" ] || [ "$CMD" = "salvage" ]; then
+  if [ "$#" -gt 0 ]; then
+    exec python3 "$SCRIPT_DIR/dream_governance.py" --kb-dir "$KB_DIR" "$CMD" "$@"
+  else
+    exec python3 "$SCRIPT_DIR/dream_governance.py" --kb-dir "$KB_DIR" "$CMD"
   fi
 fi
 
@@ -177,7 +188,7 @@ PY
   fi
   ;;
 *)
-  echo "未知命令: $CMD (支持: check | pending | export | mark-done [file..])" >&2
+  echo "未知命令: $CMD (支持: check | pending | export | mark-done [file..] | history | undo | salvage)" >&2
   exit 2
   ;;
 esac

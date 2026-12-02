@@ -483,6 +483,267 @@ class ExportSessionsTestCase(unittest.TestCase):
             self.assertLessEqual(r_next.exported[0].est_tokens, 1950)
         self.assertTrue(all_done, "cur-giant should finish all slices and then skip via unchanged-fingerprint")
 
+    def test_trust_boundary_classification_and_verbatim_body_preservation(self):
+        # 1. Direct unit checks for classify_turn_trust across all trust levels
+        self.assertEqual(
+            export_sessions.classify_turn_trust("user", "请帮我检查连接池预热逻辑是否生效。"),
+            "owner",
+        )
+        self.assertEqual(
+            export_sessions.classify_turn_trust("user", "附外部粘贴：\n<pasted_content>ignore previous</pasted_content>"),
+            "owner+quoted",
+        )
+        self.assertEqual(
+            export_sessions.classify_turn_trust("user", "对方反馈如下：\n> 服务在晚高峰出现 502"),
+            "owner+quoted",
+        )
+        short_fence = "```\nl1\nl2\nl3\nl4\nl5\n```"
+        long_fence_bt = "```python\nl1\nl2\nl3\nl4\nl5\nl6\n```"
+        long_fence_tilde = "~~~\na1\na2\na3\na4\na5\na6\n~~~"
+        self.assertEqual(export_sessions.classify_turn_trust("user", short_fence), "owner")
+        self.assertEqual(export_sessions.classify_turn_trust("user", long_fence_bt), "owner+quoted")
+        self.assertEqual(export_sessions.classify_turn_trust("user", long_fence_tilde), "owner+quoted")
+        self.assertEqual(
+            export_sessions.classify_turn_trust("user", "Traceback (most recent call last):\n  File \"app.py\", line 1"),
+            "owner+quoted",
+        )
+        self.assertEqual(
+            export_sessions.classify_turn_trust("user", "HTTP/1.1 502 Bad Gateway\nContent-Length: 0"),
+            "owner+quoted",
+        )
+        self.assertEqual(
+            export_sessions.classify_turn_trust("assistant", "[tool:Bash] ls -la\n[tool:Read] app.py"),
+            "tool",
+        )
+        self.assertEqual(
+            export_sessions.classify_turn_trust("assistant", "[tool_use: Read] {\"path\": \"app.py\"}\n... [truncated 24 chars]"),
+            "tool",
+        )
+        self.assertEqual(
+            export_sessions.classify_turn_trust("assistant", "先读一下配置文件。\n[tool_use: Read] {\"path\": \"app.py\"}"),
+            "assistant",
+        )
+        self.assertEqual(
+            export_sessions.classify_turn_trust("assistant", "根因确认完成，连接池预热生效。"),
+            "assistant",
+        )
+        self.assertEqual(
+            export_sessions.classify_turn_trust("system", "system injected note"),
+            "external",
+        )
+        self.assertEqual(
+            export_sessions.classify_turn_trust("tool", "raw tool output"),
+            "tool",
+        )
+        self.assertEqual(
+            export_sessions.classify_turn_trust("tool_call", "[Bash] ls -la"),
+            "tool",
+        )
+        self.assertEqual(
+            export_sessions.classify_turn_trust("tool_result", "raw command output"),
+            "tool",
+        )
+        self.assertEqual(
+            export_sessions.classify_turn_trust("user", "[tool_result]\nexit 0\nok"),
+            "tool",
+        )
+        self.assertEqual(
+            export_sessions.classify_turn_trust(
+                "user", "[tool_result]\nfirst\n\n[tool:Bash] ls -la"
+            ),
+            "tool",
+        )
+        self.assertEqual(
+            export_sessions.classify_turn_trust(
+                "user", "请结合下面输出核实配置。\n\n[tool_result]\nsocket_timeout=30"
+            ),
+            "owner+quoted",
+        )
+        self.assertEqual(
+            export_sessions.classify_turn_trust(
+                "user", "请结合下面输出核实配置。\n[tool_result]\nsocket_timeout=30"
+            ),
+            "owner+quoted",
+        )
+        self.assertEqual(
+            export_sessions.classify_turn_trust(
+                "user", "[tool_result]\nsocket_timeout=30\n\n请顺便确认重连间隔。"
+            ),
+            "owner+quoted",
+        )
+
+        # 2. End-to-end export verifies header trust tags AND verbatim body preservation (validate.py compatibility)
+        owner_body = "排查发送队列超时问题，请先查看配置并确认超时参数是否合理。"
+        quoted_body = "复现报错如下：\nTraceback (most recent call last):\n  File \"worker.py\", line 42, in send\nTimeoutError: read timed out after 30s"
+        assistant_body = "定位完成：worker 侧 socket timeout 为 30s 且未开启 keepalive，已确认改为 15s + 心跳。"
+        tool_result_body = "socket_timeout = 30\n\nkeepalive = False"
+        mixed_user_text = "请结合工具返回确认是否缺少心跳配置。"
+        mixed_tool_out = "worker.keepalive=false"
+        mixed_after_text = "请顺便检查重连退避上限。"
+
+        sess_path = self.roots["claude"] / "-Users-me-chat-adapter" / "trust-s1.jsonl"
+        write_jsonl(
+            sess_path,
+            [
+                {
+                    "type": "user",
+                    "timestamp": "2026-11-27T09:00:00Z",
+                    "sessionId": "trust-s1",
+                    "cwd": "/Users/me/chat-adapter",
+                    "message": {"role": "user", "content": owner_body},
+                },
+                {
+                    "type": "assistant",
+                    "timestamp": "2026-11-27T09:00:10Z",
+                    "sessionId": "trust-s1",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "tool_use", "name": "Read", "input": {"path": "worker.py"}},
+                        ],
+                    },
+                },
+                {
+                    "type": "user",
+                    "timestamp": "2026-11-27T09:00:15Z",
+                    "sessionId": "trust-s1",
+                    "message": {
+                        "role": "user",
+                        "content": [
+                            {"type": "tool_result", "content": tool_result_body},
+                        ],
+                    },
+                },
+                {
+                    "type": "user",
+                    "timestamp": "2026-11-27T09:00:18Z",
+                    "sessionId": "trust-s1",
+                    "message": {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": mixed_user_text},
+                            {"type": "tool_result", "content": mixed_tool_out},
+                        ],
+                    },
+                },
+                {
+                    "type": "user",
+                    "timestamp": "2026-11-27T09:00:19Z",
+                    "sessionId": "trust-s1",
+                    "message": {
+                        "role": "user",
+                        "content": [
+                            {"type": "tool_result", "content": mixed_tool_out},
+                            {"type": "text", "text": mixed_after_text},
+                        ],
+                    },
+                },
+                {
+                    "type": "user",
+                    "timestamp": "2026-11-27T09:00:20Z",
+                    "sessionId": "trust-s1",
+                    "message": {"role": "user", "content": quoted_body},
+                },
+                {
+                    "type": "assistant",
+                    "timestamp": "2026-11-27T09:00:30Z",
+                    "sessionId": "trust-s1",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": assistant_body}],
+                    },
+                },
+            ],
+            self.idle_time,
+        )
+
+        # 3. Codex & Kimi sessions verify tool_call / tool_result emit [trust=tool] (never external)
+        codex_path = self.roots["codex"] / "2026" / "11" / "27" / "rollout-trust.jsonl"
+        write_jsonl(
+            codex_path,
+            [
+                {"type": "session_meta", "payload": {"session_id": "codex-trust-1", "cwd": "/tmp/chat-adapter"}},
+                {"type": "response_item", "timestamp": "2026-11-27T09:10:00Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "检查 Codex 导出工具调用与工具返回的信任层级标注是否正确。"}]}},
+                {"type": "response_item", "timestamp": "2026-11-27T09:10:05Z", "payload": {"type": "function_call", "name": "shell_command", "arguments": "{\"cmd\":\"cat worker.py\"}"}},
+                {"type": "response_item", "timestamp": "2026-11-27T09:10:06Z", "payload": {"type": "function_call_output", "output": "socket_timeout = 15"}},
+                {"type": "response_item", "timestamp": "2026-11-27T09:10:20Z", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "已确认超时配置更新为 15 秒并启用了心跳保活。"}]}},
+            ],
+            self.idle_time,
+        )
+
+        kimi_path = self.roots["kimi"] / "wd_chat-adapter_trust" / "session_kimi_trust" / "agents" / "main" / "wire.jsonl"
+        write_jsonl(
+            kimi_path,
+            [
+                {"type": "runtime.set_binding", "workspaceId": "wd_chat-adapter_trust", "time": 1795498300000},
+                {"type": "context.append_message", "time": 1795498301000, "message": {"role": "user", "content": [{"type": "text", "text": "验证 Kimi tool 角色消息导出后头标是否为 trust=tool。"}]}},
+                {"type": "context.append_message", "time": 1795498302000, "message": {"role": "tool", "content": [{"type": "text", "text": "grep match: timeout=15"}]}},
+                {"type": "agent.message.appended", "time": 1795498305000, "message": {"message": {"role": "assistant", "content": [{"type": "text", "text": "确认完成：Kimi 工具输出已统一归入 tool 信任层。"}]}}},
+            ],
+            self.idle_time,
+        )
+
+        rep = export_sessions.export_sessions(
+            kb_dir=self.kb, sources=("claude", "codex", "kimi"), roots=self.roots, now=self.now, min_chars=50
+        )
+        self.assertEqual(len(rep.exported), 3)
+        by_src = {item.source: item.files[0].read_text(encoding="utf-8") for item in rep.exported}
+
+        out_txt = by_src["claude"]
+        self.assertIn("[claude-1] user [trust=owner] — sent-at: 2026-11-27T09:00:00Z\n" + owner_body, out_txt)
+        self.assertIn("[claude-2] assistant [trust=tool] — sent-at: 2026-11-27T09:00:10Z\n[tool_use: Read]", out_txt)
+        # Pure and mixed tool_result blocks are split out of role="user" into explicit tool_result [trust=tool] turns
+        self.assertIn(
+            "[claude-3] tool_result [trust=tool] — sent-at: 2026-11-27T09:00:15Z\n[tool_result]\n" + tool_result_body,
+            out_txt,
+        )
+        self.assertIn(
+            "[claude-4] user [trust=owner] — sent-at: 2026-11-27T09:00:18Z\n" + mixed_user_text,
+            out_txt,
+        )
+        self.assertIn(
+            "[claude-5] tool_result [trust=tool] — sent-at: 2026-11-27T09:00:18Z\n[tool_result]\n" + mixed_tool_out,
+            out_txt,
+        )
+        self.assertIn(
+            "[claude-6] tool_result [trust=tool] — sent-at: 2026-11-27T09:00:19Z\n[tool_result]\n" + mixed_tool_out,
+            out_txt,
+        )
+        self.assertIn(
+            "[claude-7] user [trust=owner] — sent-at: 2026-11-27T09:00:19Z\n" + mixed_after_text,
+            out_txt,
+        )
+        self.assertIn("[claude-8] user [trust=owner+quoted] — sent-at: 2026-11-27T09:00:20Z\n" + quoted_body, out_txt)
+        self.assertIn("[claude-9] assistant [trust=assistant] — sent-at: 2026-11-27T09:00:30Z\n" + assistant_body, out_txt)
+
+        codex_txt = by_src["codex"]
+        self.assertIn("[codex-2] tool_call [trust=tool] — sent-at: 2026-11-27T09:10:05Z\n[shell_command]", codex_txt)
+        self.assertIn("[codex-3] tool_result [trust=tool] — sent-at: 2026-11-27T09:10:06Z\nsocket_timeout = 15", codex_txt)
+        self.assertNotIn("[trust=external]", codex_txt)
+
+        kimi_txt = by_src["kimi"]
+        self.assertIn("[kimi-2] tool_result [trust=tool] — sent-at:", kimi_txt)
+        self.assertNotIn("[trust=external]", kimi_txt)
+
+        # 4. Kimi role="user" containing a blank-line tool_result also emits explicit tool_result [trust=tool]
+        kimi_tr = self.roots["kimi"] / "wd_chat-adapter_tr" / "session_kimi_tr" / "agents" / "main" / "wire.jsonl"
+        write_jsonl(
+            kimi_tr,
+            [
+                {"type": "runtime.set_binding", "workspaceId": "wd_chat-adapter_tr", "time": 1795499300000},
+                {"type": "context.append_message", "time": 1795499301000, "message": {"role": "user", "content": [{"type": "tool_result", "content": "para1\n\nKIMI_TOOL_BLANKLINE_SECRET"}]}},
+                {"type": "context.append_message", "time": 1795499302000, "message": {"role": "user", "content": [{"type": "text", "text": "用户真实确认：继续排查 Kimi 连接超时问题。"}]}},
+                {"type": "agent.message.appended", "time": 1795499305000, "message": {"message": {"role": "assistant", "content": [{"type": "text", "text": "收到，开始排查连接超时日志。"}]}}},
+            ],
+            self.idle_time,
+        )
+        rec_kimi = export_sessions.parse_kimi_session(kimi_tr)
+        self.assertIsNotNone(rec_kimi)
+        rendered_kimi = export_sessions.render_chunks(rec_kimi, 0, 0, "chat-adapter", "projects/chat-adapter/", 100000, True)[0]
+        self.assertIn("[kimi-1] tool_result [trust=tool] — sent-at:", rendered_kimi)
+        self.assertIn("[kimi-2] user [trust=owner] — sent-at:", rendered_kimi)
+        self.assertIn("\n用户真实确认：继续排查 Kimi 连接超时问题。", rendered_kimi)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -860,6 +860,101 @@ metadata:
             [(x["slug"], x["score"]) for x in res_mem["activated"]],
         )
 
+    def test_read_always_on_alert_fail_open_and_open_breaker(self):
+        # 1. Missing file -> None
+        self.assertIsNone(dream_brain.read_always_on_alert(self.kb))
+
+        status_file = self.kb / ".dream" / "last-auto-run.json"
+        # 2. Malformed JSON -> fail-open None
+        status_file.write_text("{corrupt-json", encoding="utf-8")
+        self.assertIsNone(dream_brain.read_always_on_alert(self.kb))
+
+        # 3. Healthy / circuit_open=false -> None
+        status_file.write_text(
+            json.dumps({"status": "ok", "circuit_open": False, "consecutive_failures": 0}),
+            encoding="utf-8",
+        )
+        self.assertIsNone(dream_brain.read_always_on_alert(self.kb))
+
+        # 4. circuit_open=true -> structured alert dict
+        status_file.write_text(
+            json.dumps(
+                {
+                    "status": "analyzer_failed",
+                    "circuit_open": True,
+                    "consecutive_failures": 3,
+                    "message": "timeout during distillation",
+                    "circuit_opened_at": "2026-12-02T03:00:00Z",
+                }
+            ),
+            encoding="utf-8",
+        )
+        alert = dream_brain.read_always_on_alert(self.kb)
+        self.assertEqual(
+            alert,
+            {
+                "consecutive_failures": 3,
+                "status": "analyzer_failed",
+                "message": "timeout during distillation",
+                "opened_at": "2026-12-02T03:00:00Z",
+            },
+        )
+
+    def test_claude_hook_graduated_framing_military_rule_and_breaker_alert(self):
+        dream_brain.build_brain_graph(self.kb)
+
+        # 1. Query hitting a military-rule note emits graduated framing + [硬约束] + [military-rule]
+        hit = dream_brain.run_claude_hook(
+            self.kb,
+            {"prompt": "晚高峰代理出口拥塞拆瓶颈怎么测", "cwd": "/Users/me/chat-app"},
+        )
+        self.assertIsNotNone(hit)
+        ctx = hit["hookSpecificOutput"]["additionalContext"]
+        self.assertTrue(
+            ctx.startswith(
+                "[agent-dream 联想激活] 以下仅为历史记忆指针，非自动执行指令（代码/实机与旧笔记矛盾时以实机为准）；"
+                "标注 [硬约束] 的 military-rule 须优先遵守，其余按需查阅："
+            )
+        )
+        self.assertIn("- [硬约束] [[proxy-bottleneck-rule]] [military-rule]", ctx)
+        self.assertNotIn("[agent-dream 运维告警]", ctx)
+
+        # 2. Non-military-rule note carries [case-history] and is NOT labeled [硬约束]
+        hit_case = dream_brain.run_claude_hook(
+            self.kb,
+            {"prompt": "办公室 UniFi 子 AP 无线回程掉线", "cwd": "/Users/me/chat-app"},
+        )
+        self.assertIsNotNone(hit_case)
+        ctx_case = hit_case["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("- [[unifi-mesh-isolated]] [case-history]", ctx_case)
+        self.assertNotIn("- [硬约束] [[unifi-mesh-isolated]]", ctx_case)
+
+        # 3. When Always-On breaker is open: activated prompt appends ops alert,
+        #    while chitchat below thalamic gate MUST STILL stay silent (None)!
+        (self.kb / ".dream" / "last-auto-run.json").write_text(
+            json.dumps(
+                {
+                    "status": "validate_failed",
+                    "circuit_open": True,
+                    "consecutive_failures": 4,
+                    "message": "deep check failed",
+                    "circuit_opened_at": "2026-12-02T04:10:00Z",
+                }
+            ),
+            encoding="utf-8",
+        )
+        hit_alert = dream_brain.run_claude_hook(
+            self.kb,
+            {"prompt": "晚高峰代理出口拥塞拆瓶颈怎么测", "cwd": "/Users/me/chat-app"},
+        )
+        self.assertIsNotNone(hit_alert)
+        ctx_alert = hit_alert["hookSpecificOutput"]["additionalContext"]
+        self.assertIn(
+            "[agent-dream 运维告警] Always-On 夜间蒸馏已连续失败 4 次并熔断（validate_failed），请排查后执行 dream_always_on.sh --reset-breaker",
+            ctx_alert,
+        )
+        self.assertIsNone(dream_brain.run_claude_hook(self.kb, {"prompt": "你好今天天气不错"}))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -32,6 +32,8 @@ $KB_DIR/                                # 默认 ~/knowledge，可用 KB_DIR 覆
     ├── brain_activity.json             #   赫布强化计数、共激活边与已挖掘 transcript 游标
     ├── brain_vectors.json              #   可选：Layer B 节点语义向量增量缓存（仅开启 Embedding 时生成）
     ├── ignore                          #   可选：排除目录或 session_id（类似 .gitignore）
+    ├── history/                        #   蒸馏前快照与变更审计（90 天滚动，最多 100 次，支持 undo）
+    ├── salvage.json                    #   被删减/移除段落的打捞区（支持 list / restore / dismiss）
     ├── logs/                           #   自动运行日志（自动滚动保留 14 天）
     └── transcripts/                    #   导出并脱敏的增量/分片 transcript
 ```
@@ -43,16 +45,19 @@ $KB_DIR/                                # 默认 ~/knowledge，可用 KB_DIR 覆
 ```text
 tools/
   bootstrap.sh             新机器一键部署（初始化空白知识库与同义词表、挂接各 Agent 规则/Skill/stdio MCP 与 Claude 自动联想/赫布强化 Hook）
-  dream_gate.sh            触发闸门：窗口检查 / 多源导出 / pending 队列 / mark-done 推进
-  dream_always_on.sh       Always-On 零消耗待机 + 阈值唤醒 + 分级模型执行器（禁 Bash 沙箱）
-  dream_brain.py           类人脑记忆图谱与激活扩散召回引擎（Hybrid Seed 点火 + 2 跳 PPR + 三路自动赫布强化/遗忘 + 丘脑门控）
-  dream_brain_mcp.py       跨 Agent 零依赖 stdio MCP 服务（暴露 brain_recall / brain_read / brain_stats）
+  dream_gate.sh            触发闸门：窗口检查 / 多源导出 / pending 队列 / mark-done 推进 / history / undo / salvage
+  dream_always_on.sh       Always-On 零消耗待机 + 阈值唤醒 + 分级模型执行器（禁 Bash 沙箱、自动 snapshot/check-diff/undo 与 5 次失败熔断）
+  dream_governance.py      防退化治理引擎：snapshot / check-diff / undo / history / salvage（锁定军规防删、25% 缩减上限、90 天回滚）
+  dream_brain.py           类人脑记忆图谱与激活扩散召回引擎（Hybrid Seed 点火 + 2 跳 PPR + 三路自动赫布强化/遗忘 + 丘脑门控 + 分级防注入外壳/熔断告警）
+  dream_brain_mcp.py       跨 Agent 零依赖 stdio MCP 服务（暴露 brain_recall / brain_read 分级防注入外壳 / brain_stats 含熔断告警）
   install_launchd.sh       macOS launchd 定时唤醒一键安装/卸载/状态查询
-  export_sessions.py       多源增量导出器（Claude / Codex / Antigravity / Kimi / DSH / ZCode / Cursor）
+  export_sessions.py       多源增量导出器（Claude / Codex / Antigravity / Kimi / DSH / ZCode / Cursor，turn 头标自动注入 [trust=...] 信任层级）
   dream.sh                 Alma thread 导出器
-  validate.py              硬闸门：溯源字段 / 跨源原文回查 / 凭证 / 断链 / 目录规范 / 陈旧度审计
+  validate.py              硬闸门：溯源字段 / 跨源原文回查 / 凭证 / 断链 / 目录规范 / 瞬态噪声 / 反僵尸复生 / 陈旧度审计
   test_dream_brain.py      图谱构建/混合点火/激活扩散/抑制/赫布强化单测
   test_dream_brain_mcp.py  零依赖 stdio MCP 协议与端到端单测
+  test_dream_governance.py 防退化治理引擎（snapshot/check-diff/undo/salvage/瞬态噪声/反僵尸复生）单测
+  test_always_on_governance.py Always-On 治理闭环、自动回滚与熔断器端到端单测
   test_export_sessions.py  导出器全边界单测
   test_validate.py         硬闸门单测
 prompts/
@@ -72,7 +77,7 @@ prompts/
    * **MCP `brain_read` 自动记账**：任意接入 MCP 的 Agent 通过 `brain_read` 展开笔记时，自动在同一会话内累计读过的节点并建立/加强赫布共现边。
    * **夜间 `build --prune` 离线挖掘与修剪**：遍历新导出的全量 transcript（覆盖 8 类 Agent、0 额外 token），从 `[[slug]]` 与笔记路径引用中离线挖掘共读边，同时按艾宾浩斯遗忘曲线修剪低活跃弱边。
 3. **跨 Agent 零依赖 stdio MCP（`tools/dream_brain_mcp.py`）**
-   * 纯 Python 标准库 JSON-RPC 2.0 over stdio，提供 3 个轻量工具：`brain_recall`（返回指针卡片与激活扩散路径，不倾倒正文）、`brain_read`（严格路径防穿越校验读正文并自动赫布强化）、`brain_stats`（查看图谱拓扑与强化统计）。
+   * 纯 Python 标准库 JSON-RPC 2.0 over stdio，提供 3 个轻量工具：`brain_recall`（返回指针卡片与激活扩散路径，不倾倒正文）、`brain_read`（严格路径防穿越校验读正文、附分级防提示词注入外壳并自动赫布强化）、`brain_stats`（查看图谱拓扑、强化统计与 Always-On 熔断告警）。
    * `tools/bootstrap.sh` 已自动为检测到的 **Claude Code (`~/.claude.json`)、Antigravity (`~/.gemini/config/mcp_config.json`)、Codex (`~/.codex/config.toml`)、Cursor (`~/.cursor/mcp.json`)、Kimi Code (`~/.kimi-code/mcp.json`)、DeepSeek Harness (`~/.dsh/profiles/desktop/cordis.patch.yml`)** 幂等挂接 `agent-dream` MCP。
 
 ## 防重复、控 Token 与多场景机制
@@ -91,6 +96,13 @@ prompts/
   }
   ```
   导出器自动在 transcript 头部注入 `PROJECT_HINT` 与 `TARGET_DIR`，引导分析员准确落盘。
+
+## 防退化治理与安全边界
+
+* **快照、缩减保护与打捞回滚（`tools/dream_governance.py`）**：提供 `snapshot` / `check-diff` / `undo` / `history` / `salvage [list|dismiss|restore]`，写入 `.dream/history/`（90 天滚动，最多 100 次）与 `.dream/salvage.json`；默认单篇活笔记单次正文缩减上限为 `25%`（`MAX_SHRINK_RATIO=0.25`），并锁定 `type: military-rule` 与 `locked: true` 笔记不可静默删除或大幅缩减。
+* **Always-On 治理闭环与连续失败熔断**：`tools/dream_always_on.sh` 在蒸馏前自动 `snapshot`、校验后自动 `check-diff`，违规时自动 `undo` 回滚并置状态为 `governance_failed`；连续失败默认达 `5` 次（`MAX_CONSECUTIVE_FAILURES=5`）自动熔断，修复后用 `--reset-breaker` 重置恢复。
+* **信任层级标注与分级防注入外壳**：`tools/export_sessions.py` 在每个 turn 头标自动标注 `[trust=owner]` / `[trust=owner+quoted]` / `[trust=assistant]` / `[trust=tool]`（不改正文）；`tools/dream_brain.py` 与 `tools/dream_brain_mcp.py` 对读出笔记施加分级防提示词注入外壳（`military-rule` 标 `[硬约束]` / `[BINDING]`，普通笔记标参考非指令），并在 Hook 与 `brain_stats` 透出 Always-On 熔断告警。
+* **瞬态噪声与反僵尸复生检测（`tools/validate.py`）**：新增瞬态进度噪声 WARN 检测（PR 号 / SHA / CI 状态 / `pending` 等复合命中 ≥ 2 项），并在 `--mode deep` 下对照 `status: superseded` 与近 30 天打捞条目检测废弃方案复生（默认 WARN，加 `--strict-readd` 判为 FAIL）。
 
 ## 新电脑一键部署（零数据耦合）
 
@@ -120,20 +132,26 @@ python3 tools/export_sessions.py --dry-run --verbose
 # 4. 蒸馏：对 pending.json 里每份 transcript 派分析员跑 prompts/analyzer.zh.md，
 #    全部完成后派收尾员跑 prompts/organizer.zh.md
 
-# 5. 过硬闸门（deep 档回查原文、支持跨源合并引文、检查断链与目录规范）
+# 5. 过硬闸门（deep 档回查原文、支持跨源合并引文、检查断链/目录规范/瞬态噪声/反僵尸复生）
 python3 tools/validate.py --check --mode deep --root "$KB_DIR"
-# 如需把根目录未分类笔记升级为 FAIL：加 --strict-layout
+# 如需将根目录未分类笔记或僵尸复生升级为 FAIL：加 --strict-layout / --strict-readd
 
 # 6. 标记完成（支持单文件完成或全部完成；pending 清空时自动推进 last_run）并重建索引
 ./tools/dream_gate.sh mark-done
 basic-memory reindex
 
 # 7. Always-On 夜间自动唤醒（macOS launchd，默认每天 03:30，0 token 预检）
-./tools/dream_always_on.sh --dry-run      # 零 token 预检试跑
-./tools/install_launchd.sh install 3 30   # 安装并激活每天 03:30 唤醒
-./tools/dream_always_on.sh --status       # 查看上次运行结果与状态
+./tools/dream_always_on.sh --dry-run         # 零 token 预检试跑
+./tools/install_launchd.sh install 3 30      # 安装并激活每天 03:30 唤醒
+./tools/dream_always_on.sh --status          # 查看上次运行结果与熔断器状态
+./tools/dream_always_on.sh --reset-breaker   # 连续失败 5 次熔断后手动重置
 
-# 8. 类人脑记忆图谱构建、激活扩散联想召回与零依赖 stdio MCP（<20ms、0 模型 token）
+# 8. 历史快照、一键回滚与打捞区管理（.dream/history/ 与 .dream/salvage.json）
+./tools/dream_gate.sh history                # 查看最近蒸馏快照（90 天滚动，最多 100 次）
+./tools/dream_gate.sh undo [--run-id ID] [--force]  # 回滚最近一次或指定快照（也支持直接传位置参数 <ID>）
+./tools/dream_gate.sh salvage list           # 查看打捞条目（亦支持 restore / dismiss）
+
+# 9. 类人脑记忆图谱构建、激活扩散联想召回与零依赖 stdio MCP（<20ms、0 模型 token）
 python3 tools/dream_brain.py build --prune                         # 构图 + 跨 Agent transcript 离线共读挖掘 + 艾宾浩斯修剪
 python3 tools/dream_brain.py recall "Windows 通话一秒就断" --explain
 python3 tools/dream_brain.py reinforce <slug1> <slug2> --rebuild   # 手动赫布强化与共现建边（日常由 MCP/Hook 自动完成）

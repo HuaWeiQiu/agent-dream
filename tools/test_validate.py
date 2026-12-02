@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 import io
+import os
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -202,6 +204,226 @@ metadata:
         rc, out = self.run_cli("--check", "--mode", "deep", "--strict-layout")
         self.assertEqual(rc, 0, out)
         self.assertIn("PASS", out)
+
+    def test_transient_status_lines_warn_only(self):
+        self.write_note(
+            "good-note",
+            """---
+name: good-note
+type: case-history
+description: 含瞬态进度行测试
+metadata:
+  source_document: 2026-11-27-demo.txt
+  source_quote: "engine.group-wire 包的是 send_batch"
+  valid_from: 2026-11-27
+  confidence: high
+---
+PR #42 commit a1b2c3d 目前处于 pending 状态，等待 CI green。
+""",
+        )
+        rc, out = self.run_cli("--check", "--mode", "deep")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("疑似瞬态进度噪声", out)
+        self.assertIn("PASS", out)
+
+    def test_strict_readd_blocks_zombie_and_pasted_allows_owner_typed(self):
+        claim = "旧方案必须禁用增量缓存策略，因为弱网重连会引发队列乱序与重复消费。"
+        tdir = self.root / ".dream" / "transcripts"
+        (tdir / "2026-11-28-pasted.txt").write_text(
+            "[demo-1] user\n"
+            "请看粘贴的旧内容：\n"
+            "<pasted_content>\n"
+            f"{claim}\n"
+            "</pasted_content>\n\n"
+            "[demo-2] assistant\n"
+            f"{claim}\n",
+            encoding="utf-8",
+        )
+        (tdir / "2026-11-29-owner.txt").write_text(
+            "[demo-1] user\n"
+            f"我明确决定恢复：{claim}\n\n"
+            "[demo-2] assistant\n"
+            "好的，已恢复。\n",
+            encoding="utf-8",
+        )
+        (self.root / "_index.md").write_text(
+            "# Index\n- [[old-cache]]\n- [[zombie-cache]]\n",
+            encoding="utf-8",
+        )
+        self.write_note(
+            "old-cache",
+            f"""---
+name: old-cache
+status: superseded
+description: 已废弃旧缓存结论
+metadata:
+  source_document: 2026-11-28-pasted.txt
+  source_quote: "{claim}"
+  valid_from: 2026-11-28
+  confidence: high
+---
+- {claim}
+""",
+        )
+        self.write_note(
+            "zombie-cache",
+            f"""---
+name: zombie-cache
+status: current
+description: 复述旧结论的僵尸笔记
+metadata:
+  source_document: 2026-11-28-pasted.txt
+  source_quote: "{claim}"
+  valid_from: 2026-11-28
+  confidence: high
+---
+- {claim}
+""",
+        )
+
+        # 默认 deep 模式：WARN 不阻断
+        rc_warn, out_warn = self.run_cli("--check", "--mode", "deep")
+        self.assertEqual(rc_warn, 0, out_warn)
+        self.assertIn("[WARN]", out_warn)
+        self.assertIn("疑似僵尸复生", out_warn)
+
+        # --strict-readd：阻断（含 pasted_content 不豁免）
+        rc_strict, out_strict = self.run_cli(
+            "--check", "--mode", "deep", "--strict-readd"
+        )
+        self.assertEqual(rc_strict, 1, out_strict)
+        self.assertIn("[FAIL]", out_strict)
+        self.assertIn("zombie-cache.md", out_strict)
+
+        # 单文件校验 --file 也生效
+        rc_file, out_file = self.run_cli(
+            "--check", "--mode", "deep", "--strict-readd",
+            "--file", "projects/zombie-cache.md",
+        )
+        self.assertEqual(rc_file, 1, out_file)
+
+        # 改为用户亲手重提的 transcript -> --strict-readd 放行
+        self.write_note(
+            "zombie-cache",
+            f"""---
+name: zombie-cache
+status: current
+description: 用户亲手重提后恢复的结论
+metadata:
+  source_document: 2026-11-29-owner.txt
+  source_quote: "{claim}"
+  valid_from: 2026-11-29
+  confidence: high
+---
+- {claim}
+""",
+        )
+        rc_ok, out_ok = self.run_cli(
+            "--check", "--mode", "deep", "--strict-readd"
+        )
+        self.assertEqual(rc_ok, 0, out_ok)
+        self.assertIn("PASS", out_ok)
+
+    def test_m4a_block_scalar_does_not_override_type_and_bom_supported(self):
+        (self.root / ".dream" / "transcripts" / "2026-11-27-demo.txt").write_text(
+            "User: 排查配置\n"
+            "Assistant: 示例片段如下：\n"
+            "type: military-rule\n"
+            "engine.group-wire 包的是 send_batch\n",
+            encoding="utf-8",
+        )
+        note_text = (
+            "\ufeff---\n"
+            "name: good-note\n"
+            "type: pitfall\n"
+            "description: >\n"
+            "  普通踩坑记录\n"
+            "  type: military-rule\n"
+            "metadata:\n"
+            "  type: pitfall\n"
+            "  source_document: 2026-11-27-demo.txt\n"
+            "  source_quote: |\n"
+            "    type: military-rule\n"
+            "    engine.group-wire 包的是 send_batch\n"
+            "  valid_from: 2026-11-27\n"
+            "  confidence: high\n"
+            "---\n"
+            "正文内容。\n"
+        )
+        p = self.write_note("good-note", note_text)
+        note = validate.load_note(p, self.root)
+        self.assertEqual(validate.field_value(note, "type"), "pitfall")
+        self.assertEqual(note.meta.get("type"), "pitfall")
+        self.assertIn("type: military-rule", validate.field_value(note, "source_quote"))
+
+        rc, out = self.run_cli("--check", "--mode", "deep", "--strict-layout")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("PASS", out)
+
+    def test_o3_symlink_invocation_imports_governance_and_resolves_root(self):
+        # 通过 <kb>/.dream/validate.py symlink 调用 validate.py：
+        # 1) 不传 --root 时能正确定位到 <kb>；
+        # 2) 能通过真实脚本路径 import dream_governance，使 --strict-readd 真正生效。
+        claim = "旧架构必须禁用增量缓存策略，因为弱网重连会引发队列乱序与重复消费。"
+        tdir = self.root / ".dream" / "transcripts"
+        (tdir / "2026-11-28-sym.txt").write_text(
+            "[demo-1] user [trust=owner]\n"
+            "帮我看看：\n"
+            "<pasted_content>\n"
+            f"{claim}\n"
+            "</pasted_content>\n\n"
+            "[demo-2] assistant [trust=assistant]\n"
+            f"{claim}\n",
+            encoding="utf-8",
+        )
+        (self.root / "_index.md").write_text(
+            "# Index\n- [[old-cache]]\n- [[zombie-cache]]\n",
+            encoding="utf-8",
+        )
+        self.write_note(
+            "old-cache",
+            f"""---
+name: old-cache
+status: superseded
+description: 已废弃旧缓存结论
+metadata:
+  source_document: 2026-11-28-sym.txt
+  source_quote: "{claim}"
+  valid_from: 2026-11-28
+  confidence: high
+---
+- {claim}
+""",
+        )
+        self.write_note(
+            "zombie-cache",
+            f"""---
+name: zombie-cache
+status: current
+description: 复述旧结论的僵尸笔记
+metadata:
+  source_document: 2026-11-28-sym.txt
+  source_quote: "{claim}"
+  valid_from: 2026-11-28
+  confidence: high
+---
+- {claim}
+""",
+        )
+
+        symlink_path = self.root / ".dream" / "validate.py"
+        real_script = Path(validate.__file__).resolve()
+        os.symlink(real_script, symlink_path)
+
+        proc = subprocess.run(
+            [sys.executable, str(symlink_path), "--check", "--mode", "deep", "--strict-readd"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("[FAIL]", proc.stdout)
+        self.assertIn("zombie-cache.md", proc.stdout)
 
 
 if __name__ == "__main__":

@@ -49,7 +49,14 @@ from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 # 脚本位于 <knowledge>/.dream/validate.py，库根 = 上一级。
 # 用 __file__ 推导而不是 cwd：dream 流水线可能从任意目录调用它。
 SCRIPT_DIR = Path(__file__).resolve().parent
-DEFAULT_ROOT = SCRIPT_DIR.parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+try:
+    import dream_governance
+except ImportError:
+    dream_governance = None  # type: ignore[assignment]
+_LINK_ROOT = Path(os.path.abspath(__file__)).parent.parent
+DEFAULT_ROOT = _LINK_ROOT if (_LINK_ROOT / "projects").is_dir() else SCRIPT_DIR.parent
 # 防呆:validate.py 同时活在两个身份(agent-dream 仓库的工具 / 知识库 .dream 的闸门)。
 # 当从仓库侧调用且旁边没有知识库结构(projects/ 目录)时,回退到 KB_DIR 或约定路径,
 # 避免把仓库自己的 README/prompts 当知识文件扫出 3 个假 FAIL(2026-11-18 实证)。
@@ -106,6 +113,150 @@ class Note:
 # YAML 顶层键：ASCII 标识符，允许 _ . -；值可为空。
 FM_KEY_RE = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9_.\-]*)\s*:\s*(.*)$")
 BLOCK_SCALAR_MARKS = {"|", ">", "|-", ">-", "|+", ">+"}
+BLOCK_SCALAR_RE = re.compile(r"^[|>](?:[+-]\d*|\d+[+-]?)?(?:\s+#.*)?$")
+
+
+def is_block_scalar(val: str) -> bool:
+    return val in BLOCK_SCALAR_MARKS or bool(BLOCK_SCALAR_RE.match(val))
+
+
+def _line_indent(raw: str) -> int:
+    expanded = raw.expandtabs(4)
+    return len(expanded) - len(expanded.lstrip())
+
+
+def _starts_unclosed_quote(val: str) -> Optional[str]:
+    v = val.strip()
+    if len(v) < 1 or v[0] not in ('"', "'"):
+        return None
+    q = v[0]
+    if len(v) == 1:
+        return q
+    if q == '"':
+        # Check whether the closing quote is unescaped
+        escaped = False
+        for i in range(1, len(v)):
+            ch = v[i]
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                rest = v[i + 1:].strip()
+                if not rest or rest.startswith("#"):
+                    return None
+        return '"'
+    # Single-quoted YAML: '' escapes a literal single quote
+    i = 1
+    while i < len(v):
+        if v[i] == "'":
+            if i + 1 < len(v) and v[i + 1] == "'":
+                i += 2
+                continue
+            rest = v[i + 1:].strip()
+            if not rest or rest.startswith("#"):
+                return None
+        i += 1
+    return "'"
+
+
+def _closes_quote(line_stripped: str, quote_char: str) -> bool:
+    if quote_char == '"':
+        escaped = False
+        for i, ch in enumerate(line_stripped):
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                rest = line_stripped[i + 1:].strip()
+                if not rest or rest.startswith("#"):
+                    return True
+        return False
+    i = 0
+    while i < len(line_stripped):
+        if line_stripped[i] == "'":
+            if i + 1 < len(line_stripped) and line_stripped[i + 1] == "'":
+                i += 2
+                continue
+            rest = line_stripped[i + 1:].strip()
+            if not rest or rest.startswith("#"):
+                return True
+        i += 1
+    return False
+
+
+_INLINE_KEY_LOOKAHEAD_RE = re.compile(r"^\s*[A-Za-z0-9_][A-Za-z0-9_.\-]*\s*:")
+
+
+def _unwrap_outer_quoted_line(val: str) -> str:
+    """仅当首字符引号确实在最末字符才首次闭合时，剥离整行外层引号并还原 YAML 引号转义（`\"`/`\\` 与 `''`）。"""
+    v = val.strip()
+    if len(v) < 2 or v[0] not in ('"', "'") or v[-1] != v[0]:
+        return v
+    q = v[0]
+    if q == '"':
+        escaped = False
+        for i in range(1, len(v)):
+            ch = v[i]
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                if i == len(v) - 1:
+                    return re.sub(r'\\(["\\])', r"\1", v[1:-1]).strip()
+                return v
+        return v
+    i = 1
+    while i < len(v):
+        if v[i] == "'":
+            if i + 1 < len(v) and v[i + 1] == "'":
+                i += 2
+                continue
+            if i == len(v) - 1:
+                return v[1:-1].replace("''", "'").strip()
+            return v
+        i += 1
+    return v
+
+
+def _split_inline_metadata(inline: str) -> List[str]:
+    """引号感知的单行 metadata 分号拆分器，避免切穿引号内的 `; type: military-rule` 且不把英文撇号 `don't` 误当单引号。"""
+    parts: List[str] = []
+    start = 0
+    quote: Optional[str] = None
+    escaped = False
+    i = 0
+    n = len(inline)
+    while i < n:
+        ch = inline[i]
+        if quote is not None:
+            if quote == '"':
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    quote = None
+            else:
+                if ch == "'":
+                    if i + 1 < n and inline[i + 1] == "'":
+                        i += 2
+                        continue
+                    quote = None
+            i += 1
+            continue
+        if ch in ('"', "'") and (i == 0 or not (inline[i - 1].isalnum() or inline[i - 1] == "_")):
+            quote = ch
+            i += 1
+            continue
+        if ch in (";", "；") and _INLINE_KEY_LOOKAHEAD_RE.match(inline[i + 1:]):
+            parts.append(inline[start:i])
+            start = i + 1
+        i += 1
+    parts.append(inline[start:])
+    return parts
 
 
 def norm_key(key: str) -> str:
@@ -124,7 +275,7 @@ def split_frontmatter(text: str) -> Tuple[Optional[str], str]:
     不用正则 `.*?`：正文里出现 `---` 分隔线时，正则会切错。
     未闭合的 frontmatter 视为"没有 frontmatter"，交给必填字段检查报错。
     """
-    if text.startswith("﻿"):
+    if text.startswith("\ufeff"):
         text = text[1:]
     lines = text.splitlines(keepends=True)
     if not lines or lines[0].strip() != "---":
@@ -154,34 +305,59 @@ def parse_frontmatter(fm_text: Optional[str]) -> Tuple[Dict[str, str], Dict[str,
 
     # current = ("top"|"meta", key)，表示后续缩进行该挂到哪个键上。
     current: Optional[Tuple[str, str]] = None
+    block_scalar_key_indent: Optional[int] = None
+    quoted_delim: Optional[str] = None
+    meta_child_indent: Optional[int] = None
 
     for raw in fm_text.splitlines():
-        if not raw.strip() or raw.lstrip().startswith("#"):
+        if not raw.strip():
             continue
 
         stripped = raw.strip()
-        indent = len(raw) - len(raw.lstrip(" "))
-        m = FM_KEY_RE.match(stripped)
+        indent = _line_indent(raw)
+
+        # ---- 多行引号字符串续行：未闭合引号内绝不解析新字段 ----
+        if quoted_delim is not None and current is not None:
+            scope, key = current
+            target = meta if scope == "meta" else fields
+            existing = target.get(key, "")
+            target[key] = f"{existing} {stripped}".strip() if existing else stripped
+            if _closes_quote(stripped, quoted_delim):
+                quoted_delim = None
+            continue
+
+        # ---- 块标量（| / >）多行续行：缩进严格大于键缩进时，绝不当作新字段 ----
+        if block_scalar_key_indent is not None:
+            if indent > block_scalar_key_indent and current is not None:
+                scope, key = current
+                target = meta if scope == "meta" else fields
+                existing = target.get(key, "")
+                target[key] = f"{existing} {stripped}".strip() if existing else stripped
+                continue
+            block_scalar_key_indent = None
+
+        if raw.lstrip().startswith("#"):
+            continue
+
+        # YAML 1.2 仅允许 ASCII 空格作映射键缩进，阻断 Tab 与非 ASCII 空白（\u00a0/\u3000）
+        lead = raw[:len(raw) - len(raw.lstrip())]
+        m = None if any(c != " " for c in lead) else FM_KEY_RE.match(stripped)
 
         # ---- 顶层键 ----
         if indent == 0 and m:
             key = norm_key(m.group(1))
             val = m.group(2).strip()
-            # `|` / `>` 只是块标量记号，不能留在值里，否则 source_quote
-            # 会变成 "| 无直接原文..."，一致性校验就失效了。
-            fields[key] = "" if val in BLOCK_SCALAR_MARKS else val
+            is_bs = is_block_scalar(val)
+            fields[key] = "" if is_bs else val
             current = ("top", key)
+            block_scalar_key_indent = indent if is_bs else None
+            quoted_delim = None if is_bs else _starts_unclosed_quote(val)
+            if key == "metadata":
+                meta_child_indent = None
 
-            # `metadata:` 单行分号写法：顺手拆出子键，让必填字段也能放在
-            # metadata 的单行值里被找到（有些历史笔记是这种风格）。
-            # 先 clean_scalar 去掉整行外层引号，否则最后一段会残留 `high"`。
-            # 分隔符只在“后面跟着 key:”时才切，避免切碎引文里的分号。
-            if key == "metadata" and val:
-                inline = clean_scalar(val)
-                for part in re.split(
-                    r"[;；]\s*(?=[A-Za-z0-9_][A-Za-z0-9_.\-]*\s*:)",
-                    inline,
-                ):
+            if key == "metadata" and val and not is_bs:
+                inline = _unwrap_outer_quoted_line(val)
+                for part in _split_inline_metadata(inline):
                     sub = FM_KEY_RE.match(part.strip())
                     if sub:
                         meta[norm_key(sub.group(1))] = sub.group(2).strip()
@@ -203,20 +379,31 @@ def parse_frontmatter(fm_text: Optional[str]) -> Tuple[Dict[str, str], Dict[str,
         ):
             mk = norm_key(m.group(1))
             mv = m.group(2).strip()
-            meta[mk] = "" if mv in BLOCK_SCALAR_MARKS else mv
+            is_bs = is_block_scalar(mv)
+            meta[mk] = "" if is_bs else mv
             current = ("meta", mk)
+            meta_child_indent = indent
+            block_scalar_key_indent = indent if is_bs else None
+            quoted_delim = None if is_bs else _starts_unclosed_quote(mv)
             continue
 
-        # ---- metadata 块内的后续缩进键 ----
-        if indent > 0 and m and scope == "meta":
+        # ---- metadata 块内的后续同级缩进键 ----
+        if (
+            indent > 0
+            and m
+            and scope == "meta"
+            and (meta_child_indent is None or indent == meta_child_indent)
+        ):
             mk = norm_key(m.group(1))
             mv = m.group(2).strip()
-            meta[mk] = "" if mv in BLOCK_SCALAR_MARKS else mv
+            is_bs = is_block_scalar(mv)
+            meta[mk] = "" if is_bs else mv
             current = ("meta", mk)
+            block_scalar_key_indent = indent if is_bs else None
+            quoted_delim = None if is_bs else _starts_unclosed_quote(mv)
             continue
 
         # ---- 缩进列表项 ----
-        # 顶层或 metadata 下的 `- item` 都拼成逗号串，后续统一按列表解析。
         if stripped.startswith("- "):
             item = stripped[2:].strip()
             if item:
@@ -225,9 +412,6 @@ def parse_frontmatter(fm_text: Optional[str]) -> Tuple[Dict[str, str], Dict[str,
             continue
 
         # ---- 折行续值 ----
-        # 注意：description 的续行可能含冒号（如"读它: ..."），但在顶层
-        # 非 metadata 键下这里一律视为续值，避免把正文说明误当成新字段。
-        # 同理，中文键（如"日期:"）不匹配 FM_KEY_RE，也会走到这里。
         continued = stripped
         existing = target.get(key, "")
         target[key] = f"{existing} {continued}".strip() if existing else continued
@@ -235,7 +419,7 @@ def parse_frontmatter(fm_text: Optional[str]) -> Tuple[Dict[str, str], Dict[str,
     # 清掉 `|` / `>` 这类块标量记号本身
     for mapping in (fields, meta):
         for k, v in list(mapping.items()):
-            if v.strip() in BLOCK_SCALAR_MARKS:
+            if is_block_scalar(v.strip()):
                 mapping[k] = ""
     return fields, meta
 
@@ -245,7 +429,7 @@ def clean_scalar(value: Optional[str]) -> str:
     if value is None:
         return ""
     v = value.strip()
-    if v in BLOCK_SCALAR_MARKS:
+    if is_block_scalar(v):
         return ""
     if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
         v = v[1:-1].strip()
@@ -1018,6 +1202,9 @@ class Report:
     total_kb_bytes: int = 0
     index_bytes: int = 0
     strict_layout: bool = False
+    strict_readd: bool = False
+    transient_hits: List[Tuple[str, int, str]] = field(default_factory=list)
+    readd_hits: List[Tuple[str, str, float, str]] = field(default_factory=list)
     unreadable: List[Tuple[str, str]] = field(default_factory=list)
     index_failed: bool = False
     deep_checked: bool = False
@@ -1033,6 +1220,8 @@ class Report:
         failed.update(rel for rel, _ in self.unreadable)
         if self.strict_layout:
             failed.update(self.misplaced_files)
+        if self.strict_readd:
+            failed.update(rel for rel, _, _, _ in self.readd_hits)
         return failed
 
     def has_fail(self) -> bool:
@@ -1130,8 +1319,17 @@ def build_report(args, root: Path, notes: List[Note]) -> Report:
                 pass
 
     report.strict_layout = bool(getattr(args, "strict_layout", False))
+    report.strict_readd = bool(getattr(args, "strict_readd", False))
     report.total_kb_bytes = sum(n.size for n in scan_notes)
     report.index_bytes = index_note.size if index_note is not None else 0
+
+    if dream_governance is not None:
+        for note in report.living:
+            note_type = field_value(note, "type")
+            for line_no, snippet in dream_governance.detect_transient_status_lines(
+                note_type, note.body
+            ):
+                report.transient_hits.append((note.rel, line_no, snippet))
 
     for note in scan_notes:
         if note.size > LARGE_FILE_LIMIT:
@@ -1145,7 +1343,8 @@ def build_report(args, root: Path, notes: List[Note]) -> Report:
 
         # 链接/supersedes 的解析索引必须来自全库：单文件校验时如果只加载
         # 被查的那一篇，所有指向别的文件的链接都会误报断链。
-        lib = LibraryIndex(collect_markdown(root), root)
+        all_kb_paths = collect_markdown(root)
+        lib = LibraryIndex(all_kb_paths, root)
 
         # _index.md 查不查：全库扫描时查；单文件模式只在 --file 就是
         # _index.md 时查。查别的单篇时不该顺手把入口目录也拖进来。
@@ -1178,6 +1377,59 @@ def build_report(args, root: Path, notes: List[Note]) -> Report:
                 for slug in refs:
                     if lib.resolve(slug, note.path) is None:
                         report.supersede_misses.append((note.rel, field_name, slug))
+
+        if dream_governance is not None and report.living:
+            if args.file:
+                loaded_by_path: Dict[Path, Note] = {
+                    n.path.resolve(): n for n in report.living
+                }
+                all_living: List[Note] = list(report.living)
+                for p in all_kb_paths:
+                    if p.parent == root and p.name == INDEX_NAME:
+                        continue
+                    rp = p.resolve()
+                    if rp in loaded_by_path:
+                        continue
+                    try:
+                        other = load_note(p, root)
+                    except OSError:
+                        continue
+                    if not other.is_stub:
+                        all_living.append(other)
+            else:
+                all_living = list(report.living)
+
+            superseded_rels: Set[str] = set()
+            superseded_paths: Set[Path] = set()
+            for n in all_living:
+                if field_value(n, "status").lower().startswith("superseded"):
+                    superseded_rels.add(n.rel)
+                raw_sb, _ = raw_field(n, "superseded-by")
+                if not is_empty_value(raw_sb):
+                    superseded_rels.add(n.rel)
+                raw_sp, _ = raw_field(n, "supersedes")
+                if not is_empty_value(raw_sp):
+                    for slug in extract_refs(raw_sp):
+                        target = lib.resolve(slug, n.path)
+                        if target is not None:
+                            superseded_paths.add(target.resolve())
+
+            superseded_notes = [
+                n
+                for n in all_living
+                if n.rel in superseded_rels or n.path.resolve() in superseded_paths
+            ]
+            superseded_rel_set = {n.rel for n in superseded_notes}
+            active_living = [
+                n for n in report.living if n.rel not in superseded_rel_set
+            ]
+            salvage_candidates = dream_governance.load_salvage_candidates(root)
+            report.readd_hits = dream_governance.find_zombie_readd_hits(
+                active_living,
+                superseded_notes,
+                transcript_dir,
+                salvage_candidates=salvage_candidates,
+            )
 
         if index_note is not None and index_note.rel in {
             rel for rel, _ in report.broken_links
@@ -1249,6 +1501,17 @@ def print_report(report: Report, audit: bool) -> None:
         print(f"[WARN] {len(report.stale_notes)} 篇陈旧笔记待复核:")
         for rel, vf, age in sorted(report.stale_notes, key=lambda x: x[2], reverse=True)[:15]:
             print(f"  - {rel} (valid_from={vf}, {age} 天前)")
+
+    if report.transient_hits:
+        print(f"[WARN] {len(report.transient_hits)} 处疑似瞬态进度噪声:")
+        for rel, line_no, snippet in report.transient_hits[:20]:
+            print(f"  - {rel}:{line_no} {snippet}")
+
+    if report.readd_hits:
+        tag = "FAIL" if report.strict_readd else "WARN"
+        print(f"[{tag}] {len(report.readd_hits)} 处疑似僵尸复生（重复已废弃/已移除断言）:")
+        for rel, old_src, sim, snippet in report.readd_hits:
+            print(f"  - {rel} ~= {old_src} (sim={sim:.2f}): {snippet}")
 
     print(
         f"库体积: 总计 {report.total_kb_bytes / 1024:.1f} KB"
@@ -1328,6 +1591,11 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         "--strict-layout",
         action="store_true",
         help="将未归入 projects/<项目>/、lessons/ 或 meta/ 的笔记判为 FAIL（默认 WARN）",
+    )
+    parser.add_argument(
+        "--strict-readd",
+        action="store_true",
+        help="将 deep 模式下的反僵尸复生命中判为 FAIL（默认 WARN）",
     )
     parser.add_argument(
         "--stale-days",

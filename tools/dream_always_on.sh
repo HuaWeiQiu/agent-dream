@@ -10,10 +10,11 @@
 #   dream_always_on.sh              # 正常唤醒（预检 -> 导出 -> 蒸馏 -> 校验 -> mark-done -> reindex）
 #   dream_always_on.sh --dry-run    # 零 token 预检，只输出 WOULD_RUN / IDLE，不写文件
 #   dream_always_on.sh --force      # 跳过 MIN_HOURS 间隔限制，但保留锁、阈值与预算上限
-#   dream_always_on.sh --status     # 查看上次自动运行状态、pending 队列与 launchd 状态
+#   dream_always_on.sh --status         # 查看上次自动运行状态、pending 队列、熔断与 launchd 状态
+#   dream_always_on.sh --reset-breaker  # 手动重置连续失败熔断器并清零失败计数
 set -euo pipefail
 
-export PATH="/opt/homebrew/bin:$HOME/.local/bin:$HOME/.kimi-code/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
+export PATH="${PATH:+${PATH}:}/opt/homebrew/bin:$HOME/.local/bin:$HOME/.kimi-code/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -53,6 +54,9 @@ MAX_SESSIONS="${MAX_SESSIONS:-6}"
 MAX_EST_TOKENS="${MAX_EST_TOKENS:-100000}"
 MAX_SINGLE_SESSION_TOKENS="${MAX_SINGLE_SESSION_TOKENS:-60000}"
 MAX_BYTES="${MAX_BYTES:-120000}"
+MAX_CONSECUTIVE_FAILURES="${MAX_CONSECUTIVE_FAILURES:-5}"     # 连续失败自动熔断阈值（0=关闭熔断）
+MAX_SHRINK_RATIO="${MAX_SHRINK_RATIO:-0.25}"                   # 治理闸门允许的单笔记最大萎缩比例
+DREAM_NOTIFY="${DREAM_NOTIFY:-1}"                              # 熔断时 macOS 本地通知开关（0=关闭）
 
 # 可选本地/远程 Embedding 参数（默认 off，零外部依赖；export 给 dream_brain.py build --prune）
 export DREAM_EMBED_PROVIDER="${DREAM_EMBED_PROVIDER:-off}"
@@ -76,8 +80,9 @@ for arg in "$@"; do
     --dry-run) DRY_RUN=1 ;;
     --force) FORCE=1 ;;
     --status) MODE="status" ;;
+    --reset-breaker) MODE="reset_breaker" ;;
     -h|--help)
-      sed -n '2,17p' "$0"
+      sed -n '2,15p' "$0"
       exit 0
       ;;
     *)
@@ -93,6 +98,111 @@ LOCK_DIR="$DREAM_DIR/.run.lock"
 STATUS_FILE="$DREAM_DIR/last-auto-run.json"
 mkdir -p "$DREAM_DIR" "$LOGS_DIR"
 
+write_status() {
+  local st="$1"
+  local msg="$2"
+  local extra_json="${3:-{}}"
+  local newly_opened
+  newly_opened=$(python3 - "$STATUS_FILE" "$st" "$msg" "$extra_json" "$MAX_CONSECUTIVE_FAILURES" << 'PY'
+import datetime, json, os, sys
+
+path, status, msg, extra_raw, max_fail_raw = sys.argv[1:6]
+try:
+    extra = json.loads(extra_raw)
+except Exception:
+    extra = {}
+
+try:
+    max_failures = int(max_fail_raw)
+except Exception:
+    max_failures = 5
+
+prev_failures = 0
+prev_open = False
+prev_opened_at = None
+if os.path.isfile(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            prev = json.load(f)
+        if isinstance(prev, dict):
+            prev_failures = int(prev.get("consecutive_failures", 0) or 0)
+            prev_open = bool(prev.get("circuit_open", False))
+            prev_opened_at = prev.get("circuit_opened_at") or None
+    except Exception:
+        pass
+
+now_iso = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+SUCCESS_STATUSES = {"success", "partial_success", "breaker_reset"}
+IDLE_STATUSES = {"idle_interval", "idle_below_threshold", "idle_empty_export"}
+FAIL_STATUSES = {
+    "error_no_runner",
+    "analyzer_failed",
+    "organizer_failed",
+    "validation_failed",
+    "governance_failed",
+}
+
+newly_opened = False
+if status in SUCCESS_STATUSES:
+    consecutive_failures = 0
+    circuit_open = False
+    circuit_opened_at = None
+elif status in IDLE_STATUSES:
+    consecutive_failures = prev_failures
+    circuit_open = prev_open
+    circuit_opened_at = prev_opened_at if prev_open else None
+elif status in FAIL_STATUSES:
+    consecutive_failures = prev_failures + 1
+    if max_failures > 0 and consecutive_failures >= max_failures:
+        circuit_open = True
+        if not prev_open:
+            newly_opened = True
+            circuit_opened_at = now_iso
+        else:
+            circuit_opened_at = prev_opened_at or now_iso
+    else:
+        circuit_open = prev_open
+        circuit_opened_at = prev_opened_at if prev_open else None
+else:
+    consecutive_failures = prev_failures
+    circuit_open = prev_open
+    circuit_opened_at = prev_opened_at if prev_open else None
+
+payload = {
+    "timestamp": now_iso,
+    "status": status,
+    "message": msg,
+}
+if isinstance(extra, dict):
+    payload.update(extra)
+payload["consecutive_failures"] = consecutive_failures
+payload["circuit_open"] = circuit_open
+if circuit_open and circuit_opened_at:
+    payload["circuit_opened_at"] = circuit_opened_at
+else:
+    payload.pop("circuit_opened_at", None)
+
+tmp = f"{path}.tmp.{os.getpid()}"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(payload, f, ensure_ascii=False, indent=2)
+    f.write("\n")
+os.replace(tmp, path)
+print("1" if newly_opened else "0")
+PY
+  )
+  if [ "${newly_opened:-0}" = "1" ] && [ "${DREAM_NOTIFY:-1}" = "1" ] && [ "$(uname -s)" = "Darwin" ] && command -v osascript >/dev/null 2>&1; then
+    (
+      osascript \
+        -e 'on run argv' \
+        -e 'display notification (item 1 of argv) with title "agent-dream"' \
+        -e 'end run' \
+        -- "Circuit breaker opened after ${st}. Fix root cause then run --reset-breaker." \
+        >/dev/null 2>&1 </dev/null || true
+    ) &
+  fi
+}
+
 if [ "$MODE" = "status" ]; then
   echo "=== agent-dream Always-On Status ==="
   echo "KB_DIR:   $KB_DIR"
@@ -100,6 +210,26 @@ if [ "$MODE" = "status" ]; then
   echo "ENV_FILE: $ENV_FILE ($( [ -f "$ENV_FILE" ] && echo present || echo default ))"
   echo "RUNNER:   $DREAM_RUNNER | ANALYZER_MODEL=${ANALYZER_MODEL:-<default>} | ORGANIZER_MODEL=${ORGANIZER_MODEL:-<default>}"
   echo "LOCK:     $( [ -d "$LOCK_DIR" ] && echo "ACTIVE (pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || echo ?))" || echo "free" )"
+  python3 - "$STATUS_FILE" "$MAX_CONSECUTIVE_FAILURES" << 'PY'
+import json, sys
+path, max_raw = sys.argv[1:3]
+try:
+    max_f = int(max_raw)
+except Exception:
+    max_f = 5
+consec = 0
+is_open = False
+try:
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    if isinstance(data, dict):
+        consec = int(data.get("consecutive_failures", 0) or 0)
+        is_open = bool(data.get("circuit_open", False))
+except Exception:
+    pass
+state = "open" if is_open else "closed"
+print(f"BREAKER: {state} (consecutive_failures={consec}/{max_f})")
+PY
   python3 "$SCRIPT_DIR/export_sessions.py" --kb-dir "$KB_DIR" --list-pending | tail -n 1
   if [ -f "$STATUS_FILE" ]; then
     echo "--- last-auto-run.json ---"
@@ -111,6 +241,12 @@ if [ "$MODE" = "status" ]; then
     echo "--- launchd ---"
     launchctl print "gui/$(id -u)/com.agent-dream.always-on" 2>/dev/null | grep -E "state =|last exit code|path =" | head -n 6 || echo "not loaded"
   fi
+  exit 0
+fi
+
+if [ "$MODE" = "reset_breaker" ]; then
+  write_status "breaker_reset" "circuit breaker reset manually"
+  echo "BREAKER_RESET consecutive_failures=0 circuit_open=false"
   exit 0
 fi
 
@@ -136,32 +272,6 @@ release_lock() {
   rm -rf "$LOCK_DIR" 2>/dev/null || true
 }
 
-write_status() {
-  local st="$1"
-  local msg="$2"
-  local extra_json="${3:-{}}"
-  python3 - "$STATUS_FILE" "$st" "$msg" "$extra_json" << 'PY'
-import datetime, json, os, sys
-path, status, msg, extra_raw = sys.argv[1:5]
-try:
-    extra = json.loads(extra_raw)
-except Exception:
-    extra = {}
-payload = {
-    "timestamp": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
-    "status": status,
-    "message": msg,
-}
-if isinstance(extra, dict):
-    payload.update(extra)
-tmp = f"{path}.tmp.{os.getpid()}"
-with open(tmp, "w", encoding="utf-8") as f:
-    json.dump(payload, f, ensure_ascii=False, indent=2)
-    f.write("\n")
-os.replace(tmp, path)
-PY
-}
-
 detect_runner() {
   if [ "$DREAM_RUNNER" != "auto" ]; then
     command -v "$DREAM_RUNNER" >/dev/null 2>&1 && { echo "$DREAM_RUNNER"; return 0; }
@@ -177,6 +287,26 @@ detect_runner() {
 }
 
 # ---- 零 Token 预检阶段 ----
+if [ "$FORCE" -eq 0 ] && [ -f "$STATUS_FILE" ]; then
+  BREAKER_CHECK=$(python3 - "$STATUS_FILE" "$MAX_CONSECUTIVE_FAILURES" << 'PY'
+import json, sys
+path, max_raw = sys.argv[1:3]
+try:
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+except Exception:
+    sys.exit(0)
+if isinstance(data, dict) and bool(data.get("circuit_open", False)):
+    consec = int(data.get("consecutive_failures", 0) or 0)
+    last_st = str(data.get("status", "unknown") or "unknown")
+    print(f"CIRCUIT_OPEN consecutive_failures={consec} max={max_raw} last_status={last_st} — fix root cause then run --reset-breaker or --force")
+PY
+  )
+  if [ -n "$BREAKER_CHECK" ]; then
+    echo "$BREAKER_CHECK"
+    exit 0
+  fi
+fi
 LOCAL_SOURCES=""
 for s in claude codex antigravity kimi dsh zcode cursor; do
   case ",$DREAM_SOURCES," in
@@ -305,6 +435,27 @@ touch "$MARKER_FILE"
 mkdir -p "$RUN_TMP_DIR"
 trap 'rm -f "$MARKER_FILE"; rm -rf "$RUN_TMP_DIR"; release_lock' EXIT
 
+SNAPSHOT_TAKEN=0
+rollback_snapshot_if_taken() {
+  if [ "$SNAPSHOT_TAKEN" -eq 1 ] && [ -f "$SCRIPT_DIR/dream_governance.py" ]; then
+    echo "Rolling back governance snapshot (run_id=$RUN_TS)..." >&2
+    python3 "$SCRIPT_DIR/dream_governance.py" --kb-dir "$KB_DIR" undo --run-id "$RUN_TS" --force || true
+    SNAPSHOT_TAKEN=0
+  fi
+}
+
+# 蒸馏前整库快照（用于治理 diff 校验与违规自动回滚）
+if [ -f "$SCRIPT_DIR/dream_governance.py" ]; then
+  echo "--- Snapshot (run_id=$RUN_TS) ---"
+  if ! python3 "$SCRIPT_DIR/dream_governance.py" --kb-dir "$KB_DIR" snapshot --run-id "$RUN_TS"; then
+    echo "ERROR: Governance snapshot failed for run $RUN_TS; aborting before Analyzer." >&2
+    rollback_snapshot_if_taken
+    write_status "governance_failed" "governance snapshot failed for run $RUN_TS"
+    exit 1
+  fi
+  SNAPSHOT_TAKEN=1
+fi
+
 run_llm_prompt() {
   local role="$1"
   local model="$2"
@@ -351,13 +502,16 @@ echo "analyzer_concurrency=$CONC pending_files=${#PENDING_FILES[@]}"
 
 ACTIVE_PIDS=()
 count_running_pids() {
-  local alive=()
+  local cnt=0
   local p
-  for p in "${ACTIVE_PIDS[@]:-}"; do
-    [ -n "$p" ] && kill -0 "$p" 2>/dev/null && alive+=("$p")
-  done
-  ACTIVE_PIDS=("${alive[@]:-}")
-  echo "${#ACTIVE_PIDS[@]}"
+  if [ "${#ACTIVE_PIDS[@]}" -gt 0 ]; then
+    for p in "${ACTIVE_PIDS[@]}"; do
+      if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+        cnt=$((cnt + 1))
+      fi
+    done
+  fi
+  echo "$cnt"
 }
 
 JOB_IDX=0
@@ -415,11 +569,16 @@ PY
   fi
 done
 
-if [ "$CONC" -gt 1 ] && [ "${#PENDING_FILES[@]}" -gt 1 ]; then
-  for p in "${ACTIVE_PIDS[@]:-}"; do
-    [ -n "$p" ] && wait "$p" || true
-  done
-  for idx in $(seq 1 "$JOB_IDX"); do
+if [ "$CONC" -gt 1 ] && [ "${#PENDING_FILES[@]}" -gt 1 ] && [ "$JOB_IDX" -gt 0 ]; then
+  if [ "${#ACTIVE_PIDS[@]}" -gt 0 ]; then
+    for p in "${ACTIVE_PIDS[@]}"; do
+      [ -n "$p" ] && wait "$p" || true
+    done
+  fi
+  for ((idx = 1; idx <= JOB_IDX; idx++)); do
+    if [ "$idx" -gt "${#JOB_FILES[@]}" ]; then
+      break
+    fi
     fn="${JOB_FILES[$((idx - 1))]}"
     OUT_LOG="$RUN_TMP_DIR/analyzer-${idx}.log"
     RC_FILE="$RUN_TMP_DIR/analyzer-${idx}.rc"
@@ -435,6 +594,7 @@ fi
 
 if [ "${#ANALYZED_OK[@]}" -eq 0 ]; then
   echo "ERROR: All analyzer runs failed; keeping pending.json intact." >&2
+  rollback_snapshot_if_taken
   write_status "analyzer_failed" "0/${#PENDING_FILES[@]} transcripts analyzed"
   exit 1
 fi
@@ -452,6 +612,7 @@ PY
 )
 if ! run_llm_prompt "organizer" "$ORGANIZER_MODEL" "$ORGANIZER_MAX_BUDGET_USD" "$ORG_PROMPT"; then
   echo "ERROR: Organizer failed; keeping pending.json intact." >&2
+  rollback_snapshot_if_taken
   write_status "organizer_failed" "organizer returned non-zero"
   exit 1
 fi
@@ -466,23 +627,44 @@ done < <(find "$KB_DIR" -path "$KB_DIR/.dream" -prune -o -type f -name '*.md' -n
 # 总是包含 _index.md
 if [ -f "$KB_DIR/_index.md" ]; then
   HAS_IDX=0
-  for f in "${TOUCHED[@]}"; do
-    [ "$f" = "$KB_DIR/_index.md" ] && HAS_IDX=1
-  done
+  if [ "${#TOUCHED[@]}" -gt 0 ]; then
+    for f in "${TOUCHED[@]}"; do
+      [ "$f" = "$KB_DIR/_index.md" ] && HAS_IDX=1
+    done
+  fi
   [ "$HAS_IDX" -eq 0 ] && TOUCHED+=("$KB_DIR/_index.md")
 fi
 
 FAILED_FILES=()
-for f in "${TOUCHED[@]}"; do
-  if ! python3 "$SCRIPT_DIR/validate.py" --check --mode deep --strict-layout --root "$KB_DIR" --file "$f"; then
-    FAILED_FILES+=("$f")
-  fi
-done
+if [ "${#TOUCHED[@]}" -gt 0 ]; then
+  for f in "${TOUCHED[@]}"; do
+    if ! python3 "$SCRIPT_DIR/validate.py" --check --mode deep --strict-layout --root "$KB_DIR" --file "$f"; then
+      FAILED_FILES+=("$f")
+    fi
+  done
+fi
 
 if [ "${#FAILED_FILES[@]}" -gt 0 ]; then
   echo "ERROR: Validation failed on ${#FAILED_FILES[@]} file(s): ${FAILED_FILES[*]}" >&2
+  rollback_snapshot_if_taken
   write_status "validation_failed" "failed files: ${FAILED_FILES[*]}"
   exit 1
+fi
+
+# ---- 4.5. 治理闸门（军规保护 + 萎缩比例 + 遗失块抢救；违规自动回滚） ----
+if [ -f "$SCRIPT_DIR/dream_governance.py" ]; then
+  echo "--- Governance check-diff (run_id=$RUN_TS, max_shrink_ratio=$MAX_SHRINK_RATIO) ---"
+  if ! python3 "$SCRIPT_DIR/dream_governance.py" \
+    --kb-dir "$KB_DIR" \
+    check-diff \
+    --run-id "$RUN_TS" \
+    --max-shrink-ratio "$MAX_SHRINK_RATIO" \
+    --apply-salvage; then
+    echo "ERROR: Governance check-diff blocked run $RUN_TS; rolling back snapshot..." >&2
+    rollback_snapshot_if_taken
+    write_status "governance_failed" "governance check-diff blocked and rolled back run $RUN_TS"
+    exit 1
+  fi
 fi
 
 # ---- 5. 标记完成 + 重建检索索引 + 日志滚动 ----

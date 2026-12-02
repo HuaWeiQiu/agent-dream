@@ -87,6 +87,7 @@ class Turn:
     role: str
     sent_at: str
     text: str
+    trust_override: str = ""
 
 
 @dataclass
@@ -316,32 +317,94 @@ def infer_project_and_target(cwd: str, kb_dir: Path, project_map: Dict[str, str]
 # Session parsers
 # ---------------------------------------------------------------------------
 
-def _extract_claude_content(content, max_tool_chars: int) -> List[str]:
+def _extract_typed_blocks(
+    content,
+    max_tool_chars: int,
+    skip_system_reminder: bool = False,
+) -> List[Tuple[str, str]]:
+    """Extract ordered (kind, text) blocks where kind is 'text' or 'tool'."""
     if isinstance(content, str):
         t = content.strip()
-        return [t] if t else []
+        if t and not (skip_system_reminder and t.startswith("<system-reminder>")):
+            return [("text", t)]
+        return []
     if not isinstance(content, list):
         return []
-    parts: List[str] = []
+    blocks: List[Tuple[str, str]] = []
     for block in content:
         if not isinstance(block, dict):
             continue
         btype = block.get("type")
-        if btype == "text":
+        if btype in ("text", "input_text", "output_text"):
             t = str(block.get("text", "")).strip()
-            if t:
-                parts.append(t)
+            if t and not (skip_system_reminder and t.startswith("<system-reminder>")):
+                blocks.append(("text", t))
         elif btype == "tool_use":
             name = block.get("name", "tool")
             inp = json.dumps(block.get("input", {}), ensure_ascii=False)
-            parts.append(f"[tool_use: {name}] {truncate(inp, 360)}")
+            blocks.append(("tool", f"[tool_use: {name}] {truncate(inp, 360)}"))
         elif btype == "tool_result":
             rc = block.get("content", "")
             if isinstance(rc, list):
                 rc = "\n".join(str(x.get("text", "")) for x in rc if isinstance(x, dict))
             rc_str = str(rc).strip()
             if rc_str:
-                parts.append(f"[tool_result]\n{compress_tool_text(rc_str, max_tool_chars)}")
+                blocks.append(("tool", f"[tool_result]\n{compress_tool_text(rc_str, max_tool_chars)}"))
+    return blocks
+
+
+def _emit_role_turns(
+    turns: List[Turn],
+    role: str,
+    sent_at: str,
+    blocks: List[Tuple[str, str]],
+    clean_cursor_user: bool = False,
+) -> None:
+    """Emit Turn records while separating tool_result blocks out of user turns.
+
+    Separating tool blocks into explicit `tool_result` turns with `[trust=tool]`
+    eliminates blank-line boundary leaks when a provider embeds tool outputs
+    inside `role="user"` messages (e.g. Claude / Kimi / DSH / Cursor).
+    """
+    if not blocks:
+        return
+    if role.strip().lower() != "user":
+        text = "\n".join(txt for _, txt in blocks)
+        if text:
+            turns.append(Turn(role=role, sent_at=sent_at, text=text))
+        return
+
+    grouped: List[Tuple[str, List[str]]] = []
+    for kind, txt in blocks:
+        if grouped and grouped[-1][0] == kind:
+            grouped[-1][1].append(txt)
+        else:
+            grouped.append((kind, [txt]))
+
+    for kind, parts in grouped:
+        joined = "\n".join(parts)
+        ts = sent_at
+        if kind == "tool":
+            turns.append(Turn(role="tool_result", sent_at=ts, text=joined, trust_override="tool"))
+        else:
+            if clean_cursor_user:
+                extracted_ts, joined = _clean_cursor_user_text(joined)
+                if extracted_ts and not ts:
+                    ts = extracted_ts
+            if joined:
+                turns.append(Turn(role="user", sent_at=ts, text=joined))
+
+
+def _extract_claude_content_with_kinds(content, max_tool_chars: int) -> Tuple[List[str], bool, bool]:
+    blocks = _extract_typed_blocks(content, max_tool_chars=max_tool_chars, skip_system_reminder=False)
+    parts = [txt for _, txt in blocks]
+    has_text = any(k == "text" for k, _ in blocks)
+    has_tool = any(k == "tool" for k, _ in blocks)
+    return parts, has_text, has_tool
+
+
+def _extract_claude_content(content, max_tool_chars: int) -> List[str]:
+    parts, _, _ = _extract_claude_content_with_kinds(content, max_tool_chars)
     return parts
 
 
@@ -378,10 +441,10 @@ def parse_claude_session(
             if not isinstance(msg, dict):
                 continue
             role = str(msg.get("role") or rtype)
-            parts = _extract_claude_content(msg.get("content"), max_tool_chars)
-            if not parts:
+            blocks = _extract_typed_blocks(msg.get("content"), max_tool_chars=max_tool_chars, skip_system_reminder=False)
+            if not blocks:
                 continue
-            turns.append(Turn(role=role, sent_at=str(rec.get("timestamp", "")), text="\n".join(parts)))
+            _emit_role_turns(turns, role, str(rec.get("timestamp", "")), blocks)
 
     if not turns:
         return None
@@ -540,34 +603,14 @@ def _ms_to_iso(ms_val) -> str:
 
 
 def _extract_generic_blocks(content, max_tool_chars: int, skip_system_reminder: bool = True) -> List[str]:
-    if isinstance(content, str):
-        t = content.strip()
-        if t and not (skip_system_reminder and t.startswith("<system-reminder>")):
-            return [t]
-        return []
-    if not isinstance(content, list):
-        return []
-    parts: List[str] = []
-    for block in content:
-        if not isinstance(block, dict):
-            continue
-        btype = block.get("type")
-        if btype in ("text", "input_text", "output_text"):
-            t = str(block.get("text", "")).strip()
-            if t and not (skip_system_reminder and t.startswith("<system-reminder>")):
-                parts.append(t)
-        elif btype == "tool_use":
-            name = block.get("name", "tool")
-            inp = json.dumps(block.get("input", {}), ensure_ascii=False)
-            parts.append(f"[tool_use: {name}] {truncate(inp, 360)}")
-        elif btype == "tool_result":
-            rc = block.get("content", "")
-            if isinstance(rc, list):
-                rc = "\n".join(str(x.get("text", "")) for x in rc if isinstance(x, dict))
-            rc_str = str(rc).strip()
-            if rc_str:
-                parts.append(f"[tool_result]\n{compress_tool_text(rc_str, max_tool_chars)}")
-    return parts
+    return [
+        txt
+        for _, txt in _extract_typed_blocks(
+            content,
+            max_tool_chars=max_tool_chars,
+            skip_system_reminder=skip_system_reminder,
+        )
+    ]
 
 
 def parse_kimi_session(path: Path, max_tool_chars: int = DEFAULT_MAX_TOOL_CHARS) -> Optional[SessionRecord]:
@@ -602,18 +645,29 @@ def parse_kimi_session(path: Path, max_tool_chars: int = DEFAULT_MAX_TOOL_CHARS)
             role = str(msg.get("role", ""))
             if role not in ("user", "assistant", "tool"):
                 continue
-            parts = _extract_generic_blocks(msg.get("content"), max_tool_chars=max_tool_chars)
-            if not parts:
+            blocks = _extract_typed_blocks(
+                msg.get("content"), max_tool_chars=max_tool_chars, skip_system_reminder=True
+            )
+            if not blocks:
                 continue
-            text = "\n".join(parts)
-            if role == "tool":
-                role = "tool_result"
-                text = compress_tool_text(text, max_tool_chars)
-            sig = (role, text[:120])
+            text_preview = "\n".join(txt for _, txt in blocks)
+            eff_role = "tool_result" if role == "tool" else role
+            sig = (eff_role, text_preview[:120])
             if sig == last_sig:
                 continue  # wire.jsonl may emit both context.append_message and agent.message.appended
             last_sig = sig
-            turns.append(Turn(role=role, sent_at=_ms_to_iso(rec.get("time")), text=text))
+            ts = _ms_to_iso(rec.get("time"))
+            if role == "tool":
+                turns.append(
+                    Turn(
+                        role="tool_result",
+                        sent_at=ts,
+                        text=compress_tool_text(text_preview, max_tool_chars),
+                        trust_override="tool",
+                    )
+                )
+            else:
+                _emit_role_turns(turns, role, ts, blocks)
 
     if not turns:
         return None
@@ -687,9 +741,11 @@ def parse_dsh_session(
         ts = _ms_to_iso(rec.get("time"))
 
         if rtype == "user/message":
-            parts = _extract_generic_blocks(data.get("content"), max_tool_chars=max_tool_chars)
-            if parts:
-                turns.append(Turn(role="user", sent_at=ts, text="\n".join(parts)))
+            blocks = _extract_typed_blocks(
+                data.get("content"), max_tool_chars=max_tool_chars, skip_system_reminder=True
+            )
+            if blocks:
+                _emit_role_turns(turns, "user", ts, blocks)
         elif rtype == "assistant/message":
             msg = data.get("message") if isinstance(data.get("message"), dict) else data
             parts = _extract_generic_blocks(msg.get("content"), max_tool_chars=max_tool_chars)
@@ -858,18 +914,13 @@ def parse_cursor_session(path: Path, max_tool_chars: int = DEFAULT_MAX_TOOL_CHAR
             msg = rec.get("message")
             if not isinstance(msg, dict):
                 continue
-            parts = _extract_generic_blocks(msg.get("content"), max_tool_chars=max_tool_chars)
-            if not parts:
+            blocks = _extract_typed_blocks(
+                msg.get("content"), max_tool_chars=max_tool_chars, skip_system_reminder=True
+            )
+            if not blocks:
                 continue
-            joined = "\n".join(parts)
             ts = str(rec.get("timestamp") or "")
-            if role == "user":
-                extracted_ts, joined = _clean_cursor_user_text(joined)
-                if extracted_ts and not ts:
-                    ts = extracted_ts
-            if not joined:
-                continue
-            turns.append(Turn(role=role, sent_at=ts, text=joined))
+            _emit_role_turns(turns, role, ts, blocks, clean_cursor_user=(role == "user"))
 
     if not turns:
         return None
@@ -1022,12 +1073,113 @@ def select_turn_slice(
     return 0, 0, total
 
 
+_MD_QUOTE_LINE_RE = re.compile(r"(?m)^\s*>")
+_FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+_TOOL_BLOCK_LINE_RE = re.compile(r"^\[tool(?:_use|_call)?:\s*[^\]]+\]")
+_USER_TOOL_BLOCK_RE = re.compile(r"^\[(?:tool_result\]|tool(?:_use|_call)?:\s*[^\]]+\])")
+_PARAGRAPH_SPLIT_RE = re.compile(r"\r?\n[ \t]*\r?\n+")
+_TOOL_CONTINUATION_RE = re.compile(
+    r"^\.\.\.\s*\[(?:truncated \d+ chars|previous line repeated \d+ more time\(s\))\]$"
+)
+_EXTERNAL_PASTE_MARKERS = (
+    "Traceback (most recent call last):",
+    "HTTP/1.",
+)
+
+
+def _has_large_code_fence(text: str, min_lines: int = 6) -> bool:
+    """Return True if text contains a fenced code block (``` or ~~~) with >= min_lines body lines."""
+    fence_char: Optional[str] = None
+    fence_len = 0
+    body_lines = 0
+    for line in text.splitlines():
+        if fence_char is None:
+            m = _FENCE_OPEN_RE.match(line)
+            if m:
+                marker = m.group(1)
+                fence_char = marker[0]
+                fence_len = len(marker)
+                body_lines = 0
+        else:
+            stripped = line.strip()
+            if (
+                len(stripped) >= fence_len
+                and set(stripped) == {fence_char}
+            ):
+                if body_lines >= min_lines:
+                    return True
+                fence_char = None
+                fence_len = 0
+                body_lines = 0
+            else:
+                body_lines += 1
+    return fence_char is not None and body_lines >= min_lines
+
+
+def classify_turn_trust(role: str, text: str) -> str:
+    """Classify the trust boundary level of a transcript turn.
+
+    - tool / tool_call / tool_result: "tool".
+    - user: "tool" when all non-empty blank-line paragraphs start with a tool block marker
+      ([tool_result] / [tool:...] / [tool_use:...] / [tool_call:...]); "owner+quoted" when
+      mixing user input with tool blocks or containing external quote / large paste markers;
+      else "owner".
+    - assistant: "tool" when composed solely of compressed [tool:...] / [tool_use:...] / [tool_call:...]
+      blocks with no ordinary assistant prose, else "assistant".
+    - any other role: "external".
+    """
+    norm_role = (role or "").strip().lower()
+    if norm_role in ("tool", "tool_call", "tool_result"):
+        return "tool"
+
+    if norm_role == "user":
+        paragraphs = [p.strip() for p in _PARAGRAPH_SPLIT_RE.split(text) if p.strip()]
+        if paragraphs:
+            tool_flags = [bool(_USER_TOOL_BLOCK_RE.match(p)) for p in paragraphs]
+            if all(tool_flags):
+                return "tool"
+            if any(tool_flags) or any(
+                _USER_TOOL_BLOCK_RE.match(ln.strip())
+                for ln in text.splitlines()
+                if ln.strip()
+            ):
+                return "owner+quoted"
+        if (
+            "<pasted_content" in text.lower()
+            or _MD_QUOTE_LINE_RE.search(text) is not None
+            or any(marker in text for marker in _EXTERNAL_PASTE_MARKERS)
+            or _has_large_code_fence(text, min_lines=6)
+        ):
+            return "owner+quoted"
+        return "owner"
+
+    if norm_role == "assistant":
+        non_empty = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        if non_empty:
+            saw_tool = False
+            all_tool = True
+            for ln in non_empty:
+                if _TOOL_BLOCK_LINE_RE.match(ln):
+                    saw_tool = True
+                elif saw_tool and _TOOL_CONTINUATION_RE.match(ln):
+                    continue
+                else:
+                    all_tool = False
+                    break
+            if saw_tool and all_tool:
+                return "tool"
+        return "assistant"
+
+    return "external"
+
+
 def _render_turn_block(session: SessionRecord, idx: int, new_start: int, redact: bool) -> str:
     t = session.turns[idx]
     text = redact_secrets(t.text) if redact else t.text
+    trust = t.trust_override or classify_turn_trust(t.role, text)
     anchor = " [context-anchor]" if idx < new_start else ""
     ts_part = f" — sent-at: {t.sent_at}" if t.sent_at else ""
-    return f"[{session.source}-{idx + 1}] {t.role}{anchor}{ts_part}\n{text}\n\n"
+    return f"[{session.source}-{idx + 1}] {t.role} [trust={trust}]{anchor}{ts_part}\n{text}\n\n"
 
 
 def find_budget_end_turn(
