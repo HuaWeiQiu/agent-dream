@@ -1,5 +1,7 @@
 # agent-dream
 
+[中文](README.md) | [English](README.en.md)
+
 面向**多 Agent 协作的全局记忆蒸馏机制**：把本机所有 AI Agent（Alma / Claude Code / Codex / Antigravity / Kimi Code / DeepSeek Harness / ZCode / Cursor 等）干活的过程，自动蒸馏成一份**分类清晰、不会过期、可溯源、所有 Agent 共读**的项目知识库，并基于 Google DeepMind **SIM（Self-Improvement Memory）** 思路持续产出可审计的规则/Skill 自进化提案。
 
 目标很简单：**让每个新开的 Agent 开工前读一遍全局库就知道当前项目现状、决策理由和踩过的坑；平时 0 token 休眠，攒够新会话或到点自动唤醒增量沉淀，不重复、不烧钱、不泄密、不越权。**
@@ -100,8 +102,8 @@ prompts/
 ## 防退化治理与安全边界
 
 * **快照、缩减保护与打捞回滚（`tools/dream_governance.py`）**：提供 `snapshot` / `check-diff` / `undo` / `history` / `salvage [list|dismiss|restore]`，写入 `.dream/history/`（90 天滚动，最多 100 次）与 `.dream/salvage.json`；默认单篇活笔记单次正文缩减上限为 `25%`（`MAX_SHRINK_RATIO=0.25`），并锁定 `type: military-rule` 与 `locked: true` 笔记不可静默删除或大幅缩减。
-* **Always-On 治理闭环与连续失败熔断**：`tools/dream_always_on.sh` 在蒸馏前自动 `snapshot`、校验后自动 `check-diff`，违规时自动 `undo` 回滚并置状态为 `governance_failed`；连续失败默认达 `5` 次（`MAX_CONSECUTIVE_FAILURES=5`）自动熔断，修复后用 `--reset-breaker` 重置恢复。
-* **信任层级标注与分级防注入外壳**：`tools/export_sessions.py` 在每个 turn 头标自动标注 `[trust=owner]` / `[trust=owner+quoted]` / `[trust=assistant]` / `[trust=tool]`（不改正文）；`tools/dream_brain.py` 与 `tools/dream_brain_mcp.py` 对读出笔记施加分级防提示词注入外壳（`military-rule` 标 `[硬约束]` / `[BINDING]`，普通笔记标参考非指令），并在 Hook 与 `brain_stats` 透出 Always-On 熔断告警。
+* **Always-On 治理闭环与连续失败熔断**：`tools/dream_always_on.sh` 在蒸馏前自动 `snapshot`、校验后自动 `check-diff`；凡发生 `analyzer_failed` / `organizer_failed` / `validation_failed` / `governance_failed` 任一失败路径均自动 `undo --force` 回滚快照并保留 `pending.json`（不留脏基线）；连续失败默认达 `5` 次（`MAX_CONSECUTIVE_FAILURES=5`）自动熔断，修复后用 `--reset-breaker` 重置恢复。
+* **信任层级标注与分级防注入外壳**：`tools/export_sessions.py` 将混在 `role="user"` 中的 `tool_result` 拆为独立 `tool_result [trust=tool]` 轮次，并在每个 turn 头标自动标注 `[trust=owner]` / `[trust=owner+quoted]` / `[trust=assistant]` / `[trust=tool]`（正文零改动）；`tools/dream_brain.py` 与 `tools/dream_brain_mcp.py` 对读出笔记施加分级防提示词注入外壳（`military-rule` 标 `[硬约束]` / `[BINDING]`，普通笔记标参考非指令），并在 Hook 与 `brain_stats` 透出 Always-On 熔断告警。
 * **瞬态噪声与反僵尸复生检测（`tools/validate.py`）**：新增瞬态进度噪声 WARN 检测（PR 号 / SHA / CI 状态 / `pending` 等复合命中 ≥ 2 项），并在 `--mode deep` 下对照 `status: superseded` 与近 30 天打捞条目检测废弃方案复生（默认 WARN，加 `--strict-readd` 判为 FAIL）。
 
 ## 新电脑一键部署（零数据耦合）
@@ -169,7 +171,7 @@ python3 -m unittest discover -s tools -p 'test_*.py' -v
 
 ## 设计来源
 
-提示词与纪律改编自 Anthropic 的 [CMA dreaming cookbook](https://github.com/anthropics/claude-cookbooks)（MIT）与 Always-On Agent 零消耗待机蓝图；溯源字段参考 [Cognee](https://github.com/topoteretes/cognee) 与 [Graphiti](https://github.com/getzep/graphiti)；跨模型可迁移溯源与规则自进化账本参考 Google DeepMind《Self-Improvement Memory Enables Continual Recursive Self-Improvement》(arXiv:2611.18856)。
+提示词与纪律改编自 Anthropic 的 [CMA dreaming cookbook](https://github.com/anthropics/claude-cookbooks)（MIT）与 Always-On Agent 零消耗待机蓝图；溯源字段参考 [Cognee](https://github.com/topoteretes/cognee) 与 [Graphiti](https://github.com/getzep/graphiti)；跨模型可迁移溯源与规则自进化账本参考 Google DeepMind《Self-Improvement Memory Enables Continual Recursive Self-Improvement》(arXiv:2611.18856)；查询期 SQL 动态实体超边受 Zleap SAG 2.0 启发；长期运行防退化治理（反僵尸复生、误杀打捞、连续失败熔断与信任边界隔离）参考 [Orca](https://github.com/stablyai/orca) Bot 记忆工程实践。
 
 ## License
 

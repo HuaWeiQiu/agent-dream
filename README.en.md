@@ -1,0 +1,144 @@
+# agent-dream
+
+[中文](README.md) | [English](README.en.md)
+
+A **zero-dependency, multi-agent global memory distillation and associative recall system**. It continuously distills local coding/work sessions across all your AI agents (**Claude Code, Codex, Antigravity, Cursor, Kimi Code, DeepSeek Harness, ZCode, Alma**) into a single, structured, source-grounded, non-rotting Markdown knowledge base — and generates auditable self-improvement proposals inspired by Google DeepMind's **SIM (Self-Improvement Memory)**.
+
+The goal is simple: **every new agent session starts knowing your project decisions, pitfalls, and hard rules; idle at 0 tokens 99% of the time, waking up only when new work crosses a threshold — without duplicates, runaway spend, secret leaks, or silent memory rot.**
+
+## What It Is (and Isn't)
+
+* **Multi-source incremental exporter + distillation pipeline + hard validation gate**: cursor-tracked delta export across 8 agent runtimes → secret redaction & sliding-cursor chunking → concurrent distillation into structured folders → verbatim quote provenance / secret / link / anti-zombie validation → SQLite brain graph & global index.
+* **Cost & signal discipline**: records *why*, never *what*; 30-minute cooldown prevents half-baked exports; token budgets & low-value session filtering prevent burn.
+* **Not a heavy server or external vector stack**: pure Python 3 standard library + POSIX/Bash 3.2, zero external dependencies, no background daemon or open ports; pairs natively with [basic-memory](https://github.com/basicmachines-co/basic-memory) and includes its own zero-dependency stdio MCP server.
+
+## Knowledge Base Layout (`$KB_DIR`, physically separated from code)
+
+```text
+$KB_DIR/                                # Default: ~/knowledge (override via KB_DIR)
+├── _index.md                           # Global entry index read before starting work
+├── projects/                           # Per-project isolated directories
+│   ├── <project-a>/                    #   Project A notes (prefixed by project)
+│   └── <project-b>/                    #   Project B notes
+├── lessons/                            # Cross-project engineering lessons, rules, debugging playbooks
+├── meta/                               # Meta-memory & self-improvement ledger (Google RSI/SIM)
+│   └── sim-proposals.md                #   Rule/Skill evolution proposals (propose-only, human-approved)
+└── .dream/                             # Runtime state (excluded from knowledge search)
+    ├── state.json                      #   Global window + per-session cursors (turn_count + sha256)
+    ├── pending.json                    #   Pending transcript queue (partial failures retry only remaining items)
+    ├── always-on.env                   #   Optional: Always-On thresholds, tiered models, optional Embedding config
+    ├── last-auto-run.json              #   Last wakeup status & circuit-breaker state
+    ├── projects.json                   #   Optional: local path -> canonical project name mapping
+    ├── synonyms.json                   #   Optional: Layer A concept synonym groups (zero-dep, seeded by bootstrap)
+    ├── brain.db                        #   SQLite inverted & adjacency index (O(1) term lookup + SAG 2.0 JOINs)
+    ├── brain_activity.json             #   Hebbian reinforcement counts, co-activation edges & mined transcript cursors
+    ├── brain_vectors.json              #   Optional: Layer B incremental embedding cache (only when enabled)
+    ├── ignore                          #   Optional: exclude directories or session IDs (.gitignore-style)
+    ├── history/                        #   Pre-distill snapshots & diff ledger (90-day / 100-run rolling, undoable)
+    ├── salvage.json                    #   Removed decision/rule salvage queue (list / restore / dismiss)
+    ├── logs/                           #   Auto-run logs (14-day rolling retention)
+    └── transcripts/                    #   Exported, redacted incremental/chunked transcripts
+```
+
+Every note carries both a **physical scope** (`projects/<project>/`, `lessons/`, or `meta/`) and a **type tag** (`metadata.type`: `decision` / `case-history` / `military-rule` / `pitfall` / `baseline` / `open-question`).
+
+## Repository Structure
+
+```text
+tools/
+  bootstrap.sh                 One-command portable setup (init empty KB & synonyms, wire Agent rules/MCP & Claude hooks)
+  dream_gate.sh                Gate CLI: check / pending / export / mark-done / history / undo / salvage
+  dream_always_on.sh           Always-On 0-token standby + threshold wakeup + tiered models (no-Bash sandbox, auto snapshot/rollback & 5-failure circuit breaker)
+  dream_governance.py          Anti-rot governance engine: snapshot / check-diff / undo / history / salvage (rule locks, 25% shrink cap, anti-zombie guard)
+  dream_brain.py               Brain-like graph & spreading-activation recall engine (Hybrid Seed + 2-hop PPR + SAG 2.0 hyperedges + 3-path Hebbian + thalamic gate)
+  dream_brain_mcp.py           Zero-dependency stdio MCP server (brain_recall / brain_read with graduated framing / brain_stats with breaker health)
+  install_launchd.sh           macOS launchd daily wakeup installer/uninstaller/status helper
+  export_sessions.py           Multi-source delta exporter (Claude / Codex / Antigravity / Kimi / DSH / ZCode / Cursor) with [trust=...] turn headers
+  dream.sh                     Alma thread exporter
+  validate.py                  Hard validation gate: provenance / verbatim quote grep / secrets / broken links / layout / transient noise / anti-zombie / staleness
+  test_dream_brain.py          Unit tests for brain graph, hybrid seed, spreading activation, SAG 2.0, inhibition & Hebbian
+  test_dream_brain_mcp.py      Unit & subprocess E2E tests for stdio MCP server & frontmatter trust framing
+  test_dream_governance.py     Unit & adversarial regression tests for governance engine
+  test_always_on_governance.py Bash 3.2 integration tests for Always-On circuit breaker & automatic rollback
+  test_export_sessions.py      Unit tests for multi-source parsers, cursors, budgets & trust tagging
+  test_validate.py             Unit tests for validation gate & symlink invocation
+prompts/
+  analyzer.zh.md               Analyzer prompt: one transcript -> project notes + optional SIM proposals
+  organizer.zh.md              Organizer prompt: deduplicate / merge / enforce layout / maintain SIM ledger & _index.md
+  orchestration.zh.md          Multi-role orchestration specification (auto-review rules + budget gate)
+```
+
+## Brain-Like Associative Recall & Cross-Agent MCP
+
+1. **Hybrid Seed Ignition + SAG 2.0 Dynamic Entity Hyperedges**
+   * **Layer A (always on, zero dependencies, `<1ms`)**: indexes frontmatter `aliases` / `symptoms` with boosted BM25F weights and expands queries via `$KB_DIR/.dream/synonyms.json`.
+   * **SAG 2.0 Query-Time Dynamic Entity Hyperedges (SQL JOIN)**: after strong seeds ignite, extracts rare high-IDF entities (`2 <= df <= 8%`) from `brain.db` and runs a single SQL `JOIN postings` query to bridge unlinked notes sharing those entities (`hyperedge:<entity>`) on an independent normalization channel (zero dilution of explicit `wikilink` / `hebbian` edges).
+   * **Layer B (optional, default `DREAM_EMBED_PROVIDER=off`)**: pure stdlib `urllib.request` connector for local Ollama (`bge-m3`, etc.) or OpenAI-compatible embeddings, incrementally cached in `.dream/brain_vectors.json` with a strict `150ms` timeout and silent fail-open fallback to Layer A.
+2. **Three-Path Automatic Hebbian Learning**
+   * **Claude Code `PostToolUse(Read)`**: `dream_brain.py hook-read` (`<10ms`, fail-open) reinforces read notes and co-activation edges automatically.
+   * **MCP `brain_read`**: every MCP client reading notes automatically reinforces nodes and in-session co-activation pairs.
+   * **Nightly `build --prune`**: offline mining across all exported transcripts (8 agent runtimes, 0 extra tokens) plus Ebbinghaus decay pruning of stale weak edges.
+3. **Zero-Dependency Stdio MCP (`tools/dream_brain_mcp.py`)**
+   * Pure Python stdlib JSON-RPC 2.0 over stdio exposing `brain_recall`, `brain_read` (path-traversal hardened + graduated framing + Hebbian tracking), and `brain_stats` (topology + Always-On breaker health).
+   * `tools/bootstrap.sh` automatically wires detected installations of **Claude Code, Antigravity, Codex, Cursor, Kimi Code, and DeepSeek Harness**.
+
+## Anti-Rot Governance & Security Boundaries
+
+* **Pre-distill Snapshots, Rule Locks & 25% Shrink Breaker (`tools/dream_governance.py`)**: tracks 90-day / 100-run snapshots in `.dream/history/`; locks `type: military-rule` and `locked: true` notes against silent deletion or >25% shrinkage; caps bulk shrinkage on living notes at `25%` (`MAX_SHRINK_RATIO=0.25`); captures removed decision/rule bullets into `.dream/salvage.json` for idempotent recovery.
+* **Always-On Failure Rollback & Circuit Breaker (`tools/dream_always_on.sh`)**: snapshots before distillation and verifies `check-diff` after validation; **every failure path** (`analyzer_failed`, `organizer_failed`, `validation_failed`, `governance_failed`) automatically runs `undo --force` and preserves `pending.json` so corrupt output never becomes the next baseline; opens the circuit breaker after `5` consecutive failures (`MAX_CONSECUTIVE_FAILURES=5`, reset with `--reset-breaker`).
+* **Trust-Boundary Headers & Graduated Anti-Injection Framing**: `tools/export_sessions.py` splits embedded `tool_result` blocks out of `role="user"` into explicit `tool_result [trust=tool]` turns and tags every turn header `[trust=owner|owner+quoted|assistant|tool]` without altering body text; `dream_brain.py` and `dream_brain_mcp.py` apply graduated framing (`[硬约束]` / `[BINDING]` for `military-rule`, historical-reference framing for regular notes) and surface open breaker alerts while keeping chitchat `[SILENT]`.
+* **Transient Status Noise & Anti-Zombie Re-Add Guard (`tools/validate.py`)**: flags transient progress noise (PR #, commit SHA, CI status, pending/waiting) as WARN, and in `--mode deep` catches deprecated conclusions re-added from `status: superseded` notes or recent 30-day salvage unless explicitly re-typed by the owner (`--strict-readd` upgrades to FAIL).
+
+## One-Command Bootstrap (Zero Data Coupling)
+
+This repository contains **engine code only — zero personal or company knowledge data**:
+
+```bash
+git clone https://github.com/HuaWeiQiu/agent-dream.git ~/Projects/agent-dream
+~/Projects/agent-dream/tools/bootstrap.sh --with-launchd
+```
+
+## Common Commands
+
+```bash
+# Check window & pending queue
+./tools/dream_gate.sh check
+./tools/dream_gate.sh pending
+
+# Dry-run or export incremental transcripts
+python3 tools/export_sessions.py --dry-run --verbose
+./tools/dream_gate.sh export
+
+# Hard validation gate (deep + strict layout + strict anti-zombie re-add)
+python3 tools/validate.py --check --mode deep --strict-layout --strict-readd --root "$KB_DIR"
+
+# Always-On status, dry-run, launchd schedule & breaker reset
+./tools/dream_always_on.sh --dry-run
+./tools/install_launchd.sh install 3 30
+./tools/dream_always_on.sh --status
+./tools/dream_always_on.sh --reset-breaker
+
+# Snapshot history, one-command rollback & salvage management
+./tools/dream_gate.sh history
+./tools/dream_gate.sh undo [--run-id ID] [--force]
+./tools/dream_gate.sh salvage list
+
+# Brain graph build, associative recall & stdio MCP
+python3 tools/dream_brain.py build --prune
+python3 tools/dream_brain.py recall "socket timeout on reconnect" --explain
+python3 tools/dream_brain_mcp.py
+```
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tools -p 'test_*.py' -v
+```
+
+## Design Credits
+
+Prompts and distillation discipline are adapted from Anthropic's [CMA dreaming cookbook](https://github.com/anthropics/claude-cookbooks) (MIT) and Always-On zero-idle agent blueprint; provenance fields draw from [Cognee](https://github.com/topoteretes/cognee) and [Graphiti](https://github.com/getzep/graphiti); cross-model provenance and rule evolution ledger follow Google DeepMind's *Self-Improvement Memory Enables Continual Recursive Self-Improvement* (arXiv:2611.18856); query-time SQL dynamic entity hyperedges are inspired by Zleap SAG 2.0; long-running anti-rot governance (anti-zombie re-add, salvage, circuit breaker, trust boundaries) draws inspiration from [Orca](https://github.com/stablyai/orca)'s bot memory engineering.
+
+## License
+
+MIT
