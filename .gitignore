@@ -1,0 +1,16 @@
+# Alma 内部快照,不属于本项目
+.alma-snapshots/
+
+# 临时与产出目录(交付物走 release)
+tmp/
+outputs/
+work/
+
+# 本地敏感
+.env
+*.local
+.DS_Store
+
+# Python
+__pycache__/
+*.pyc

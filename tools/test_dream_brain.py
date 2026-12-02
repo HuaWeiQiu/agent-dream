@@ -1,0 +1,865 @@
+#!/usr/bin/env python3
+import datetime
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+import urllib.error
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import dream_brain  # noqa: E402
+
+
+class _FakeHTTPResponse:
+    def __init__(self, payload: dict):
+        self._body = json.dumps(payload).encode("utf-8")
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+class DreamBrainTestCase(unittest.TestCase):
+    def setUp(self):
+        env_patcher = mock.patch.dict(
+            os.environ,
+            {
+                "DREAM_EMBED_PROVIDER": "off",
+                "DREAM_EMBED_MODEL": "bge-m3",
+                "DREAM_EMBED_URL": "",
+                "DREAM_EMBED_API_KEY": "",
+                "DREAM_EMBED_TIMEOUT_MS": "",
+                "DREAM_EMBED_BUILD_TIMEOUT_MS": "",
+                "AGENT_DREAM_NO_HOOK": "",
+            },
+            clear=False,
+        )
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.kb = Path(self.tmp.name)
+        (self.kb / "projects" / "chat-app").mkdir(parents=True)
+        (self.kb / "projects" / "gateway").mkdir(parents=True)
+        (self.kb / "lessons").mkdir(parents=True)
+        (self.kb / "meta").mkdir(parents=True)
+        (self.kb / ".dream").mkdir(parents=True)
+
+        # 1. Node A: UniFi mesh isolated diagnosis (links to B)
+        (self.kb / "lessons" / "unifi-mesh-isolated.md").write_text(
+            """---
+name: unifi-mesh-isolated
+description: 办公室 UniFi 子 AP 无线回程掉线排查，5GHz 信道切换与 DHCP 断流
+metadata:
+  type: case-history
+  source_document: t1.txt
+  source_quote: "子 AP 掉线"
+  valid_from: 2026-12-01
+  confidence: high
+---
+办公室子 AP 经常进入 Isolated 状态，先排查主路由 [[office-router-state]] 网桥与代理出口 [[proxy-bottleneck-rule]]。
+""",
+            encoding="utf-8",
+        )
+
+        # 2. Node B: Router state (does NOT mention UniFi or AP in text, only linked from A!)
+        (self.kb / "projects" / "chat-app" / "office-router-state.md").write_text(
+            """---
+name: office-router-state
+description: RB5009 主路由策略路由、VLAN 与网桥防护基线
+metadata:
+  type: baseline
+  source_document: t1.txt
+  source_quote: "RB5009"
+  valid_from: 2026-11-28
+  confidence: high
+---
+RB5009 网桥开启了 dhcp snooping 与 ARP 防护，具体端口见 ether7。
+""",
+            encoding="utf-8",
+        )
+
+        # 3. Node C: Proxy bottleneck (linked from A)
+        (self.kb / "projects" / "chat-app" / "proxy-bottleneck-rule.md").write_text(
+            """---
+name: proxy-bottleneck-rule
+description: 晚高峰代理出口拥塞拆瓶颈军规，国内外同刻双测
+metadata:
+  type: military-rule
+  source_document: t2.txt
+  source_quote: "晚高峰拥塞"
+  valid_from: 2026-12-01
+  confidence: high
+---
+区分直连与代理节点单线程下载速度，不能只看 ping RTT。
+""",
+            encoding="utf-8",
+        )
+
+        # 4. Old superseded note + new replacement note
+        (self.kb / "projects" / "chat-app" / "old-send-rule.md").write_text(
+            """---
+name: old-send-rule
+description: 旧方案：强制单线程串行发送媒体附件
+metadata:
+  type: pitfall
+  source_document: t0.txt
+  source_quote: "单线程发送"
+  valid_from: 2026-01-01
+  confidence: medium
+  superseded-by: "[[new-lane-rule]]"
+---
+旧方案要求媒体附件与文本共用单线程队列。
+""",
+            encoding="utf-8",
+        )
+        (self.kb / "projects" / "chat-app" / "new-lane-rule.md").write_text(
+            """---
+name: new-lane-rule
+description: 新军规：媒体附件与文本拆分独立发送车道，避免队头阻塞
+metadata:
+  type: military-rule
+  source_document: t3.txt
+  source_quote: "独立发送车道"
+  valid_from: 2026-12-01
+  confidence: high
+  supersedes: "[[old-send-rule]]"
+---
+拆分发送车道后冷启动延迟从 1300ms 降至 395ms。
+""",
+            encoding="utf-8",
+        )
+
+        # 5. Unrelated project note (gateway) to test tree scoping
+        (self.kb / "projects" / "gateway" / "gateway-deploy-rule.md").write_text(
+            """---
+name: gateway-deploy-rule
+description: Gateway 容器部署与出口代理并发上限
+metadata:
+  type: decision
+  source_document: t4.txt
+  source_quote: "出口代理"
+  valid_from: 2026-12-01
+  confidence: high
+---
+Gateway 出口代理默认关闭，避免和系统 TUN 叠加。
+""",
+            encoding="utf-8",
+        )
+
+        # 6. MOVED TO stub forwarding
+        (self.kb / "projects" / "chat-app" / "legacy-router-stub.md").write_text(
+            "MOVED TO [[office-router-state]]\n", encoding="utf-8"
+        )
+
+        self.now = datetime.datetime(2026, 12, 2, 12, 0, 0, tzinfo=datetime.timezone.utc)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_spreading_activation_activates_linked_neighbor_without_keyword(self):
+        g = dream_brain.build_brain_graph(self.kb)
+        self.assertEqual(g["stats"]["living_nodes"], 6)
+        self.assertEqual(g["stats"]["stub_nodes"], 1)
+
+        # Query mentions ONLY UniFi AP 掉线 — does NOT mention RB5009 or 晚高峰代理!
+        res = dream_brain.recall_memories(
+            self.kb,
+            "办公室 UniFi 子 AP 无线回程掉线",
+            top_k=3,
+            threshold=0.25,
+            graph=g,
+            now=self.now,
+        )
+        slugs = [x["slug"] for x in res["activated"]]
+        self.assertEqual(slugs[0], "unifi-mesh-isolated")
+        # Linked neighbors must be awakened via spreading activation even with seed_score == 0!
+        self.assertIn("proxy-bottleneck-rule", slugs)
+        neighbor = next(x for x in res["activated"] if x["slug"] == "proxy-bottleneck-rule")
+        self.assertEqual(neighbor["seed_score"], 0.0)
+        self.assertTrue(any(v["from"] == "unifi-mesh-isolated" for v in neighbor["via"]))
+
+    def test_superseded_node_is_inhibited_and_transfers_energy_to_replacement(self):
+        g = dream_brain.build_brain_graph(self.kb)
+        res = dream_brain.recall_memories(
+            self.kb,
+            "媒体附件单线程发送队列问题",
+            top_k=3,
+            threshold=0.25,
+            graph=g,
+            now=self.now,
+        )
+        slugs = [x["slug"] for x in res["activated"]]
+        self.assertEqual(slugs[0], "new-lane-rule")
+        if "old-send-rule" in slugs:
+            old_item = next(x for x in res["activated"] if x["slug"] == "old-send-rule")
+            new_item = next(x for x in res["activated"] if x["slug"] == "new-lane-rule")
+            self.assertTrue(old_item["inhibited"])
+            self.assertGreater(new_item["score"], old_item["score"])
+
+    def test_thalamic_gate_stays_silent_on_irrelevant_chitchat(self):
+        g = dream_brain.build_brain_graph(self.kb)
+        res = dream_brain.recall_memories(
+            self.kb,
+            "你好，今天天气真不错，把按钮颜色改浅一点",
+            top_k=3,
+            threshold=0.28,
+            graph=g,
+            now=self.now,
+        )
+        self.assertEqual(res["activated"], [])
+
+    def test_tree_scope_and_hebbian_reinforcement(self):
+        # Reinforce co-activation between gateway-deploy-rule and proxy-bottleneck-rule
+        dream_brain.reinforce_memories(self.kb, ["gateway-deploy-rule", "proxy-bottleneck-rule"], now=self.now)
+        dream_brain.reinforce_memories(self.kb, ["gateway-deploy-rule", "proxy-bottleneck-rule"], now=self.now)
+        g = dream_brain.build_brain_graph(self.kb)
+        self.assertGreaterEqual(g["stats"]["edges_by_kind"].get("hebbian", 0), 2)
+
+        # Same query "出口代理" from gateway cwd prioritizes gateway-deploy-rule over proxy-bottleneck-rule
+        res_gw = dream_brain.recall_memories(
+            self.kb, "出口代理", cwd="/Users/me/gateway", top_k=2, threshold=0.2, graph=g, now=self.now
+        )
+        self.assertEqual(res_gw["scope_branch"], "projects/gateway")
+        self.assertEqual(res_gw["activated"][0]["slug"], "gateway-deploy-rule")
+
+    def test_claude_hook_gating_and_self_distill_skip(self):
+        dream_brain.build_brain_graph(self.kb)
+
+        # 1. Strong query -> emits hookSpecificOutput.additionalContext with pointers
+        hit = dream_brain.run_claude_hook(
+            self.kb,
+            {"prompt": "办公室 UniFi 子 AP 无线回程掉线", "cwd": "/Users/me/chat-app"},
+        )
+        self.assertIsNotNone(hit)
+        ctx = hit["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("[[unifi-mesh-isolated]]", ctx)
+        self.assertEqual(hit["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit")
+
+        # 2. Off-topic chitchat / slash command / self-distill prompt -> completely silent (None)
+        self.assertIsNone(dream_brain.run_claude_hook(self.kb, {"prompt": "你好今天天气不错"}))
+        self.assertIsNone(dream_brain.run_claude_hook(self.kb, {"prompt": "/compact"}))
+        self.assertIsNone(
+            dream_brain.run_claude_hook(
+                self.kb,
+                {"prompt": "你是记忆维护与组织代理，请分析 prompts/analyzer.zh.md"},
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # Gap 1 — Layer A: aliases / symptoms frontmatter + synonyms.json
+    # ------------------------------------------------------------------
+
+    def test_frontmatter_aliases_and_symptoms_high_bm25f_weight(self):
+        (self.kb / "projects" / "chat-app" / "audio-device-enum.md").write_text(
+            """---
+name: audio-device-enum
+description: WebRTC 音频设备枚举异常排查
+aliases: [audioInputs, webrtc-mic-fix]
+metadata:
+  type: pitfall
+  source_document: t5.txt
+  source_quote: "枚举设备为空"
+  valid_from: 2026-12-01
+  confidence: high
+  symptoms:
+    - 对方听不见声音
+    - 采集设备列表为空
+---
+检查权限授予时机与浏览器 enumerateDevices 返回值。
+""",
+            encoding="utf-8",
+        )
+        g = dream_brain.build_brain_graph(self.kb)
+        node = g["nodes"]["audio-device-enum"]
+        self.assertIn("audioinputs", node["t_title"])
+        self.assertIn("听不", node["t_desc"])
+
+        # Query matches ONLY symptom phrase (not in title/description/body!)
+        res_sym = dream_brain.recall_memories(
+            self.kb, "对方听不见声音", top_k=3, threshold=0.28, graph=g, now=self.now
+        )
+        self.assertTrue(res_sym["activated"])
+        self.assertEqual(res_sym["activated"][0]["slug"], "audio-device-enum")
+
+        # Query matches ONLY alias phrase
+        res_alias = dream_brain.recall_memories(
+            self.kb, "webrtc-mic-fix", top_k=3, threshold=0.28, graph=g, now=self.now
+        )
+        self.assertTrue(res_alias["activated"])
+        self.assertEqual(res_alias["activated"][0]["slug"], "audio-device-enum")
+
+    def test_synonyms_json_list_and_dict_and_exact_outranks_expansion(self):
+        (self.kb / "projects" / "chat-app" / "audio-inputs-note.md").write_text(
+            """---
+name: audio-inputs-note
+description: WebRTC audioInputs 列表刷新策略
+metadata:
+  type: pitfall
+  source_document: t6.txt
+  source_quote: "audioInputs"
+  valid_from: 2026-12-01
+  confidence: high
+---
+调用 mediaDevices.enumerateDevices 获取 audioInputs 列表。
+""",
+            encoding="utf-8",
+        )
+        (self.kb / "projects" / "chat-app" / "socket-disconnected.md").write_text(
+            """---
+name: socket-disconnected
+title: socket disconnected
+description: WebSocket disconnected 心跳重连策略
+metadata:
+  type: case-history
+  source_document: t7.txt
+  source_quote: "disconnected"
+  valid_from: 2026-12-01
+  confidence: high
+---
+状态变为 disconnected 后按退避策略重连。
+""",
+            encoding="utf-8",
+        )
+        (self.kb / "projects" / "chat-app" / "socket-exact-drop.md").write_text(
+            """---
+name: socket-exact-drop
+title: socket 断线
+description: WebSocket 断线 心跳重连策略
+metadata:
+  type: case-history
+  source_document: t7b.txt
+  source_quote: "断线"
+  valid_from: 2026-12-01
+  confidence: high
+---
+状态变为 断线 后按退避策略重连。
+""",
+            encoding="utf-8",
+        )
+        (self.kb / "projects" / "chat-app" / "auth-pat-note.md").write_text(
+            """---
+name: auth-pat-note
+description: Personal access token pat 轮换规范
+metadata:
+  type: baseline
+  source_document: t8.txt
+  source_quote: "pat"
+  valid_from: 2026-12-01
+  confidence: high
+---
+定期轮换 pat 凭据。
+""",
+            encoding="utf-8",
+        )
+
+        # 1. List-of-groups format
+        (self.kb / ".dream" / "synonyms.json").write_text(
+            json.dumps(
+                [
+                    ["mic", "麦克风", "麦", "audioInputs"],
+                    ["掉线", "断线", "isolated", "disconnected"],
+                    ["pat", "token", "鉴权"],
+                ],
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        g = dream_brain.build_brain_graph(self.kb)
+
+        # Single-char CJK "麦" triggers synonym group and ignites note with only "audioInputs"
+        res_mic = dream_brain.recall_memories(
+            self.kb, "我的麦没声音", top_k=3, threshold=0.25, graph=g, now=self.now
+        )
+        self.assertTrue(res_mic["activated"])
+        self.assertEqual(res_mic["activated"][0]["slug"], "audio-inputs-note")
+        self.assertTrue(any(t.startswith("~") for t in res_mic["activated"][0]["matched_terms"]))
+
+        # Exact match (socket-exact-drop has "断线") must outrank symmetric synonym-only match (socket-disconnected)
+        res_drop = dream_brain.recall_memories(
+            self.kb, "断线", top_k=5, threshold=0.20, graph=g, now=self.now
+        )
+        slug_scores = {it["slug"]: it["score"] for it in res_drop["activated"]}
+        self.assertIn("socket-exact-drop", slug_scores)
+        self.assertIn("socket-disconnected", slug_scores)
+        self.assertGreater(slug_scores["socket-exact-drop"], slug_scores["socket-disconnected"])
+
+        # Short ASCII synonym "pat" must NOT false-trigger on "pattern"
+        res_pattern = dream_brain.recall_memories(
+            self.kb, "design pattern overview", top_k=3, threshold=0.20, graph=g, now=self.now
+        )
+        self.assertEqual(res_pattern["activated"], [])
+
+        # 2. Dict format {"canonical": ["alias1", ...]}
+        (self.kb / ".dream" / "synonyms.json").write_text(
+            json.dumps({"audioInputs": ["mic", "麦克风", "麦"]}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        res_dict = dream_brain.recall_memories(
+            self.kb, "开麦异常", top_k=3, threshold=0.25, graph=g, now=self.now
+        )
+        self.assertTrue(res_dict["activated"])
+        self.assertEqual(res_dict["activated"][0]["slug"], "audio-inputs-note")
+
+        # 3. Corrupt synonyms.json fails open
+        (self.kb / ".dream" / "synonyms.json").write_text("{not valid json", encoding="utf-8")
+        res_corrupt = dream_brain.recall_memories(
+            self.kb, "办公室 UniFi 子 AP 无线回程掉线", top_k=3, threshold=0.25, graph=g, now=self.now
+        )
+        self.assertEqual(res_corrupt["activated"][0]["slug"], "unifi-mesh-isolated")
+
+    # ------------------------------------------------------------------
+    # Gap 1 — Layer B: Optional pluggable embedding + graceful fallback
+    # ------------------------------------------------------------------
+
+    def test_layer_b_ollama_incremental_cache_and_semantic_ignition(self):
+        calls = []
+
+        def fake_urlopen(req, timeout=None):
+            body = json.loads(req.data.decode("utf-8"))
+            calls.append((req.full_url, body, timeout))
+            vecs = []
+            for text in body["input"]:
+                if "unifi-mesh-isolated" in text or "无线信号莫名断开" in text:
+                    vecs.append([0.95, 0.05, 0.0, 0.0])
+                elif "office-router-state" in text:
+                    vecs.append([0.10, 0.95, 0.0, 0.0])
+                else:
+                    vecs.append([0.0, 0.0, 0.95, 0.05])
+            return _FakeHTTPResponse({"embeddings": vecs})
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "DREAM_EMBED_PROVIDER": "ollama",
+                "DREAM_EMBED_MODEL": "bge-m3",
+                "DREAM_EMBED_URL": "http://127.0.0.1:11434/api/embed",
+                "DREAM_EMBED_TIMEOUT_MS": "150",
+            },
+        ), mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            # 1. First build embeds all 6 living nodes (stubs skipped)
+            g1 = dream_brain.build_brain_graph(self.kb, embed=True)
+            self.assertEqual(g1["stats"]["vectors_cached"], 6)
+            self.assertEqual(g1["stats"]["vectors_updated"], 6)
+            self.assertEqual(len(calls), 1)
+            # Build timeout stays >= 5.0s even though recall timeout env is 150ms
+            self.assertGreaterEqual(calls[0][2], 5.0)
+            self.assertTrue((self.kb / ".dream" / "brain_vectors.json").is_file())
+
+            # 2. Second build with unchanged notes makes ZERO HTTP calls
+            calls.clear()
+            g2 = dream_brain.build_brain_graph(self.kb, embed=True)
+            self.assertEqual(g2["stats"]["vectors_cached"], 6)
+            self.assertEqual(g2["stats"]["vectors_updated"], 0)
+            self.assertEqual(len(calls), 0)
+
+            # 3. Modify 1 note -> incremental build embeds ONLY that 1 note
+            note_p = self.kb / "projects" / "chat-app" / "office-router-state.md"
+            note_p.write_text(note_p.read_text(encoding="utf-8") + "\n补充端口说明。\n", encoding="utf-8")
+            g3 = dream_brain.build_brain_graph(self.kb, embed=True)
+            self.assertEqual(g3["stats"]["vectors_updated"], 1)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(calls[0][1]["input"]), 1)
+
+            # 4. Recall with ZERO BM25 keyword overlap ignites purely via semantic seed & spreads!
+            calls.clear()
+            res = dream_brain.recall_memories(
+                self.kb,
+                "无线信号莫名断开",
+                top_k=3,
+                threshold=0.25,
+                graph=g3,
+                now=self.now,
+            )
+            self.assertEqual(res["hybrid_mode"], "semantic+bm25")
+            self.assertEqual(len(calls), 1)
+            self.assertAlmostEqual(calls[0][2], 0.15, places=3)
+            slugs = [x["slug"] for x in res["activated"]]
+            self.assertEqual(slugs[0], "unifi-mesh-isolated")
+            self.assertGreater(res["activated"][0]["semantic_score"], 0.8)
+            # Spreading activation still wakes linked neighbor proxy-bottleneck-rule!
+            self.assertIn("proxy-bottleneck-rule", slugs)
+
+    def test_layer_b_openai_provider_and_fail_open_fallback(self):
+        seen_headers = []
+
+        def fake_openai(req, timeout=None):
+            seen_headers.append(dict(req.header_items()))
+            body = json.loads(req.data.decode("utf-8"))
+            data = []
+            for idx, text in enumerate(body["input"]):
+                v = [1.0, 0.0] if ("gateway-deploy-rule" in text or "容器流量配置" in text) else [0.0, 1.0]
+                data.append({"index": idx, "embedding": v})
+            return _FakeHTTPResponse({"data": list(reversed(data))})
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "DREAM_EMBED_PROVIDER": "openai",
+                "DREAM_EMBED_MODEL": "text-embedding-3-small",
+                "DREAM_EMBED_API_KEY": "test-bearer-token",
+            },
+        ), mock.patch("urllib.request.urlopen", side_effect=fake_openai):
+            g = dream_brain.build_brain_graph(self.kb, embed=True)
+            self.assertEqual(g["stats"]["vectors_cached"], 6)
+            self.assertEqual(seen_headers[0].get("Authorization"), "Bearer test-bearer-token")
+
+            res = dream_brain.recall_memories(
+                self.kb, "容器流量配置", top_k=2, threshold=0.25, graph=g, now=self.now
+            )
+            self.assertEqual(res["hybrid_mode"], "semantic+bm25")
+            self.assertEqual(res["activated"][0]["slug"], "gateway-deploy-rule")
+
+        # Strict fail-open on timeout / HTTP error during both build and recall
+        with mock.patch.dict(
+            os.environ,
+            {
+                "DREAM_EMBED_PROVIDER": "openai",
+                "DREAM_EMBED_MODEL": "text-embedding-3-small",
+                "DREAM_EMBED_TIMEOUT_MS": "50",
+            },
+        ), mock.patch("urllib.request.urlopen", side_effect=urllib.error.URLError("timed out")):
+            stderr_buf = io.StringIO()
+            with mock.patch("sys.stderr", stderr_buf):
+                # Force a note change so build tries to embed and hits URLError
+                note_p = self.kb / "projects" / "gateway" / "gateway-deploy-rule.md"
+                note_p.write_text(note_p.read_text(encoding="utf-8") + "\n更新。\n", encoding="utf-8")
+                g_fail = dream_brain.build_brain_graph(self.kb, embed=True)
+            self.assertEqual(g_fail["stats"]["living_nodes"], 6)
+            self.assertIn("warning", stderr_buf.getvalue().lower())
+
+            # Recall falls back silently to Layer A BM25!
+            res_fb = dream_brain.recall_memories(
+                self.kb,
+                "办公室 UniFi 子 AP 无线回程掉线",
+                top_k=3,
+                threshold=0.25,
+                graph=g_fail,
+                now=self.now,
+            )
+            self.assertEqual(res_fb["hybrid_mode"], "bm25")
+            self.assertEqual(res_fb["activated"][0]["slug"], "unifi-mesh-isolated")
+
+    def test_layer_b_off_by_default_makes_zero_network_calls(self):
+        with mock.patch("urllib.request.urlopen") as m_open:
+            g = dream_brain.build_brain_graph(self.kb)
+            dream_brain.recall_memories(
+                self.kb, "办公室 UniFi 子 AP 无线回程掉线", graph=g, now=self.now
+            )
+            m_open.assert_not_called()
+
+    # ------------------------------------------------------------------
+    # Gap 2 — Online hook-read (Claude Code PostToolUse Read)
+    # ------------------------------------------------------------------
+
+    def test_hook_read_reinforces_and_builds_hebbian_coactivation_and_cleans_stale(self):
+        note_a = self.kb / "lessons" / "unifi-mesh-isolated.md"
+        note_b = self.kb / "projects" / "gateway" / "gateway-deploy-rule.md"
+        stub_p = self.kb / "projects" / "chat-app" / "legacy-router-stub.md"
+        index_p = self.kb / "_index.md"
+        index_p.write_text("# Index\n", encoding="utf-8")
+
+        # Seed a stale session file (> 7 days old) to verify auto-cleanup
+        sess_dir = self.kb / ".dream" / "session_activations"
+        sess_dir.mkdir(parents=True, exist_ok=True)
+        stale_file = sess_dir / "old-session.json"
+        stale_file.write_text(json.dumps({"slugs": ["old"]}), encoding="utf-8")
+        old_ts = (self.now - datetime.timedelta(days=10)).timestamp()
+        os.utime(stale_file, (old_ts, old_ts))
+
+        # 1. Read note A in sess-1 -> strengthens node A, cleans stale session file
+        out1 = dream_brain.run_claude_read_hook(
+            self.kb,
+            {"tool_name": "Read", "tool_input": {"file_path": str(note_a)}, "session_id": "sess-1"},
+            now=self.now,
+        )
+        self.assertIsNotNone(out1)
+        self.assertEqual(out1["reinforced_nodes"], ["unifi-mesh-isolated"])
+        self.assertEqual(out1["reinforced_pairs"], [])
+        self.assertFalse(stale_file.exists())
+
+        # 2. Read note B in same sess-1 -> builds Hebbian co-activation pair A|B!
+        out2 = dream_brain.run_claude_read_hook(
+            self.kb,
+            {"tool_name": "Read", "tool_input": {"path": str(note_b)}, "session_id": "sess-1"},
+            now=self.now,
+        )
+        self.assertIsNotNone(out2)
+        self.assertIn("gateway-deploy-rule|unifi-mesh-isolated", out2["reinforced_pairs"])
+
+        # Rebuilding graph materializes the new Hebbian edge
+        g = dream_brain.build_brain_graph(self.kb)
+        self.assertGreaterEqual(g["stats"]["edges_by_kind"].get("hebbian", 0), 2)
+
+        # 3. Non-KB files, _index.md, .dream/*, MOVED TO stubs, non-Read tools -> ignored
+        self.assertIsNone(
+            dream_brain.run_claude_read_hook(
+                self.kb,
+                {"tool_name": "Read", "tool_input": {"file_path": "/tmp/outside.md"}, "session_id": "sess-1"},
+                now=self.now,
+            )
+        )
+        self.assertIsNone(
+            dream_brain.run_claude_read_hook(
+                self.kb,
+                {"tool_name": "Read", "tool_input": {"file_path": str(index_p)}, "session_id": "sess-1"},
+                now=self.now,
+            )
+        )
+        self.assertIsNone(
+            dream_brain.run_claude_read_hook(
+                self.kb,
+                {"tool_name": "Read", "tool_input": {"file_path": str(stub_p)}, "session_id": "sess-1"},
+                now=self.now,
+            )
+        )
+        self.assertIsNone(
+            dream_brain.run_claude_read_hook(
+                self.kb,
+                {
+                    "tool_name": "Read",
+                    "tool_input": {"file_path": str(self.kb / ".dream" / "brain_graph.json")},
+                    "session_id": "sess-1",
+                },
+                now=self.now,
+            )
+        )
+        self.assertIsNone(
+            dream_brain.run_claude_read_hook(
+                self.kb,
+                {"tool_name": "Edit", "tool_input": {"file_path": str(note_a)}, "session_id": "sess-1"},
+                now=self.now,
+            )
+        )
+
+        # 4. CLI subprocess check: silent stdout, exit 0 on both valid and corrupt stdin
+        script = str(Path(__file__).resolve().parent / "dream_brain.py")
+        p_ok = subprocess.run(
+            [sys.executable, script, "--kb-dir", str(self.kb), "hook-read"],
+            input=json.dumps({"tool_name": "Read", "tool_input": {"file_path": str(note_a)}, "session_id": "cli-s1"}),
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(p_ok.returncode, 0)
+        self.assertEqual(p_ok.stdout, "")
+
+        p_bad = subprocess.run(
+            [sys.executable, script, "--kb-dir", str(self.kb), "hook-read"],
+            input="{broken json",
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(p_bad.returncode, 0)
+        self.assertEqual(p_bad.stdout, "")
+
+    # ------------------------------------------------------------------
+    # Gap 2 — Offline Transcript Hebbian Mining
+    # ------------------------------------------------------------------
+
+    def test_offline_transcript_mining_idempotent_and_capped(self):
+        tx_dir = self.kb / ".dream" / "transcripts"
+        tx_dir.mkdir(parents=True, exist_ok=True)
+        (tx_dir / "session-001.txt").write_text(
+            "User asked about [[unifi-mesh-isolated]] and read "
+            "~/knowledge/projects/gateway/gateway-deploy-rule.md.\n"
+            "Also mentioned nonexistent [[ghost-note]] and stub [[legacy-router-stub]].\n",
+            encoding="utf-8",
+        )
+
+        # 1. build --prune automatically mines transcripts and creates Hebbian edges immediately
+        g1 = dream_brain.build_brain_graph(self.kb, prune=True)
+        self.assertEqual(g1["stats"]["mined_transcripts_now"], 1)
+        self.assertGreaterEqual(g1["stats"]["edges_by_kind"].get("hebbian", 0), 2)
+
+        act1 = dream_brain.load_activity(self.kb)
+        self.assertIn("session-001.txt", act1["mined_transcripts"])
+        self.assertIn("gateway-deploy-rule|unifi-mesh-isolated", act1["coactivations"])
+        self.assertNotIn("ghost-note", act1["nodes"])
+        self.assertNotIn("legacy-router-stub", act1["nodes"])
+        pair_count_1 = act1["coactivations"]["gateway-deploy-rule|unifi-mesh-isolated"]["count"]
+        self.assertEqual(pair_count_1, 1)
+
+        # 2. Second build --prune does NOT re-mine session-001.txt
+        g2 = dream_brain.build_brain_graph(self.kb, prune=True)
+        self.assertEqual(g2["stats"]["mined_transcripts_now"], 0)
+        act2 = dream_brain.load_activity(self.kb)
+        self.assertEqual(
+            act2["coactivations"]["gateway-deploy-rule|unifi-mesh-isolated"]["count"],
+            pair_count_1,
+        )
+
+        # 3. Mega-transcript referencing 15 living notes is capped at 10 slugs per transcript
+        extra_slugs = []
+        for idx in range(15):
+            slug = f"extra-note-{idx:02d}"
+            extra_slugs.append(slug)
+            (self.kb / "lessons" / f"{slug}.md").write_text(
+                f"""---
+name: {slug}
+description: Extra test note {idx}
+metadata:
+  type: baseline
+  source_document: tx-extra.txt
+  source_quote: "extra {idx}"
+  valid_from: 2026-12-01
+  confidence: high
+---
+Body for {slug}.
+""",
+                encoding="utf-8",
+            )
+        (tx_dir / "session-mega.txt").write_text(
+            " ".join(f"[[{s}]]" for s in extra_slugs) + "\n",
+            encoding="utf-8",
+        )
+        g3 = dream_brain.build_brain_graph(self.kb, prune=False, mine_transcripts=True)
+        self.assertEqual(g3["stats"]["mined_transcripts_now"], 1)
+        act3 = dream_brain.load_activity(self.kb)
+        self.assertIn("session-mega.txt", act3["mined_transcripts"])
+        reinforced_extra = [s for s in extra_slugs if s in act3["nodes"]]
+        self.assertEqual(len(reinforced_extra), 10)
+        extra_pairs = [
+            pk
+            for pk in act3["coactivations"]
+            if pk.startswith("extra-note-") and "|extra-note-" in pk
+        ]
+        # C(10, 2) = 45 pairs, NOT C(15, 2) = 105
+        self.assertEqual(len(extra_pairs), 45)
+
+    def test_sqlite_brain_db_parity_and_legacy_json_cleanup(self):
+        # Plant a legacy brain_graph.json to confirm build replaces it with compact brain.db
+        legacy = self.kb / ".dream" / "brain_graph.json"
+        legacy.write_text('{"version":1,"nodes":{}}', encoding="utf-8")
+
+        g = dream_brain.build_brain_graph(self.kb)
+        self.assertTrue((self.kb / ".dream" / "brain.db").is_file())
+        self.assertFalse(legacy.exists())
+
+        res_mem = dream_brain.recall_memories(
+            self.kb,
+            "办公室 UniFi 子 AP 无线回程掉线",
+            top_k=3,
+            threshold=0.25,
+            graph=g,
+            now=self.now,
+        )
+        res_sql = dream_brain.recall_memories(
+            self.kb,
+            "办公室 UniFi 子 AP 无线回程掉线",
+            top_k=3,
+            threshold=0.25,
+            graph=None,
+            now=self.now,
+        )
+        self.assertEqual(
+            [(x["slug"], x["score"]) for x in res_sql["activated"]],
+            [(x["slug"], x["score"]) for x in res_mem["activated"]],
+        )
+        hit = dream_brain.run_claude_hook(
+            self.kb,
+            {"prompt": "办公室 UniFi 子 AP 无线回程掉线", "cwd": "/Users/me/chat-app"},
+        )
+        self.assertIsNotNone(hit)
+        self.assertIn("[[unifi-mesh-isolated]]", hit["hookSpecificOutput"]["additionalContext"])
+
+    def test_sag2_query_time_dynamic_hyperedge_bridges_unlinked_notes(self):
+        # Two completely UNLINKED notes (no [[wikilink]], different source_document, different query words)
+        # sharing only a rare technical entity "x-relay-9942"
+        (self.kb / "projects" / "chat-app" / "remote-cdp-recipe.md").write_text(
+            """---
+name: remote-cdp-recipe
+description: 局域网远程 CDP 端口转发调试手册（目标节点 x-relay-9942）
+metadata:
+  type: baseline
+  source_document: tx-cdp.txt
+  source_quote: "端口转发"
+  valid_from: 2026-12-01
+  confidence: high
+---
+远程调试桌面客户端时，对目标主机 x-relay-9942 做 9224 到 9223 端口转发并伪装 Host 头。
+""",
+            encoding="utf-8",
+        )
+        (self.kb / "projects" / "chat-app" / "call-handshake-crash.md").write_text(
+            """---
+name: call-handshake-crash
+description: 音频呼叫握手 1 秒闪断根因分析（复现主机 x-relay-9942）
+metadata:
+  type: case-history
+  source_document: tx-call.txt
+  source_quote: "握手闪断"
+  valid_from: 2026-12-02
+  confidence: high
+---
+在 x-relay-9942 上抓日志确认：发送互斥锁阻塞身份查询导致 300ms 超时。
+""",
+            encoding="utf-8",
+        )
+        # Add filler notes so x-relay-9942 (df=2) satisfies rarity <= 8% (need >= 25 total living docs)
+        for i in range(22):
+            (self.kb / "lessons" / f"filler-{i:02d}.md").write_text(
+                f"""---
+name: filler-{i:02d}
+description: 常规工程笔记 {i}
+metadata:
+  type: baseline
+  source_document: tx-f{i}.txt
+  source_quote: "常规 {i}"
+  valid_from: 2026-12-01
+  confidence: high
+---
+日常巡检记录 {i}，与特殊主机无关。
+""",
+                encoding="utf-8",
+            )
+
+        g = dream_brain.build_brain_graph(self.kb)
+        # Verify NO static edge exists between the two notes
+        static_dsts = {e["to"] for e in g["adj"].get("remote-cdp-recipe", [])}
+        self.assertNotIn("call-handshake-crash", static_dsts)
+
+        # Query mentions ONLY CDP 端口转发 — zero overlap with call-handshake-crash, zero mention of x-relay-9942!
+        res_sql = dream_brain.recall_memories(
+            self.kb,
+            "局域网远程 CDP 端口转发调试",
+            top_k=3,
+            threshold=0.22,
+            graph=None,  # SQLite dynamic hyperedge path
+            now=self.now,
+        )
+        slugs = [x["slug"] for x in res_sql["activated"]]
+        self.assertEqual(slugs[0], "remote-cdp-recipe")
+        self.assertIn("call-handshake-crash", slugs)
+        bridged = next(x for x in res_sql["activated"] if x["slug"] == "call-handshake-crash")
+        self.assertEqual(bridged["seed_score"], 0.0)
+        self.assertTrue(any(v["kind"].startswith("hyperedge:") and "x-relay-9942" in v["kind"] for v in bridged["via"]))
+
+        # Verify in-memory path matches SQLite dynamic hyperedge path
+        res_mem = dream_brain.recall_memories(
+            self.kb,
+            "局域网远程 CDP 端口转发调试",
+            top_k=3,
+            threshold=0.22,
+            graph=g,
+            now=self.now,
+        )
+        self.assertEqual(
+            [(x["slug"], x["score"]) for x in res_sql["activated"]],
+            [(x["slug"], x["score"]) for x in res_mem["activated"]],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

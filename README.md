@@ -1,0 +1,158 @@
+# agent-dream
+
+面向**多 Agent 协作的全局记忆蒸馏机制**：把本机所有 AI Agent（Alma / Claude Code / Codex / Antigravity / Kimi Code / DeepSeek Harness / ZCode / Cursor 等）干活的过程，自动蒸馏成一份**分类清晰、不会过期、可溯源、所有 Agent 共读**的项目知识库，并基于 Google DeepMind **SIM（Self-Improvement Memory）** 思路持续产出可审计的规则/Skill 自进化提案。
+
+目标很简单：**让每个新开的 Agent 开工前读一遍全局库就知道当前项目现状、决策理由和踩过的坑；平时 0 token 休眠，攒够新会话或到点自动唤醒增量沉淀，不重复、不烧钱、不泄密、不越权。**
+
+## 它是什么（以及不是什么）
+
+* ✅ **多源增量导出 + 蒸馏流水线 + 硬闸门**：按游标增量采集各 Agent 会话 → 脱敏与自动分片 → 并发蒸馏归入指定目录 → 原文溯源/凭证/断链硬校验 → 全局索引
+* ✅ **内容与成本纪律**：只记「为什么」不记「是什么」；冷静期防半成品；Token 预算 + 低价值过滤防烧钱
+* ❌ **不是重型总线或记忆引擎**：零外部依赖、不跑后台守护进程、不占端口；存储直接用 [basic-memory](https://github.com/basicmachines-co/basic-memory)（本地 Markdown + MCP + 语义搜索）
+
+## 知识库目录结构（落在 `$KB_DIR`，不进代码仓）
+
+```text
+$KB_DIR/                                # 默认 ~/knowledge，可用 KB_DIR 覆盖
+├── _index.md                           # 全局入口（所有 Agent 开工先读）
+├── projects/                           # 按项目分文件夹隔离
+│   ├── <project-a>/                    #   项目 A 笔记（带项目前缀）
+│   └── <project-b>/                    #   项目 B 笔记
+├── lessons/                            # 跨项目通用经验 / 工程军规 / 排障方法
+├── meta/                               # 元记忆与自进化账本（Google RSI/SIM）
+│   └── sim-proposals.md                #   规则/Skill 自进化提案（只提案，人工审核合并）
+└── .dream/                             # 机制运行态（不入知识检索）
+    ├── state.json                      #   全局窗口 + 每会话游标（turn_count + sha256）
+    ├── pending.json                    #   待蒸馏队列（部分失败时只重试未完成项）
+    ├── always-on.env                   #   可选：Always-On 唤醒阈值、分级模型与可选 Embedding 配置
+    ├── last-auto-run.json              #   最近一次自动唤醒状态报告
+    ├── projects.json                   #   可选：本地路径 → 标准项目名映射（防串台）
+    ├── synonyms.json                   #   可选：Layer A 概念同义词组（零依赖，bootstrap 自动生成起步模板）
+    ├── brain.db                        #   SQLite 脑图倒排与邻接索引（O(1) 词元点查，防大规模库退化）
+    ├── brain_activity.json             #   赫布强化计数、共激活边与已挖掘 transcript 游标
+    ├── brain_vectors.json              #   可选：Layer B 节点语义向量增量缓存（仅开启 Embedding 时生成）
+    ├── ignore                          #   可选：排除目录或 session_id（类似 .gitignore）
+    ├── logs/                           #   自动运行日志（自动滚动保留 14 天）
+    └── transcripts/                    #   导出并脱敏的增量/分片 transcript
+```
+
+每篇笔记同时带 **物理分类**（`projects/<项目名>/`、`lessons/` 或 `meta/`）和 **类型标签**（`metadata.type`: `decision` / `case-history` / `military-rule` / `pitfall` / `baseline` / `open-question`）。
+
+## 仓库结构
+
+```text
+tools/
+  bootstrap.sh             新机器一键部署（初始化空白知识库与同义词表、挂接各 Agent 规则/Skill/stdio MCP 与 Claude 自动联想/赫布强化 Hook）
+  dream_gate.sh            触发闸门：窗口检查 / 多源导出 / pending 队列 / mark-done 推进
+  dream_always_on.sh       Always-On 零消耗待机 + 阈值唤醒 + 分级模型执行器（禁 Bash 沙箱）
+  dream_brain.py           类人脑记忆图谱与激活扩散召回引擎（Hybrid Seed 点火 + 2 跳 PPR + 三路自动赫布强化/遗忘 + 丘脑门控）
+  dream_brain_mcp.py       跨 Agent 零依赖 stdio MCP 服务（暴露 brain_recall / brain_read / brain_stats）
+  install_launchd.sh       macOS launchd 定时唤醒一键安装/卸载/状态查询
+  export_sessions.py       多源增量导出器（Claude / Codex / Antigravity / Kimi / DSH / ZCode / Cursor）
+  dream.sh                 Alma thread 导出器
+  validate.py              硬闸门：溯源字段 / 跨源原文回查 / 凭证 / 断链 / 目录规范 / 陈旧度审计
+  test_dream_brain.py      图谱构建/混合点火/激活扩散/抑制/赫布强化单测
+  test_dream_brain_mcp.py  零依赖 stdio MCP 协议与端到端单测
+  test_export_sessions.py  导出器全边界单测
+  test_validate.py         硬闸门单测
+prompts/
+  analyzer.zh.md           分析员：一份 transcript → 项目笔记 + 可选 SIM 规则/Skill 改进提案
+  organizer.zh.md          收尾员：去重 / 合并 / 归位目录 / 维护 SIM 账本与 _index.md
+  orchestration.zh.md      多角色编排规范（auto-review 三铁律 + 预算闸门）
+```
+
+## 类人脑记忆图谱与跨 Agent MCP（三项核心升级）
+
+1. **Hybrid Seed 点火（零依赖同义词层 + 可选本地/远程 Embedding 插槽）**
+   * **Layer A（常开、零外部依赖、`<1ms`）**：构图时自动解析笔记 frontmatter 中可选的 `aliases` / `symptoms`（口语表达与报错签名）并赋予高 BM25F 权重；召回时结合 `$KB_DIR/.dream/synonyms.json` 中的概念同义词组展开查询，即使未来提问换了措辞也能精准点火。
+   * **SAG 2.0 查询期动态实体超边（SQL JOIN）**：强种子点燃后，自动从 `brain.db` 提取种子中的高稀有度实体词元（`2 <= df <= 8%`），通过一次 SQL `JOIN postings` 临时桥接共享同一实体的未显式互链笔记（`hyperedge:<entity>`），即使两篇笔记忘了写 `[[wikilink]]` 也能完成跨文档多跳联想。
+   * **Layer B（可选插槽，默认 `DREAM_EMBED_PROVIDER=off`）**：纯标准库 `urllib.request` 对接本地 Ollama（如 `ollama pull bge-m3` 并在 `always-on.env` 设置 `DREAM_EMBED_PROVIDER=ollama`）或 OpenAI 兼容接口（`DREAM_EMBED_PROVIDER=openai`），节点向量按内容哈希增量缓存在 `.dream/brain_vectors.json`；查询期受 `DREAM_EMBED_TIMEOUT_MS=150` 严格超时保护，任何网络/服务异常均静默回退到 Layer A（strict fail-open）。
+2. **三路全自动赫布强化（用进废退）**
+   * **Claude Code `PostToolUse(Read)`**：读取知识库笔记时通过 `dream_brain.py hook-read`（`<10ms`、静默 fail-open）自动记录同会话共读并强化节点与共现边。
+   * **MCP `brain_read` 自动记账**：任意接入 MCP 的 Agent 通过 `brain_read` 展开笔记时，自动在同一会话内累计读过的节点并建立/加强赫布共现边。
+   * **夜间 `build --prune` 离线挖掘与修剪**：遍历新导出的全量 transcript（覆盖 8 类 Agent、0 额外 token），从 `[[slug]]` 与笔记路径引用中离线挖掘共读边，同时按艾宾浩斯遗忘曲线修剪低活跃弱边。
+3. **跨 Agent 零依赖 stdio MCP（`tools/dream_brain_mcp.py`）**
+   * 纯 Python 标准库 JSON-RPC 2.0 over stdio，提供 3 个轻量工具：`brain_recall`（返回指针卡片与激活扩散路径，不倾倒正文）、`brain_read`（严格路径防穿越校验读正文并自动赫布强化）、`brain_stats`（查看图谱拓扑与强化统计）。
+   * `tools/bootstrap.sh` 已自动为检测到的 **Claude Code (`~/.claude.json`)、Antigravity (`~/.gemini/config/mcp_config.json`)、Codex (`~/.codex/config.toml`)、Cursor (`~/.cursor/mcp.json`)、Kimi Code (`~/.kimi-code/mcp.json`)、DeepSeek Harness (`~/.dsh/profiles/desktop/cordis.patch.yml`)** 幂等挂接 `agent-dream` MCP。
+
+## 防重复、控 Token 与多场景机制
+
+* **防重复**：`state.json` 记录每个会话的 `turn_count + sha256`——内容未变直接跳过；长会话跨天续聊**只导出新增轮次**（`.turnsN-M.txt`，附 1 轮前文锚点）；自动跳过自蒸馏会话、Claude `isSidechain` 子代理与 Codex `forked_from_id` 已蒸馏父前缀。
+* **防半成品**：默认 **30 分钟冷静期**（`MIN_IDLE_MINUTES=30`），正在进行中的活跃会话先不导。
+* **控 Token 与防大长会话饥饿**：停跑很久重启默认最多回看 **7 天**（`MAX_LOOKBACK_DAYS=7`）；单次受 `MAX_SESSIONS=15`、`MAX_EST_TOKENS=250000` 与单会话硬顶 `MAX_SINGLE_SESSION_TOKENS` 预算保护；**遇到超大长会话不再整段饿死**，自动按预算滑动游标切出前段完整 turns 导出并停在切点，剩余 turns 下次唤醒无缝续吃；自动跳过过短/纯 429 报错会话；工具输出折叠重复行并截断；超大 transcript 按 turn 边界自动切分为 `.part1ofN`（默认 `150KB`/片）。
+* **Always-On 零消耗唤醒 + 并发加速**：`tools/dream_always_on.sh` + `tools/install_launchd.sh` 遵循 Anthropic Always-On 蓝图——平时 0 token 休眠，唤醒后先做零 token 预检（间隔 + 新增会话/token 阈值），未达阈值直接退出；达标后采用分级模型（Analyzer 轻量快模型支持 `ANALYZER_CONCURRENCY=2` 并发槽位 + Organizer 强模型），且 LLM 阶段禁用 Bash 工具防止提示词注入越权。
+* **Google RSI / SIM 自进化提案**：借鉴 DeepMind《Self-Improvement Memory》思路，笔记鼓励记录「假设 → 预期 → 实测结果 → 验证上下文」以便跨模型迁移；对反复出现的 Agent 规则/Skill 失效问题仅写入 `meta/sim-proposals.md`（状态 `pending_review`），绝不自动修改全局规则或 Skill，人工审批后再合并并回填验证结果。
+* **安全与重试**：导出期自动掩码 `sk-` / `ghp_` / `AKIA` / `PRIVATE KEY`；待蒸馏文件记入 `.dream/pending.json`，部分失败只重试未完成项。
+* **精准分类**：可选在 `$KB_DIR/.dream/projects.json` 配置路径映射，例如：
+  ```json
+  {
+    "/Users/alice/workspace/payment-svc": "payment-svc",
+    "chat-adapter-": "chat-platform"
+  }
+  ```
+  导出器自动在 transcript 头部注入 `PROJECT_HINT` 与 `TARGET_DIR`，引导分析员准确落盘。
+
+## 新电脑一键部署（零数据耦合）
+
+本仓库**只含机制代码，不含任何个人或公司知识数据**。换新电脑/新公司时只需两行命令：
+
+```bash
+git clone https://github.com/HuaWeiQiu/agent-dream.git ~/Projects/agent-dream
+~/Projects/agent-dream/tools/bootstrap.sh --with-launchd   # 自动初始化空白 ~/knowledge、挂接已装 Agent 与 Claude 联想 Hook，并开启每日 03:30 定时做梦
+```
+
+## 日常用法
+
+```bash
+# 1. 初始化全局存储（所有 Agent 通过 basic-memory MCP 或直读 _index.md 共享）
+uv tool install basic-memory
+basic-memory project add kb ~/knowledge
+basic-memory project default kb
+
+# 2. 检查窗口与待蒸馏队列
+./tools/dream_gate.sh check
+./tools/dream_gate.sh pending
+
+# 3. 预览或执行多源增量导出（默认导出不推进 last_run）
+python3 tools/export_sessions.py --dry-run --verbose
+./tools/dream_gate.sh export
+
+# 4. 蒸馏：对 pending.json 里每份 transcript 派分析员跑 prompts/analyzer.zh.md，
+#    全部完成后派收尾员跑 prompts/organizer.zh.md
+
+# 5. 过硬闸门（deep 档回查原文、支持跨源合并引文、检查断链与目录规范）
+python3 tools/validate.py --check --mode deep --root "$KB_DIR"
+# 如需把根目录未分类笔记升级为 FAIL：加 --strict-layout
+
+# 6. 标记完成（支持单文件完成或全部完成；pending 清空时自动推进 last_run）并重建索引
+./tools/dream_gate.sh mark-done
+basic-memory reindex
+
+# 7. Always-On 夜间自动唤醒（macOS launchd，默认每天 03:30，0 token 预检）
+./tools/dream_always_on.sh --dry-run      # 零 token 预检试跑
+./tools/install_launchd.sh install 3 30   # 安装并激活每天 03:30 唤醒
+./tools/dream_always_on.sh --status       # 查看上次运行结果与状态
+
+# 8. 类人脑记忆图谱构建、激活扩散联想召回与零依赖 stdio MCP（<20ms、0 模型 token）
+python3 tools/dream_brain.py build --prune                         # 构图 + 跨 Agent transcript 离线共读挖掘 + 艾宾浩斯修剪
+python3 tools/dream_brain.py recall "Windows 通话一秒就断" --explain
+python3 tools/dream_brain.py reinforce <slug1> <slug2> --rebuild   # 手动赫布强化与共现建边（日常由 MCP/Hook 自动完成）
+python3 tools/dream_brain_mcp.py                                   # 启动零依赖 stdio MCP 服务（bootstrap.sh 自动接入各 Agent）
+# Claude Code 双钩子（bootstrap.sh 自动挂接，均严格 fail-open）：
+#   UserPromptSubmit: python3 ~/Projects/agent-dream/tools/dream_brain.py hook
+#   PostToolUse(Read): python3 ~/Projects/agent-dream/tools/dream_brain.py hook-read
+```
+
+## 测试
+
+```bash
+python3 -m unittest discover -s tools -p 'test_*.py' -v
+```
+
+## 设计来源
+
+提示词与纪律改编自 Anthropic 的 [CMA dreaming cookbook](https://github.com/anthropics/claude-cookbooks)（MIT）与 Always-On Agent 零消耗待机蓝图；溯源字段参考 [Cognee](https://github.com/topoteretes/cognee) 与 [Graphiti](https://github.com/getzep/graphiti)；跨模型可迁移溯源与规则自进化账本参考 Google DeepMind《Self-Improvement Memory Enables Continual Recursive Self-Improvement》(arXiv:2611.18856)。
+
+## License
+
+MIT
