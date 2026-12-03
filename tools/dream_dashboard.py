@@ -33,12 +33,13 @@ _FAIL_STATUSES = frozenset({
     "governance_failed", "model_unavailable", "error_no_runner",
 })
 CONFIG_EDITABLE = {
-    "DREAM_RUNNER", "ANALYZER_RUNNER", "ORGANIZER_RUNNER", "ANALYZER_MODEL", "ORGANIZER_MODEL",
+    "DREAM_DISTILL_MODE", "DREAM_RUNNER", "ANALYZER_RUNNER", "ORGANIZER_RUNNER", "ANALYZER_MODEL", "ORGANIZER_MODEL",
     "DREAM_HTTP_URL", "DREAM_HTTP_KEY", "DREAM_HTTP_MAX_TURNS", "ANALYZER_CONCURRENCY",
     "ANALYZER_MAX_BUDGET_USD", "ORGANIZER_MAX_BUDGET_USD", "MIN_HOURS", "MIN_IDLE_MINUTES",
     "MAX_SESSIONS", "MAX_EST_TOKENS",
 }
 _VALID_RUNNER = {"auto", "claude", "codex", "kimi", "http"}
+_VALID_DISTILL_MODE = {"legacy", "compiler"}
 _INT_KEYS = {"ANALYZER_CONCURRENCY", "MIN_HOURS", "MIN_IDLE_MINUTES", "MAX_SESSIONS", "MAX_EST_TOKENS", "DREAM_HTTP_MAX_TURNS"}
 _FLOAT_KEYS = {"ANALYZER_MAX_BUDGET_USD", "ORGANIZER_MAX_BUDGET_USD"}
 _FORBIDDEN_ENV_CHARS = set('"$`\\}<>\n\r\t\x00\u0085\u2028\u2029')
@@ -117,7 +118,7 @@ def _run_history(kb: Path, limit: int = 10) -> List[Dict[str, Any]]:
         pass
     out: List[Dict[str, Any]] = []
     seen_ids = {str(r.get("run_id")) for r in runs if isinstance(r, dict) and isinstance(r.get("run_id"), str) and r.get("run_id")}
-    led_keys = ("status", "duration_sec", "stage_sec", "usage", "rolled_back", "analyzer", "organizer")
+    led_keys = ("status", "duration_sec", "stage_sec", "usage", "rolled_back", "analyzer", "organizer", "compiler")
     for r in runs[-limit:][::-1]:
         rid = r.get("run_id")
         led = ledger_by_id.get(rid) if isinstance(rid, str) else None
@@ -143,7 +144,7 @@ def _run_history(kb: Path, limit: int = 10) -> List[Dict[str, Any]]:
             "added": 0, "modified": 0, "deleted": 0, "violations": 0, "salvaged": 0,
             "files": {"added": [], "modified": [], "deleted": [], "violations": []},
         }
-        row.update({k: lr[k] for k in ("analyzer", "organizer") if k in lr})
+        row.update({k: lr[k] for k in ("analyzer", "organizer", "compiler") if k in lr})
         out.append(row)
     out.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
     return out[:limit]
@@ -249,7 +250,9 @@ def _distill_config(kb: Path) -> Dict[str, Any]:
     g = parse_env_file(kb / ".dream" / "always-on.env", env={}).get
     dr = g("DREAM_RUNNER") or "auto"
     ar, orr = g("ANALYZER_RUNNER") or dr, g("ORGANIZER_RUNNER") or dr
+    dm = (g("DREAM_DISTILL_MODE") or "legacy").strip().lower()
     return {
+        "distill_mode": dm if dm in _VALID_DISTILL_MODE else "legacy",
         "default_runner": dr,
         "analyzer": {"runner": ar, "model": g("ANALYZER_MODEL") or "", "explicit": g("ANALYZER_RUNNER") or ""},
         "organizer": {"runner": orr, "model": g("ORGANIZER_MODEL") or "", "explicit": g("ORGANIZER_RUNNER") or ""},
@@ -259,6 +262,34 @@ def _distill_config(kb: Path) -> Dict[str, Any]:
         "budget_usd": {"analyzer": g("ANALYZER_MAX_BUDGET_USD") or "0", "organizer": g("ORGANIZER_MAX_BUDGET_USD") or "0"},
         "min_hours": g("MIN_HOURS") or "20",
         "min_idle": g("MIN_IDLE_MINUTES") or "30",
+    }
+
+
+def _compiler_summary(kb: Path, cfg: Dict[str, Any], last: Dict[str, Any], runs: List[Dict[str, Any]]) -> Dict[str, Any]:
+    import dream_compiler
+
+    qinv = dream_compiler.list_quarantine(kb, limit=20)
+    recent_applied, recent_quarantined, seen_any = 0, 0, False
+    for r in runs:
+        cs = r.get("compiler")
+        if isinstance(cs, dict):
+            seen_any = True
+            recent_applied += int(cs.get("applied") or 0)
+            recent_quarantined += int(cs.get("quarantined") or 0)
+    last_cs = last.get("compiler") if isinstance(last.get("compiler"), dict) else None
+    if not seen_any and last_cs is not None:
+        recent_applied = int(last_cs.get("applied") or 0)
+        recent_quarantined = int(last_cs.get("quarantined") or 0)
+    total_recent = recent_applied + recent_quarantined
+    return {
+        "mode": cfg.get("distill_mode") or "legacy",
+        "quarantine": qinv,
+        "reason_labels": dream_compiler.REASON_LABELS,
+        "recent_applied": recent_applied,
+        "recent_quarantined": recent_quarantined,
+        "pass_rate": round(recent_applied * 100.0 / total_recent, 1) if total_recent > 0 else None,
+        "last_compiler": last_cs,
+        "last_compiler_detail": last.get("compiler_detail") if isinstance(last.get("compiler_detail"), dict) else None,
     }
 
 
@@ -285,6 +316,7 @@ def write_config(kb: Path, patch: Dict[str, Any]) -> Dict[str, Any]:
             key not in CONFIG_EDITABLE
             or not isinstance(val, str)
             or not _is_safe_env_value(val)
+            or (key == "DREAM_DISTILL_MODE" and val not in _VALID_DISTILL_MODE)
             or (key.endswith("_RUNNER") and val != "" and val not in _VALID_RUNNER)
             or (key in _INT_KEYS and not re.fullmatch(r"[0-9]+", val))
             or (key in _FLOAT_KEYS and not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", val))
@@ -369,6 +401,7 @@ def collect(kb_dir: Optional[Path] = None, *, _cache_launchd: bool = False) -> D
 
     notes_total, projects = _scan_kb_notes(kb)
     all_runs = _run_history(kb, limit=20)
+    cfg = _distill_config(kb)
     return {
         "generated_at": now_iso(),
         "kb_dir": str(kb),
@@ -376,7 +409,7 @@ def collect(kb_dir: Optional[Path] = None, *, _cache_launchd: bool = False) -> D
             "light": light, "label": label, "status": status, "last_run": last.get("timestamp"),
             "last_run_age_min": last_age, "consecutive_failures": consecutive, "circuit_open": breaker_open,
         },
-        "last_run": {k: last.get(k) for k in ("status", "message", "analyzed_ok", "analyzed_fail", "validated_files", "sim_open", "log_file", "duration_sec", "usage")},
+        "last_run": {k: last.get(k) for k in ("status", "message", "analyzed_ok", "analyzed_fail", "validated_files", "sim_open", "log_file", "duration_sec", "usage", "compiler", "compiler_detail")},
         "last_success": last.get("last_success") if isinstance(last.get("last_success"), dict) else None,
         "last_productive": _last_productive(kb, last=last, runs=all_runs),
         "queue": {"pending": len(pending) if isinstance(pending, list) else None, "lock_held": _lock_held(kb)},
@@ -386,7 +419,8 @@ def collect(kb_dir: Optional[Path] = None, *, _cache_launchd: bool = False) -> D
             "sessions_tracked": len(state.get("sessions", {})) if isinstance(state, dict) else None,
         },
         "sim": _sim_open(kb),
-        "config": _distill_config(kb),
+        "compiler": _compiler_summary(kb, cfg, last, all_runs),
+        "config": cfg,
         "runs": all_runs[:10],
     }
 
@@ -414,14 +448,16 @@ main{flex:1;overflow:auto;padding:18px 18px 40px}h2{font-size:12px;font-weight:6
 .seg{display:inline-flex;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:2px;gap:2px}.seg span{padding:4px 11px;border-radius:6px;font-size:12px;color:var(--muted);cursor:pointer;font-weight:500}.seg span.on{background:var(--panel-3);color:var(--fg)}.seg span:hover:not(.on){color:var(--fg-2)}.runrow{cursor:pointer}.runrow .chev{display:inline-block;color:var(--muted);font-size:10px;transition:transform .15s;margin-right:6px}.runrow.open .chev{transform:rotate(90deg)}.rundetail td{background:var(--bg);padding:10px 15px 12px 38px;font-size:12px;color:var(--muted)}.rundetail .f,.proj .body .f{display:inline-block;margin:2px 8px 2px 0;font-family:ui-monospace,Menlo,monospace;font-size:11px;color:var(--fg-2);line-height:1.6}.proj .body .f{display:block;margin:1px 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.rundetail .f.add{color:var(--green)}.rundetail .f.del{color:var(--red)}.rundetail .f.mod{color:var(--yellow)}
 table{width:100%;border-collapse:separate;border-spacing:0;background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden}th,td{text-align:left;padding:10px 15px;border-bottom:1px solid var(--line);font-size:13px}th{color:var(--muted);font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.07em}tr:last-child td{border-bottom:0}tr:hover td{background:var(--panel-2)}.num{font-variant-numeric:tabular-nums;text-align:right}.rowlist{display:flex;flex-direction:column;gap:8px}.rowitem{display:grid;grid-template-columns:auto 1fr auto;gap:14px;align-items:center;padding:11px 15px}.rowitem:hover{border-color:var(--line-2)}.rowitem .ic{width:32px;height:32px;border-radius:8px;background:var(--panel-3);display:flex;align-items:center;justify-content:center;font-weight:800;font-size:12px;color:var(--accent)}.rowitem .t{font-weight:600;font-size:13px}.rowitem .s{color:var(--muted);font-size:11px;margin-top:2px}.rowitem .r{display:flex;gap:14px;align-items:center;color:var(--muted);font-size:12px}
 .empty{color:var(--muted);padding:18px;text-align:center;font-size:12px}.note{padding:8px 4px;border-bottom:1px solid var(--line);font-size:12px;user-select:text;display:flex;gap:8px}.note:last-child{border-bottom:0}.note b{font-weight:600;color:var(--fg-2)}.note span{color:var(--muted);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.field{display:grid;grid-template-columns:130px 1fr;gap:10px;align-items:center;margin-bottom:11px}.field label{color:var(--muted);font-size:12px}.field select,.field input{font:inherit;font-size:13px;padding:7px 11px;border:1px solid var(--line-2);border-radius:8px;background:var(--bg);color:var(--fg);width:100%;user-select:text}.field select:focus,.field input:focus{outline:2px solid var(--accent-2);outline-offset:-1px}.field input[type=number]{width:110px}
-.btn{font:inherit;font-size:13px;padding:7px 15px;white-space:nowrap;flex-shrink:0;border-radius:8px;border:1px solid var(--line-2);background:var(--panel-2);cursor:pointer;color:var(--fg);font-weight:500}.btn:hover{background:var(--panel-3)}.btn.primary{background:var(--accent);color:#0e1a16;border-color:var(--accent);font-weight:600}.btn:disabled{opacity:.5;cursor:default}.hint{font-size:11px;color:var(--muted);margin-top:4px;grid-column:2;line-height:1.5}.toast{position:fixed;bottom:24px;right:24px;background:var(--panel-3);color:var(--fg);padding:10px 18px;border-radius:10px;font-size:12px;font-weight:500;opacity:0;transition:opacity .2s;pointer-events:none;border:1px solid var(--line-2);box-shadow:0 10px 30px rgba(0,0,0,.4)}.toast.on{opacity:1}
+.btn{font:inherit;font-size:13px;padding:7px 15px;white-space:nowrap;flex-shrink:0;border-radius:8px;border:1px solid var(--line-2);background:var(--panel-2);cursor:pointer;color:var(--fg);font-weight:500}.btn:hover{background:var(--panel-3)}.btn.primary{background:var(--accent);color:#0e1a16;border-color:var(--accent);font-weight:600}.btn.sm{font-size:11px;padding:4px 10px;border-radius:6px}.btn.danger{color:var(--red);border-color:rgba(229,99,90,.35)}.btn:disabled{opacity:.5;cursor:default}.hint{font-size:11px;color:var(--muted);margin-top:4px;grid-column:2;line-height:1.5}.toast{position:fixed;bottom:24px;right:24px;background:var(--panel-3);color:var(--fg);padding:10px 18px;border-radius:10px;font-size:12px;font-weight:500;opacity:0;transition:opacity .2s;pointer-events:none;border:1px solid var(--line-2);box-shadow:0 10px 30px rgba(0,0,0,.4)}.toast.on{opacity:1}
+.qitem{padding:12px 14px;border-bottom:1px solid var(--line);user-select:text}.qitem:last-child{border-bottom:0}.qhead{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.qmeta{color:var(--muted);font-size:11px;margin-top:5px;line-height:1.6}.qreasons{margin:6px 0 0;padding-left:18px;color:var(--yellow);font-size:12px}.qactions{margin-left:auto;display:flex;gap:6px}.qdiff{margin-top:8px;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px 12px;font-family:ui-monospace,Menlo,monospace;font-size:11px;line-height:1.55;overflow:auto;max-height:260px;white-space:pre}.qdiff .add{color:var(--green)}.qdiff .del{color:var(--red)}.qdiff .hunk{color:var(--blue)}
 </style></head><body>
 <header>
-  <div class="brand"><span class="dot" id="light"></span>dream</div>
+  <div class="brand"><span class="dot" id="light"></span>dream <span id="modePill" class="pill" style="font-size:10px"></span></div>
   <nav>
     <div class="nav on" data-s="overview"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>总览</div>
     <div class="nav" data-s="kb"><svg viewBox="0 0 24 24"><path d="M4 4h7v16H4zM13 4h7v7h-7zM13 13h7v7h-7z"/></svg>知识库</div>
     <div class="nav" data-s="runs"><svg viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>运行历史</div>
+    <div class="nav" data-s="compiler"><svg viewBox="0 0 24 24"><path d="M8 6l-6 6 6 6M16 6l6 6-6 6M14 4l-4 16"/></svg>编译器 <span id="qBadge" class="badge"></span></div>
     <div class="nav" data-s="sim"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>SIM 提案 <span id="simBadge" class="badge"></span></div>
     <div class="nav" data-s="config"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/></svg>蒸馏配置</div>
   </nav>
@@ -435,6 +471,14 @@ table{width:100%;border-collapse:separate;border-spacing:0;background:var(--pane
     <div id="runsTable"><table><thead><tr><th>run_id</th><th>状态</th><th class="num">+增</th><th class="num">~改</th><th class="num">−删</th><th class="num">违规</th><th class="num">打捞</th></tr></thead><tbody id="runs"></tbody></table></div>
     <div id="runsCards" class="grid3" style="display:none"></div>
   </div>
+  <div class="section" id="s-compiler">
+    <div class="kpis" id="compKpis"></div>
+    <h2>隔离区待处理补丁 <span class="r" id="qSummary"></span></h2>
+    <div class="card"><div class="hd"><div class="t">Compiler Quarantine</div><div class="sub">.dream/quarantine/*.json（已脱敏 · 0600）</div><div class="r" id="qHeadActions"></div></div>
+      <div class="bd" id="qList" style="padding:0"></div>
+      <div class="ft"><span>CLI 排查 <kbd>dream_gate.sh quarantine list</kbd></span><span>影子试跑 <kbd>dream_always_on.sh --preview-compiler</kbd></span><span>试放行不写盘,重放成功后自动移除隔离</span></div>
+    </div>
+  </div>
   <div class="section" id="s-sim">
     <div class="card"><div class="hd"><div class="t">SIM 提案账本</div><div class="sub">meta/sim-proposals.md</div><div class="r" id="simR"></div></div><div class="bd" id="simCard"></div>
       <div class="ft"><span>status 为 accepted/proposed 且 actual_outcome 为空或"待…回填"的算待闭环</span><span>always_on 每轮提醒</span><span>brain_brief 同口径</span></div></div>
@@ -442,7 +486,7 @@ table{width:100%;border-collapse:separate;border-spacing:0;background:var(--pane
   <div class="section" id="s-config">
     <div class="card" style="max-width:680px"><div class="hd"><div class="t">蒸馏配置</div><div class="sub">写回 always-on.env,自动备份 5 份</div></div>
       <div class="bd" id="cfgForm"></div>
-      <div class="ft"><span>下班 launchd 自动用新值</span><span>立即生效 <kbd>dream_always_on.sh --force</kbd></span></div>
+      <div class="ft"><span>下班 launchd 自动用新值</span><span>立即生效 <kbd>dream_always_on.sh --force</kbd></span><span>影子预览 <kbd>dream_always_on.sh --preview-compiler</kbd></span></div>
     </div>
   </div>
 </main>
@@ -453,13 +497,18 @@ const ago = m => m==null ? '—' : m>=60 ? (m/60).toFixed(1)+'h 前' : Math.roun
 const fmt = t => String(t||'').replace('T',' ').slice(5,16);
 const safeLight = l => ['green','yellow','red','gray'].includes(l) ? l : 'gray';
 const H=D.health, L=D.last_run, Q=D.queue, K=D.kb, I=K.index, LP=D.last_productive;
+let COMP = D.compiler || {mode:'legacy', quarantine:{runs_count:0,total_items:0,reason_counts:{},runs:[]}, reason_labels:{}};
 $('light').className = 'dot ' + safeLight(H.light);
+const switchTab = name => {
+  document.querySelectorAll('.nav,.section').forEach(x=>x.classList.remove('on'));
+  const navEl = document.querySelector(`.nav[data-s="${name}"]`);
+  if (navEl) navEl.classList.add('on');
+  const secEl = $('s-'+name);
+  if (secEl) secEl.classList.add('on');
+};
 $('sub').textContent = '生成于 ' + fmt(D.generated_at) + ' · 下次 03:30 还有 ' + D.scheduler.next_run_in_min + ' 分钟';
 $('refresh').onclick = () => location.reload();
-document.querySelectorAll('.nav').forEach(n => n.onclick = () => {
-  document.querySelectorAll('.nav,.section').forEach(x=>x.classList.remove('on'));
-  n.classList.add('on'); $('s-'+n.dataset.s).classList.add('on');
-});
+document.querySelectorAll('.nav').forEach(n => n.onclick = () => switchTab(n.dataset.s));
 const statusPill = st => {
   const m = {success:'green',partial_success:'yellow',idle_interval:'blue',idle_below_threshold:'blue',idle_empty_export:'blue',analyzer_failed:'red',organizer_failed:'red',validation_failed:'red',governance_failed:'red',model_unavailable:'red',error_no_runner:'red'};
   return `<span class="pill ${m[st]||''}">${escHtml(st||'—')}</span>`;
@@ -474,8 +523,10 @@ $('kpis').innerHTML = [
   kpiCard('笔记总数', `${Number(K.notes_total)||0}`, `${K.projects.length} 个项目`),
 ].join('');
 $('runAge').textContent = H.last_run ? fmt(H.last_run) : '';
-$('lastRun').innerHTML = `<div><div class="st">${statusPill(L.status)} <span style="color:var(--muted);font-weight:400;font-size:12px">${escHtml(L.message||'')}</span></div><div class="msg">${escHtml(String(L.log_file||'').replace(/^\\/Users\\/[^/]+/,'~'))}</div></div>
+const qAlertPill = (COMP.quarantine&&COMP.quarantine.total_items>0) ? ` <span class="pill yellow" id="ovJumpQ" style="cursor:pointer">隔离区 ${Number(COMP.quarantine.total_items)} 条 ›</span>` : '';
+$('lastRun').innerHTML = `<div><div class="st">${statusPill(L.status)}${qAlertPill} <span style="color:var(--muted);font-weight:400;font-size:12px">${escHtml(L.message||'')}</span></div><div class="msg">${escHtml(String(L.log_file||'').replace(/^\\/Users\\/[^/]+/,'~'))}</div></div>
   <div class="m"><div><div class="n">${Number(L.analyzed_ok||0)}</div><div class="l">分析</div></div><div><div class="n">${Number(L.validated_files||0)}</div><div class="l">过闸</div></div><div><div class="n">${Number(L.analyzed_fail||0)}</div><div class="l">失败</div></div><div><div class="n">${L.sim_open!=null?escHtml(L.sim_open):'—'}</div><div class="l">SIM 待闭环</div></div></div>`;
+if ($('ovJumpQ')) $('ovJumpQ').onclick = () => switchTab('compiler');
 $('kbTotal').textContent = `${K.notes_total} 篇 · ${I.entries||0} 条索引`;
 const maxN = Math.max(1, ...K.projects.map(p=>Number(p.notes)||0)), noteCache = {};
 function toggleProj(el, listSel) {
@@ -504,7 +555,7 @@ $('kbCards').innerHTML = [
   kpiCard('笔记', Number(K.notes_total)||0, 'projects + lessons + meta'),
   kpiCard('_index 条目', I.entries?Number(I.entries):'—', `${(Number(I.bytes)||0).toLocaleString()} 字节`),
   kpiCard('索引纪律', I.exists?(I.over_200_bytes?`<span style="color:var(--red)">${Number(I.over_200_bytes)}</span>`:'<span style="color:var(--green)">全合规</span>'):'—', '≤200 字节/条', false),
-  kpiCard('追踪会话', K.sessions_tracked==null?'—':Number(K.sessions_tracked), 'state.json 游标'),
+  kpiCard('追踪会话', K.sessions_tracked==null?'—':Number(K.sessions_tracked), 'runtime.db 游标'),
 ].join('');
 renderProjects('kbProjects', false);
 const FAIL_RUN_ST = new Set(['analyzer_failed','organizer_failed','validation_failed','governance_failed','model_unavailable','error_no_runner']);
@@ -531,6 +582,93 @@ document.querySelectorAll('#s-runs .seg span').forEach(sp => sp.onclick = () => 
   $('runsTable').style.display = sp.dataset.v==='table' ? '' : 'none';
   $('runsCards').style.display = sp.dataset.v==='cards' ? 'grid' : 'none';
 });
+const catTone = c => ({credential:'red',sandbox:'red',provenance:'yellow',governance:'yellow',schema:'blue'}[c]||'');
+const fmtDiffHtml = txt => String(txt||'').split('\n').map(ln => {
+  const cls = (ln.startsWith('+') && !ln.startsWith('+++')) ? 'add' : ((ln.startsWith('-') && !ln.startsWith('---')) ? 'del' : (ln.startsWith('@@') ? 'hunk' : ''));
+  return cls ? `<span class="${cls}">${escHtml(ln)}</span>` : escHtml(ln);
+}).join('\n');
+function renderCompiler() {
+  const m = COMP.mode || 'legacy', q = COMP.quarantine || {runs_count:0,total_items:0,reason_counts:{},runs:[]}, lbls = COMP.reason_labels || {};
+  $('modePill').textContent = m;
+  $('modePill').className = 'pill ' + (m==='compiler' ? 'green' : '');
+  const qt = Number(q.total_items)||0;
+  $('qBadge').textContent = qt; $('qBadge').className = 'badge' + (qt ? '' : ' zero');
+  const rcEntries = Object.entries(q.reason_counts||{});
+  const topR = rcEntries.length ? `${escHtml(lbls[rcEntries[0][0]]||rcEntries[0][0])} (${Number(rcEntries[0][1])})` : '零拦截';
+  const pr = COMP.pass_rate==null ? '—' : `${Number(COMP.pass_rate)}<small>%</small>`;
+  $('compKpis').innerHTML = [
+    `<div class="card kpi" style="cursor:pointer" id="compModeCard"><div class="lbl">蒸馏模式</div><div class="big" style="font-size:24px">${escHtml(m)}</div><div class="s">${m==='compiler'?'只读提取 + 确定性编译':'经典模式 · 点击去切换 ›'}</div></div>`,
+    kpiCard('隔离区待处理', `${qt}<small>条</small>`, qt?`分布于 ${Number(q.runs_count)||0} 轮`:'全部干净', qt===0),
+    kpiCard('近期通过率', pr, `+${Number(COMP.recent_applied)||0} 通过 · ${Number(COMP.recent_quarantined)||0} 隔离`, COMP.pass_rate==null),
+    kpiCard('主要拦截原因', `<span style="font-size:18px">${topR}</span>`, rcEntries.length>1 ? rcEntries.slice(1,3).map(([k,v])=>`${escHtml(lbls[k]||k)} ${Number(v)}`).join(' · ') : '凭证/引文/沙箱/治理四重门禁', !rcEntries.length),
+  ].join('');
+  $('compModeCard').onclick = () => switchTab('config');
+  $('qSummary').textContent = qt ? `${qt} 条待处理 · ${Number(q.runs_count)||0} 轮` : '0 条';
+  $('qHeadActions').innerHTML = qt ? `<button class="btn sm danger" id="qDismissAll">清空全部隔离</button>` : '<span class="pill green">隔离区清空</span>';
+  if ($('qDismissAll')) $('qDismissAll').onclick = async () => {
+    const r = await (await fetch('/api/quarantine/dismiss', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({all:true})})).json();
+    if (r.error) { toast('失败: '+r.error); return; }
+    COMP = r.compiler || COMP; renderCompiler(); toast(`已清空 ${r.result.dismissed_items} 条隔离补丁`);
+  };
+  if (!qt) {
+    $('qList').innerHTML = `<div class="empty">当前没有被隔离的补丁。${m==='legacy'?'（提示：可在「蒸馏配置」切换为 compiler 模式，或终端运行 dream_always_on.sh --preview-compiler 预览）':''}</div>`;
+    return;
+  }
+  $('qList').innerHTML = (q.runs||[]).map(run => {
+    const rid = String(run.run_id||'');
+    const itemsHtml = (run.items||[]).map(it => {
+      const idx = Number(it.index)||0;
+      const pills = (it.categories||['other']).map(c=>`<span class="pill ${catTone(c)}">${escHtml(lbls[c]||c)}</span>`).join(' ');
+      const reasons = (it.reasons||[]).map(r=>`<li>${escHtml(r)}</li>`).join('');
+      const metaParts = [];
+      if (it.source_document) metaParts.push('来源: '+escHtml(it.source_document));
+      if (it.source_quote) metaParts.push('引文: '+escHtml(it.source_quote));
+      return `<div class="qitem" data-rid="${escHtml(rid)}" data-idx="${idx}">
+        <div class="qhead"><span class="mono" style="color:var(--yellow)">[#${idx}]</span><b>${escHtml(it.op||'?')}</b><span class="mono">${escHtml(it.target||'(no target)')}</span>${pills}
+          <div class="qactions">
+            <button class="btn sm" data-qact="dry" data-rid="${escHtml(rid)}" data-idx="${idx}">试放行 Diff</button>
+            <button class="btn sm primary" data-qact="replay" data-rid="${escHtml(rid)}" data-idx="${idx}">重放</button>
+            <button class="btn sm danger" data-qact="dismiss" data-rid="${escHtml(rid)}" data-idx="${idx}">忽略</button>
+          </div>
+        </div>
+        ${metaParts.length?`<div class="qmeta">${metaParts.join(' · ')}</div>`:''}
+        <ul class="qreasons">${reasons}</ul>
+        <div class="qdiff" style="display:none"></div>
+      </div>`;
+    }).join('');
+    return `<div style="border-bottom:1px solid var(--line-2)"><div style="display:flex;align-items:center;gap:10px;padding:10px 14px;background:var(--panel-2)"><span class="mono" style="font-weight:700">${escHtml(rid)}</span><span style="color:var(--muted);font-size:11px">${escHtml(fmt(run.updated_at))} · ${Number(run.count)||0} 条</span><button class="btn sm danger" style="margin-left:auto" data-qact="dismiss-run" data-rid="${escHtml(rid)}">忽略本轮</button></div>${itemsHtml}</div>`;
+  }).join('');
+  $('qList').querySelectorAll('[data-qact]').forEach(btn => btn.onclick = async () => {
+    const act = btn.dataset.qact, rid = btn.dataset.rid, idx = btn.dataset.idx!=null ? Number(btn.dataset.idx) : null;
+    btn.disabled = true;
+    try {
+      if (act === 'dry' || act === 'replay') {
+        const r = await (await fetch('/api/quarantine/replay', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({run_id:rid, index:idx, dry_run: act==='dry'})})).json();
+        if (r.error) { toast('失败: '+r.error); return; }
+        const res = r.result || {};
+        if (act === 'dry') {
+          const box = btn.closest('.qitem').querySelector('.qdiff');
+          if (res.applied > 0 && res.diffs && res.diffs.length) {
+            box.innerHTML = `<div style="color:var(--green);margin-bottom:4px">✓ 试放行通过（将改动 ${res.diffs.length} 个文件）</div>` + res.diffs.map(d=>fmtDiffHtml(d.diff)).join('\n\n');
+          } else {
+            const errs = ((res.quarantined_items||[])[0]?.reasons||['仍未通过校验']).map(x=>'- '+escHtml(x)).join('\n');
+            box.innerHTML = `<div style="color:var(--yellow);margin-bottom:4px">✗ 仍被拦截</div>` + errs;
+          }
+          box.style.display = 'block';
+        } else {
+          COMP = r.compiler || COMP; renderCompiler();
+          toast(res.applied > 0 ? `重放成功，已写入 ${res.applied_files.join(', ')}` : '重放仍被拦截，保留在隔离区');
+        }
+      } else {
+        const body = act === 'dismiss-run' ? {run_id:rid} : {run_id:rid, index:idx};
+        const r = await (await fetch('/api/quarantine/dismiss', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)})).json();
+        if (r.error) { toast('失败: '+r.error); return; }
+        COMP = r.compiler || COMP; renderCompiler(); toast(`已忽略 ${r.result.dismissed_items} 条隔离补丁`);
+      }
+    } finally { btn.disabled = false; }
+  });
+}
+renderCompiler();
 const so = Number(D.sim.open_count)||0;
 $('simBadge').textContent = so; $('simBadge').className = 'badge'+(so?'':' zero');
 $('simR').innerHTML = `<span class="pill ${so?'yellow':'green'}">${so?so+' 条待闭环':'全部已闭环'}</span>`;
@@ -543,12 +681,14 @@ const C0 = D.config || {}, rOpts = (def) => `<option value="${def?'auto':''}">${
 const selRow = (k, lbl, def) => `<div class="field"><label>${lbl}</label><select id="f_${k}">${rOpts(def)}</select></div>`;
 const modRow = (k, ph) => `<div class="field"><label>model</label><div style="display:flex;gap:8px"><input id="f_${k}" list="modelList" placeholder="${ph}"><button class="btn" data-pick="f_${k}">拉取</button></div></div>`;
 const numRow = (k, lbl, attrs, unit='') => `<div class="field"><label>${lbl}</label><div style="display:flex;gap:10px;align-items:center"><input id="f_${k}" type="number" ${attrs}>${unit?`<span class="hint" style="margin:0">${unit}</span>`:''}</div></div>`;
-$('cfgForm').innerHTML = selRow('DREAM_RUNNER','DREAM_RUNNER',true) + '<h2 style="margin:14px 0 8px">Analyzer</h2>' + selRow('ANALYZER_RUNNER','runner',false) + modRow('ANALYZER_MODEL','留空=CLI 默认;http 必填')
-  + '<h2 style="margin:14px 0 8px">Organizer</h2>' + selRow('ORGANIZER_RUNNER','runner',false) + modRow('ORGANIZER_MODEL','http 必填') + '<datalist id="modelList"></datalist>'
+$('cfgForm').innerHTML = '<div class="field"><label>DREAM_DISTILL_MODE</label><select id="f_DREAM_DISTILL_MODE"><option value="legacy">legacy（经典自由编辑：Analyzer + Organizer）</option><option value="compiler">compiler（Patch IR：只读提取 + 确定性编译器）</option></select><div class="hint" id="modeHint"></div></div>'
+  + selRow('DREAM_RUNNER','DREAM_RUNNER',true) + '<h2 style="margin:14px 0 8px">Analyzer</h2>' + selRow('ANALYZER_RUNNER','runner',false) + modRow('ANALYZER_MODEL','留空=CLI 默认;http 必填')
+  + '<h2 style="margin:14px 0 8px">Organizer <span id="orgSkipHint" class="pill blue" style="display:none;font-size:10px">compiler 模式下由确定性编译器替代</span></h2>' + selRow('ORGANIZER_RUNNER','runner',false) + modRow('ORGANIZER_MODEL','http 必填') + '<datalist id="modelList"></datalist>'
   + '<h2 style="margin:14px 0 8px">预算与节奏</h2>' + numRow('ANALYZER_CONCURRENCY','并发路数','min="1" max="8"') + numRow('ANALYZER_MAX_BUDGET_USD','analyzer 预算','min="0" step="0.5"','USD / 阶段')
   + numRow('ORGANIZER_MAX_BUDGET_USD','organizer 预算','min="0" step="0.5"') + numRow('MIN_HOURS','唤醒间隔','min="1" max="168"','小时') + numRow('MIN_IDLE_MINUTES','冷静期','min="0" max="240"','分钟')
   + '<div style="display:flex;gap:10px;align-items:center;margin-top:18px"><button class="btn primary" id="saveCfg">保存</button><button class="btn" id="resetCfg">撤销修改</button><span class="hint" id="cfgStatus" style="margin:0"></span></div>';
 const CFG_FIELDS = [
+  ['DREAM_DISTILL_MODE', C0.distill_mode||'legacy', false],
   ['DREAM_RUNNER', C0.default_runner||'auto', false], ['ANALYZER_RUNNER', (C0.analyzer||{}).explicit||'', true],
   ['ANALYZER_MODEL', (C0.analyzer||{}).model, true], ['ORGANIZER_RUNNER', (C0.organizer||{}).explicit||'', true],
   ['ORGANIZER_MODEL', (C0.organizer||{}).model, true], ['ANALYZER_CONCURRENCY', C0.concurrency, false],
@@ -556,6 +696,12 @@ const CFG_FIELDS = [
   ['MIN_HOURS', C0.min_hours, false], ['MIN_IDLE_MINUTES', C0.min_idle, false],
 ];
 for (const [k, v] of CFG_FIELDS) { const el = $('f_'+k); if (el) el.value = v==null ? '' : String(v); }
+const syncModeHint = () => {
+  const isC = $('f_DREAM_DISTILL_MODE').value === 'compiler';
+  $('modeHint').textContent = isC ? '只读 Extractor 输出 JSON 补丁，确定性编译器逐条验源/验密并维护 _index.md，坏补丁入隔离区，省去 Organizer 阶段。' : '经典模式：Analyzer 与 Organizer 均直接读写知识库，过 validate + governance 闸门。';
+  $('orgSkipHint').style.display = isC ? 'inline-flex' : 'none';
+};
+$('f_DREAM_DISTILL_MODE').onchange = syncModeHint; syncModeHint();
 let modelCache = null;
 document.querySelectorAll('[data-pick]').forEach(b => b.onclick = async () => {
   if (!modelCache) {
@@ -575,6 +721,7 @@ $('saveCfg').onclick = async () => {
   const r = await (await fetch('/api/config', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(patch)})).json();
   $('saveCfg').disabled = false;
   $('cfgStatus').textContent = r.error ? '失败:'+r.error : `已保存 ${r.changed.length} 项${r.skipped.length?`,跳过 ${r.skipped.join(',')}`:''}`;
+  if (!r.error && r.config) { COMP.mode = r.config.distill_mode || COMP.mode; renderCompiler(); }
   toast(r.error ? '保存失败' : '配置已写入 always-on.env');
 };
 $('resetCfg').onclick = () => location.reload();
@@ -645,7 +792,8 @@ def _serve(kb: Optional[Path], port: int, open_browser: bool) -> int:
         def do_POST(self) -> None:  # noqa: N802
             if not self._host_allowed():
                 return self._json(403, {"error": "forbidden host"})
-            if self.path.split("?", 1)[0] != "/api/config":
+            route = self.path.split("?", 1)[0]
+            if route not in ("/api/config", "/api/quarantine/replay", "/api/quarantine/dismiss"):
                 return self._send(404, b"not found", "text/plain")
             err = self._post_guard_error()
             if err:
@@ -657,14 +805,33 @@ def _serve(kb: Optional[Path], port: int, open_browser: bool) -> int:
             if not (0 <= n <= 65536):
                 return self._json(413, {"error": "payload too large"})
             try:
-                patch = json.loads(self.rfile.read(n).decode("utf-8"))
+                payload = json.loads(self.rfile.read(n).decode("utf-8"))
             except Exception:
                 return self._json(400, {"error": "bad json"})
-            if not isinstance(patch, dict):
+            if not isinstance(payload, dict):
                 return self._json(400, {"error": "expected object"})
-            res = write_config(kb_path, patch)
-            res["config"] = _distill_config(kb_path)
-            self._json(200, res)
+            if route == "/api/config":
+                res = write_config(kb_path, payload)
+                res["config"] = _distill_config(kb_path)
+                return self._json(200, res)
+            import dream_compiler
+            try:
+                idx_raw = payload.get("index")
+                indices = None if idx_raw is None else [int(idx_raw)]
+                if route == "/api/quarantine/replay":
+                    rid = str(payload.get("run_id") or "")
+                    dry = bool(payload.get("dry_run", True))
+                    qres = dream_compiler.replay_quarantine(kb_path, rid, indices=indices, dry_run=dry, include_diff=dry)
+                else:
+                    all_runs = bool(payload.get("all", False))
+                    rid = str(payload.get("run_id") or "")
+                    qres = dream_compiler.dismiss_quarantine(kb_path, rid, indices=indices, all_runs=all_runs)
+            except FileNotFoundError as exc:
+                return self._json(404, {"error": str(exc)})
+            except (ValueError, TypeError, OSError) as exc:
+                return self._json(400, {"error": str(exc)})
+            snap = collect(kb_path, _cache_launchd=True)
+            self._json(200, {"ok": True, "result": qres, "compiler": snap["compiler"]})
 
     srv = HTTPServer(("127.0.0.1", port), H)
     url = f"http://127.0.0.1:{srv.server_port}/"

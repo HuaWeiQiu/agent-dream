@@ -297,6 +297,133 @@ class WriteConfigTestCase(unittest.TestCase):
         self.assertEqual(ok_row["duration_sec"], 35)
         self.assertEqual(ok_row["usage"]["total_tokens"], 5000)
 
+    def test_compiler_summary_mode_toggle_and_quarantine_http_endpoints(self) -> None:
+        import http.server as hs
+        import urllib.error
+        import urllib.request
+        import dream_compiler
+
+        # 1) write_config accepts valid DREAM_DISTILL_MODE and rejects invalid values
+        self.assertEqual(dd.write_config(self.kb, {"DREAM_DISTILL_MODE": "compiler"})["changed"], ["DREAM_DISTILL_MODE"])
+        self.assertEqual(dd._distill_config(self.kb)["distill_mode"], "compiler")
+        bad = dd.write_config(self.kb, {"DREAM_DISTILL_MODE": "evil"})
+        self.assertEqual(bad["changed"], [])
+        self.assertEqual(bad["skipped"], ["DREAM_DISTILL_MODE"])
+
+        # 2) Seed a quarantined patch, fix its transcript, and exercise /api/quarantine/replay + /dismiss
+        tr_dir = self.kb / ".dream" / "transcripts"
+        tr_dir.mkdir(parents=True, exist_ok=True)
+        (self.kb / "_index.md").write_text("# 项目知识库索引\n\n## 项目: demo\n", encoding="utf-8")
+        (tr_dir / "t1.txt").write_text("初始内容\n", encoding="utf-8")
+        dream_compiler.compile_patch_batch(
+            self.kb,
+            {
+                "version": 1,
+                "patches": [
+                    {
+                        "op": "upsert_note",
+                        "target": "projects/demo/q-dash.md",
+                        "name": "q-dash",
+                        "description": "Dashboard 重放测试",
+                        "type": "decision",
+                        "confidence": "high",
+                        "valid_from": "2026-12-03",
+                        "source_document": "t1.txt",
+                        "source_quote": "补充后的可验证引文内容。",
+                        "body": "## 面板重放\n\n已通过。\n",
+                    },
+                    {"op": "bad_op", "target": "projects/demo/drop-me.md"},
+                ],
+            },
+            run_id="dash-q-1",
+        )
+        snap = dd.collect(self.kb)
+        self.assertEqual(snap["compiler"]["mode"], "compiler")
+        self.assertEqual(snap["compiler"]["quarantine"]["total_items"], 2)
+
+        # Fix transcript so item #0 can be replayed
+        (tr_dir / "t1.txt").write_text("初始内容\n补充后的可验证引文内容。\n", encoding="utf-8")
+
+        srv_holder: list = []
+        orig = hs.HTTPServer
+
+        class CapturingServer(orig):
+            def __init__(self, addr, handler):
+                super().__init__(addr, handler)
+                srv_holder.append(self)
+
+            def serve_forever(self, poll_interval: float = 0.01) -> None:
+                super().serve_forever(poll_interval=0.01)
+
+        def run_server() -> None:
+            with redirect_stdout(io.StringIO()):
+                dd._serve(self.kb, 0, False)
+
+        hs.HTTPServer = CapturingServer
+        t = threading.Thread(target=run_server, daemon=True)
+        try:
+            t.start()
+            for _ in range(100):
+                if srv_holder:
+                    break
+                time.sleep(0.005)
+            srv = srv_holder[0]
+            port = srv.server_port
+            hdrs = {"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"}
+
+            # Cross-origin replay must be rejected (403)
+            bad_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/quarantine/replay",
+                data=json.dumps({"run_id": "dash-q-1", "index": 0, "dry_run": True}).encode(),
+                headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                urllib.request.urlopen(bad_req, timeout=5)
+            self.assertEqual(cm.exception.code, 403)
+            cm.exception.close()
+
+            # Dry-run replay returns diff and leaves quarantine untouched
+            req_dry = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/quarantine/replay",
+                data=json.dumps({"run_id": "dash-q-1", "index": 0, "dry_run": True}).encode(),
+                headers=hdrs, method="POST",
+            )
+            with urllib.request.urlopen(req_dry, timeout=5) as resp:
+                d_dry = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(d_dry["ok"])
+                self.assertEqual(d_dry["result"]["applied"], 1)
+                self.assertEqual(len(d_dry["result"]["diffs"]), 1)
+                self.assertEqual(d_dry["compiler"]["quarantine"]["total_items"], 2)
+
+            # Real replay writes file and shrinks quarantine to 1
+            req_rp = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/quarantine/replay",
+                data=json.dumps({"run_id": "dash-q-1", "index": 0, "dry_run": False}).encode(),
+                headers=hdrs, method="POST",
+            )
+            with urllib.request.urlopen(req_rp, timeout=5) as resp:
+                d_rp = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(d_rp["result"]["applied"], 1)
+                self.assertEqual(d_rp["compiler"]["quarantine"]["total_items"], 1)
+            self.assertTrue((self.kb / "projects" / "demo" / "q-dash.md").is_file())
+
+            # Dismiss remaining item clears quarantine completely
+            req_dm = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/quarantine/dismiss",
+                data=json.dumps({"run_id": "dash-q-1", "index": 1}).encode(),
+                headers=hdrs, method="POST",
+            )
+            with urllib.request.urlopen(req_dm, timeout=5) as resp:
+                d_dm = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(d_dm["result"]["dismissed_items"], 1)
+                self.assertEqual(d_dm["compiler"]["quarantine"]["total_items"], 0)
+
+            srv.shutdown()
+            t.join(timeout=3)
+        finally:
+            hs.HTTPServer = orig
+
 
 class ShellScriptsSecurityAndEdgeCaseTestCase(unittest.TestCase):
     """H10 (dream.sh), M2 (dream_gate.sh), M5 (install_launchd.sh & bootstrap.sh) 回归测试。"""

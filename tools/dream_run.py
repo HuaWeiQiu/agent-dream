@@ -44,11 +44,12 @@ PREFLIGHT_PROBE_PROMPT = f"{PREFLIGHT_PROBE_MARKER}: reply with exactly OK and n
 USAGE_TEXT = (
     "dream_always_on.sh — Always-On 零消耗待机 + 阈值/定时唤醒 Dream 执行器。\n"
     "用法：\n"
-    "  dream_always_on.sh              # 正常唤醒（预检 -> 导出 -> 蒸馏 -> 校验 -> mark-done -> reindex）\n"
-    "  dream_always_on.sh --dry-run    # 零 token 预检，只输出 WOULD_RUN / IDLE，不写文件\n"
-    "  dream_always_on.sh --force      # 跳过 MIN_HOURS 间隔限制，但保留锁、阈值与预算上限\n"
-    "  dream_always_on.sh --status         # 查看上次自动运行状态、pending 队列、熔断与 launchd 状态\n"
-    "  dream_always_on.sh --reset-breaker  # 手动重置连续失败熔断器并清零失败计数"
+    "  dream_always_on.sh                        # 正常唤醒（预检 -> 导出 -> 蒸馏 -> 校验 -> mark-done -> reindex）\n"
+    "  dream_always_on.sh --dry-run              # 零 token 预检，只输出 WOULD_RUN / IDLE，不写文件\n"
+    "  dream_always_on.sh --force                # 跳过 MIN_HOURS 间隔限制，但保留锁、阈值与预算上限\n"
+    "  dream_always_on.sh --status               # 查看上次自动运行状态、pending 队列、隔离区、熔断与 launchd 状态\n"
+    "  dream_always_on.sh --reset-breaker        # 手动重置连续失败熔断器并清零失败计数\n"
+    "  dream_always_on.sh --preview-compiler [=file]  # 无损影子试跑编译器模式（只读提取 + 彩色 Diff 预览，不写盘不改 pending）"
 )
 _parse_env_file_fallback = dream_config.parse_env_file
 
@@ -126,6 +127,7 @@ class RunConfig:
     dry_run: bool = False
     force: bool = False
     mode: str = "run"
+    preview_transcript: str = ""
     dream_sources: str = ""
     min_hours: str = "20"
     min_idle_minutes: str = "30"
@@ -167,7 +169,10 @@ class RunConfig:
     transcript_delete_days: int = 90
 
     @classmethod
-    def from_env(cls, dry_run: bool = False, force: bool = False, mode: str = "run", script_dir: Path = SCRIPT_DIR) -> "RunConfig":
+    def from_env(
+        cls, dry_run: bool = False, force: bool = False, mode: str = "run",
+        script_dir: Path = SCRIPT_DIR, preview_transcript: str = "",
+    ) -> "RunConfig":
         kb_dir = dream_config.resolve_kb_dir()
         env, d = _load_merged_env(kb_dir), dream_config.DEFAULTS
         g = lambda k, dv="": env[k] if env.get(k) else dv
@@ -177,7 +182,7 @@ class RunConfig:
         child_env = {k: v for k, v in env.items() if k != "DREAM_HTTP_KEY"}
         child_env.update({"KB_DIR": str(kb_dir), "DREAM_EMBED_PROVIDER": ep, "DREAM_EMBED_MODEL": g("DREAM_EMBED_MODEL", "bge-m3"), "DREAM_EMBED_URL": eurl, "DREAM_EMBED_API_KEY": g("DREAM_EMBED_API_KEY", ""), "DREAM_EMBED_TIMEOUT_MS": g("DREAM_EMBED_TIMEOUT_MS", "150")})
         return cls(
-            kb_dir=kb_dir, script_dir=script_dir, repo_dir=script_dir.parent, env=child_env, dry_run=dry_run, force=force, mode=mode,
+            kb_dir=kb_dir, script_dir=script_dir, repo_dir=script_dir.parent, env=child_env, dry_run=dry_run, force=force, mode=mode, preview_transcript=preview_transcript,
             dream_sources=g("DREAM_SOURCES", d["DREAM_SOURCES"]), min_hours=g("MIN_HOURS", d["MIN_HOURS"]),
             min_idle_minutes=g("MIN_IDLE_MINUTES", d["MIN_IDLE_MINUTES"]), max_lookback_days=g("MAX_LOOKBACK_DAYS", d["MAX_LOOKBACK_DAYS"]),
             min_new_sessions=gi("MIN_NEW_SESSIONS", 1), min_new_tokens=gi("MIN_NEW_TOKENS", 1500),
@@ -588,6 +593,23 @@ class DreamOrchestrator:
             dur = f" {ls['duration_sec']}s" if ls.get("duration_sec") is not None else ""
             print(f"LAST_OK:  {ls.get('timestamp', '?')} ({ls.get('status', 'success')}{dur}) — {ls.get('message', '')}")
         print(f"pending: {len(_load_pending_list(c.dream_dir, readonly=True))} file(s)")
+        if data and isinstance(data.get("compiler"), dict):
+            cs = data["compiler"]
+            cd = data.get("compiler_detail") if isinstance(data.get("compiler_detail"), dict) else {}
+            rsum = ""
+            if cd.get("reason_counts"):
+                with contextlib.suppress(Exception):
+                    import dream_compiler as _dc
+                    rsum = _dc.format_reason_summary(cd["reason_counts"])
+            print(f"COMPILER: applied={cs.get('applied', 0)} quarantined={cs.get('quarantined', 0)}" + (f" [{rsum}]" if rsum else ""))
+        with contextlib.suppress(Exception):
+            import dream_compiler as _dc
+            qinv = _dc.list_quarantine(c.kb_dir, limit=5)
+            if qinv["total_items"] > 0:
+                qsum = _dc.format_reason_summary(qinv.get("reason_counts") or {})
+                print(f"QUARANTINE: {qinv['total_items']} item(s) across {qinv['runs_count']} run(s)" + (f" [{qsum}]" if qsum else "") + " — run 'dream_gate.sh quarantine list'")
+            elif c.distill_mode == "compiler":
+                print("QUARANTINE: clean (0 items)")
         if c.status_file.is_file():
             st_raw = c.status_file.read_text(encoding="utf-8", errors="replace")
             print("--- last-auto-run.json ---"); sys.stdout.write(st_raw + ("" if not st_raw or st_raw.endswith("\n") else "\n"))
@@ -607,6 +629,65 @@ class DreamOrchestrator:
 
     def cmd_reset_breaker(self) -> int:
         self.write_status("breaker_reset", "circuit breaker reset manually"); print("BREAKER_RESET consecutive_failures=0 circuit_open=false"); return 0
+
+    def cmd_preview_compiler(self) -> int:
+        """Non-destructive shadow preview of compiler mode (read-only extract + unified diff, zero disk writes)."""
+        import dream_compiler
+
+        c = self.cfg
+        c.distill_mode = "compiler"
+        tr_dir = (c.dream_dir / "transcripts").resolve()
+        if c.preview_transcript:
+            fn = c.preview_transcript.strip()
+            if not fn or "/" in fn or "\\" in fn or "\x00" in fn or fn in (".", "..") or fn.startswith(".") or Path(fn).name != fn:
+                print(f"ERROR: invalid transcript filename: {fn!r}", file=sys.stderr)
+                return 2
+            tpath = c.dream_dir / "transcripts" / fn
+            if not dream_io.is_within(tpath, tr_dir) or not tpath.is_file():
+                print(f"ERROR: transcript not found under {tr_dir}: {fn}", file=sys.stderr)
+                return 2
+            targets = [fn]
+        else:
+            targets = self._sanitize_pending(prune_disk=False)
+            if not targets:
+                print("没有待处理的 pending transcript 可预览。")
+                print("提示：可先运行 `dream_gate.sh export` 导出新会话，或使用 `dream_always_on.sh --preview-compiler=<文件名>` 指定已有 transcript 试跑。")
+                return 0
+        self.runner_analyzer = self.resolve_runner("analyzer")
+        if self.runner_analyzer in ("none", "invalid"):
+            print("ERROR: 未检测到可用 runner（请安装 claude/codex/kimi 或配置 DREAM_RUNNER=http）", file=sys.stderr)
+            return 1
+        if self.runner_analyzer == "http" and not c.analyzer_model:
+            print("ERROR: http runner 需要设置 ANALYZER_MODEL", file=sys.stderr)
+            return 1
+        use_color = sys.stdout.isatty()
+        print(f"=== Compiler Shadow Preview (read-only, 0 disk writes) ===")
+        print(f"KB_DIR={c.kb_dir} | runner={self.runner_analyzer}/{c.analyzer_model or '<default>'} | transcripts={len(targets)}")
+        analyzed_ok, analyzed_fail = self._stage_analyze(targets)
+        if not analyzed_ok:
+            print(f"ERROR: Extractor failed on all {len(targets)} transcript(s): {', '.join(analyzed_fail)}", file=sys.stderr)
+            return 1
+        preview_rid = "preview-" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        max_shrink = dream_io.safe_float(c.max_shrink_ratio, 0.25)
+        any_valid = False
+        for fn in analyzed_ok:
+            raw_out = self._last_analyzer_outputs.get(fn, "")
+            batch, err = dream_compiler.extract_patch_batch(raw_out)
+            print(f"\n--- Transcript: {fn} ---")
+            if batch is None:
+                print(f"ERROR: PatchBatch parse failed: {err}", file=sys.stderr)
+                continue
+            any_valid = True
+            rep = dream_compiler.compile_patch_batch(
+                c.kb_dir, batch, preview_rid, max_shrink_ratio=max_shrink,
+                dry_run=True, include_diff=True, write_quarantine=False,
+            )
+            print(dream_compiler.format_compile_report({**rep, "dry_run": True}, color=use_color, show_diff=True))
+        if not any_valid:
+            return 1
+        print("\n提示：以上为只读预览，未修改任何知识库文件或 pending 队列。")
+        print("确认效果后，可在 always-on.env 设置 DREAM_DISTILL_MODE=compiler 或在 Dashboard「蒸馏配置」一键切换。")
+        return 0
 
     def probe_model(self, role: str, model: str) -> bool:
         cmd, cwd, env, stdin_text, tmo, err_msg = self._build_runner_cmd(role, model, self.cfg.preflight_budget_usd, PREFLIGHT_PROBE_PROMPT, probe=True)
@@ -817,6 +898,7 @@ class DreamOrchestrator:
         c.dream_dir.mkdir(parents=True, exist_ok=True); c.logs_dir.mkdir(parents=True, exist_ok=True)
         if c.mode == "status": return self.cmd_status()
         if c.mode == "reset_breaker": return self.cmd_reset_breaker()
+        if c.mode == "preview_compiler": return self.cmd_preview_compiler()
         if not c.force:
             st = dream_store.load_status(c.kb_dir, readonly=True)
             if isinstance(st, dict) and st.get("circuit_open"):
@@ -907,6 +989,7 @@ class DreamOrchestrator:
         total_applied = 0
         total_quarantined = 0
         total_idx = 0
+        merged_reasons: Dict[str, int] = {}
         q_file = ""
         max_shrink = dream_io.safe_float(c.max_shrink_ratio, 0.25)
         for fn, batch in valid_batches:
@@ -914,15 +997,30 @@ class DreamOrchestrator:
             total_applied += int(rep.get("applied", 0))
             total_quarantined += int(rep.get("quarantined", 0))
             total_idx += int(rep.get("index_updated", 0))
+            for cat, cnt in (rep.get("reason_counts") or {}).items():
+                merged_reasons[cat] = merged_reasons.get(cat, 0) + int(cnt)
             if rep.get("quarantine_file"):
                 q_file = str(rep["quarantine_file"])
-            self.log.info(f"Compiler [{fn}]: applied={rep['applied']} quarantined={rep['quarantined']} index_updated={rep['index_updated']}")
+            r_str = dream_compiler.format_reason_summary(rep.get("reason_counts") or {})
+            self.log.info(
+                f"Compiler [{fn}]: applied={rep['applied']} quarantined={rep['quarantined']} index_updated={rep['index_updated']}"
+                + (f" [{r_str}]" if r_str else "")
+            )
+        self._last_compiler_detail = {
+            "index_updated": total_idx,
+            "reason_counts": dict(sorted(merged_reasons.items(), key=lambda kv: (-kv[1], kv[0]))),
+            "quarantine_run_id": self.run_ts if total_quarantined else "",
+        }
         if q_file:
-            self.log.info(f"Compiler quarantine saved: {q_file}")
+            summary_str = dream_compiler.format_reason_summary(merged_reasons)
+            self.log.info(f"Compiler quarantine saved: {q_file}" + (f" ({summary_str})" if summary_str else ""))
+            self.log.info(f"Inspect quarantined patches: dream_gate.sh quarantine show {self.run_ts}")
         stats = {"applied": total_applied, "quarantined": total_quarantined}
         if total_applied == 0 and total_quarantined > 0:
+            summary_str = dream_compiler.format_reason_summary(merged_reasons)
             return kept_ok, updated_fail, stats, (
-                "validation_failed", f"compiler quarantined all {total_quarantined} patch(es) (0 applied)",
+                "validation_failed",
+                f"compiler quarantined all {total_quarantined} patch(es)" + (f" [{summary_str}]" if summary_str else "") + " (0 applied)",
             )
         return kept_ok, updated_fail, stats, None
 
@@ -959,6 +1057,7 @@ class DreamOrchestrator:
         if not analyzed_ok:
             return self._abort_stage("analyzer_failed", f"0/{len(pending_files)} transcripts analyzed", "ERROR: All analyzer runs failed; keeping pending.json intact.", analyzed_fail=len(analyzed_fail))
         compiler_stats: Optional[Dict[str, int]] = None
+        self._last_compiler_detail: Optional[Dict[str, Any]] = None
         if c.distill_mode == "compiler":
             t_org = time.time()
             analyzed_ok, analyzed_fail, compiler_stats, comp_err = self._stage_compile(analyzed_ok, analyzed_fail)
@@ -1010,33 +1109,52 @@ class DreamOrchestrator:
         if usage: extra["usage"] = usage
         if recall_eval: extra["recall_eval"] = recall_eval
         if compiler_stats is not None: extra["compiler"] = compiler_stats
+        if self._last_compiler_detail is not None: extra["compiler_detail"] = self._last_compiler_detail
         status = "partial_success" if analyzed_fail else "success"
         final_msg = f"ok={len(analyzed_ok)} fail={len(analyzed_fail)}, remaining kept in pending.json" if analyzed_fail else f"distilled {len(analyzed_ok)} transcript(s), validated {len(touched)} file(s)"
+        if compiler_stats is not None and compiler_stats.get("quarantined", 0) > 0:
+            r_hint = ""
+            if self._last_compiler_detail and self._last_compiler_detail.get("reason_counts"):
+                with contextlib.suppress(Exception):
+                    import dream_compiler as _dc
+                    r_hint = _dc.format_reason_summary(self._last_compiler_detail["reason_counts"])
+            final_msg += f" | compiler: applied={compiler_stats['applied']} quarantined={compiler_stats['quarantined']}" + (f" ({r_hint})" if r_hint else "")
         self.record_run_ledger(status, final_msg, len(analyzed_ok), len(analyzed_fail), len(touched), sim_open, recall_eval=recall_eval, compiler=compiler_stats)
         self.write_status(status, final_msg, extra); self.log.info("=== Always-On Dream Complete ==="); return 0
 
 
-def parse_cli_args(argv: Sequence[str]) -> Tuple[Optional[Tuple[bool, bool, str]], int]:
-    dry_run, force, mode = False, False, "run"
-    for arg in argv:
+def parse_cli_args(argv: Sequence[str]) -> Tuple[Optional[Tuple[bool, bool, str, str]], int]:
+    dry_run, force, mode, preview_tr = False, False, "run", ""
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
         if arg == "--dry-run": dry_run = True
         elif arg == "--force": force = True
         elif arg == "--status": mode = "status"
         elif arg == "--reset-breaker": mode = "reset_breaker"
+        elif arg == "--preview-compiler":
+            mode = "preview_compiler"
+            if i + 1 < len(argv) and not argv[i + 1].startswith("-"):
+                preview_tr = argv[i + 1]
+                i += 1
+        elif arg.startswith("--preview-compiler="):
+            mode = "preview_compiler"
+            preview_tr = arg.split("=", 1)[1]
         elif arg in ("-h", "--help"):
             print(USAGE_TEXT)
             return None, 0
         else:
             print(f"未知参数: {arg}", file=sys.stderr)
             return None, 2
-    return (dry_run, force, mode), 0
+        i += 1
+    return (dry_run, force, mode, preview_tr), 0
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parsed, rc = parse_cli_args(sys.argv[1:] if argv is None else argv)
     if parsed is None: return rc
-    dry_run, force, mode = parsed
-    return DreamOrchestrator(cfg=RunConfig.from_env(dry_run=dry_run, force=force, mode=mode)).run()
+    dry_run, force, mode, preview_tr = parsed
+    return DreamOrchestrator(cfg=RunConfig.from_env(dry_run=dry_run, force=force, mode=mode, preview_transcript=preview_tr)).run()
 
 
 if __name__ == "__main__":

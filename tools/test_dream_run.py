@@ -595,6 +595,78 @@ class DreamRunHelpersTestCase(unittest.TestCase):
             self.assertEqual(rc_chk, 0)
             self.assertTrue(due)
 
+    def test_preview_compiler_shadow_mode_is_readonly_and_prints_diff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kb = root / "kb"
+            (kb / "projects" / "demo").mkdir(parents=True)
+            tr_dir = kb / ".dream" / "transcripts"
+            tr_dir.mkdir(parents=True)
+            (kb / "_index.md").write_text("# 项目知识库索引\n\n## 项目: demo\n", encoding="utf-8")
+            (tr_dir / "t1.txt").write_text("PROJECT_HINT: demo\n[u-1] user [trust=owner]\n影子试跑不能改写磁盘或清空队列。\n", encoding="utf-8")
+            (kb / ".dream" / "pending.json").write_text('["t1.txt"]\n', encoding="utf-8")
+
+            mock_bin = root / "bin"
+            mock_bin.mkdir()
+            batch = {
+                "version": 1,
+                "patches": [
+                    {
+                        "op": "upsert_note",
+                        "target": "projects/demo/shadow-note.md",
+                        "name": "shadow-note",
+                        "description": "影子试跑验证条目",
+                        "type": "decision",
+                        "confidence": "high",
+                        "valid_from": "2026-12-03",
+                        "source_document": "t1.txt",
+                        "source_quote": "影子试跑不能改写磁盘或清空队列。",
+                        "body": "## 影子预览\n\n仅输出 Diff，不写磁盘。\n",
+                    }
+                ],
+            }
+            mock_claude = mock_bin / "claude"
+            mock_claude.write_text(
+                "#!/usr/bin/env python3\nimport json, sys\nsys.stdin.read()\n"
+                f"print(json.dumps({json.dumps(batch, ensure_ascii=False)}, ensure_ascii=False))\n",
+                encoding="utf-8",
+            )
+            mock_claude.chmod(0o755)
+
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("ANALYZER_", "ORGANIZER_", "DREAM_"))}
+            env.update({"KB_DIR": str(kb), "PATH": f"{mock_bin}:{os.environ.get('PATH', '')}", "DREAM_RUNNER": "claude", "DREAM_NOTIFY": "0"})
+            r = subprocess.run([sys.executable, str(TOOLS / "dream_run.py"), "--preview-compiler"], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("Compiler Shadow Preview", r.stdout)
+            self.assertIn("--- Diff Preview ---", r.stdout)
+            self.assertIn("shadow-note.md", r.stdout)
+            # Strictly read-only: no note written, no quarantine, pending & status untouched
+            self.assertFalse((kb / "projects" / "demo" / "shadow-note.md").exists())
+            self.assertFalse((kb / ".dream" / "quarantine").exists())
+            self.assertFalse((kb / ".dream" / "last-auto-run.json").exists())
+            self.assertEqual(json.loads((kb / ".dream" / "pending.json").read_text(encoding="utf-8")), ["t1.txt"])
+
+    def test_status_shows_compiler_and_quarantine_summary(self) -> None:
+        import dream_compiler
+
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = Path(tmp)
+            (kb / ".dream" / "transcripts").mkdir(parents=True)
+            (kb / "_index.md").write_text("# 索引\n", encoding="utf-8")
+            (kb / ".dream" / "transcripts" / "t1.txt").write_text("真实内容\n", encoding="utf-8")
+            dream_compiler.compile_patch_batch(
+                kb,
+                {"version": 1, "patches": [{"op": "upsert_note", "target": "projects/demo/x.md", "name": "x", "description": "d", "type": "pitfall", "confidence": "high", "valid_from": "2026-12-03", "source_document": "t1.txt", "source_quote": "缺失引文", "body": "b\n"}]},
+                run_id="st-q-1",
+            )
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("ANALYZER_", "ORGANIZER_", "DREAM_"))}
+            env.update({"KB_DIR": str(kb), "DREAM_DISTILL_MODE": "compiler"})
+            r = subprocess.run([sys.executable, str(TOOLS / "dream_run.py"), "--status"], env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("DISTILL: compiler", r.stdout)
+            self.assertIn("QUARANTINE: 1 item(s) across 1 run(s)", r.stdout)
+            self.assertIn("dream_gate.sh quarantine list", r.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

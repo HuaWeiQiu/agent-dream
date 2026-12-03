@@ -475,6 +475,144 @@ class DreamCompilerTestCase(unittest.TestCase):
             hit_idx = next(i for i, ln in enumerate(idx_lines) if "[[real-entry]]" in ln)
             self.assertIn(hit_idx, nf, f"Entry was inserted inside fenced block:\n" + "\n".join(idx_lines))
 
+    def test_diff_preview_pretty_report_and_reason_taxonomy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = _init_kb(Path(tmp))
+            fake_secret = "sk-" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6"
+            batch = {
+                "version": 1,
+                "patches": [
+                    {
+                        "op": "upsert_note",
+                        "target": "projects/demo/diff-note.md",
+                        "name": "diff-note",
+                        "description": "测试 Unified Diff 预览",
+                        "type": "decision",
+                        "confidence": "high",
+                        "valid_from": "2026-12-03",
+                        "source_document": "s1.txt",
+                        "source_quote": "决定把超时统一改为 30 秒，避免冷启动偶发失败。",
+                        "body": "## 决策\n\n统一超时为 30 秒。\n",
+                    },
+                    {
+                        "op": "upsert_note",
+                        "target": "projects/demo/bad-prov.md",
+                        "name": "bad-prov",
+                        "description": "坏引文",
+                        "type": "pitfall",
+                        "confidence": "high",
+                        "valid_from": "2026-12-03",
+                        "source_document": "s1.txt",
+                        "source_quote": "这句不存在于 transcript 中的引文。",
+                        "body": "正文\n",
+                    },
+                    {
+                        "op": "upsert_note",
+                        "target": "projects/demo/bad-sec.md",
+                        "name": "bad-sec",
+                        "description": "坏凭证",
+                        "type": "pitfall",
+                        "confidence": "high",
+                        "valid_from": "2026-12-03",
+                        "source_document": "s1.txt",
+                        "source_quote": "决定把超时统一改为 30 秒，避免冷启动偶发失败。",
+                        "body": f"leak={fake_secret}\n",
+                    },
+                ],
+            }
+            rep = dream_compiler.compile_patch_batch(kb, batch, run_id="ux-01", dry_run=True, include_diff=True)
+            self.assertEqual(rep["applied"], 1)
+            self.assertEqual(rep["quarantined"], 2)
+            self.assertEqual(rep["reason_counts"].get("provenance"), 1)
+            self.assertEqual(rep["reason_counts"].get("credential"), 1)
+            self.assertEqual(len(rep["diffs"]), 1)
+            self.assertEqual(rep["diffs"][0]["action"], "create")
+            self.assertIn("+统一超时为 30 秒。", rep["diffs"][0]["diff"])
+            self.assertFalse((kb / "projects" / "demo" / "diff-note.md").exists())
+
+            r = subprocess.run(
+                [sys.executable, str(TOOLS / "dream_compiler.py"), "--kb-dir", str(kb), "--run-id", "ux-02", "--dry-run", "--pretty", "--diff"],
+                input=json.dumps(batch, ensure_ascii=False),
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("[DRY-RUN]", r.stdout)
+            self.assertIn("引文/溯源未命中", r.stdout)
+            self.assertIn("疑似凭证拦截", r.stdout)
+            self.assertIn("--- Diff Preview ---", r.stdout)
+
+    def test_quarantine_list_show_replay_and_dismiss_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = _init_kb(Path(tmp))
+            tr_path = kb / ".dream" / "transcripts" / "s1.txt"
+            batch = {
+                "version": 1,
+                "patches": [
+                    {
+                        "op": "upsert_note",
+                        "target": "projects/demo/replayable.md",
+                        "name": "replayable",
+                        "description": "修复引文后可重放通过的条目",
+                        "type": "decision",
+                        "confidence": "high",
+                        "valid_from": "2026-12-03",
+                        "source_document": "s1.txt",
+                        "source_quote": "后来补充进来的关键溯源原文。",
+                        "body": "## 重放成功\n\n重放验证通过。\n",
+                    },
+                    {
+                        "op": "unknown_op",
+                        "target": "projects/demo/never.md",
+                    },
+                ],
+            }
+            rep = dream_compiler.compile_patch_batch(kb, batch, run_id="q-run-1")
+            self.assertEqual(rep["applied"], 0)
+            self.assertEqual(rep["quarantined"], 2)
+
+            inv = dream_compiler.list_quarantine(kb)
+            self.assertEqual(inv["runs_count"], 1)
+            self.assertEqual(inv["total_items"], 2)
+            detail = dream_compiler.show_quarantine(kb, "q-run-1")
+            self.assertIsNotNone(detail)
+            assert detail is not None
+            self.assertEqual(detail["count"], 2)
+
+            # Fix transcript so item #0 now passes provenance
+            tr_path.write_text(tr_path.read_text(encoding="utf-8") + "\n后来补充进来的关键溯源原文。\n", encoding="utf-8")
+
+            # 1) dry-run replay with diff must not write disk or remove quarantine
+            dry_rp = dream_compiler.replay_quarantine(kb, "q-run-1", indices=[0], dry_run=True, include_diff=True)
+            self.assertEqual(dry_rp["applied"], 1)
+            self.assertEqual(dry_rp["still_quarantined"], 0)
+            self.assertEqual(len(dry_rp["diffs"]), 1)
+            self.assertFalse((kb / "projects" / "demo" / "replayable.md").exists())
+            self.assertEqual(dream_compiler.list_quarantine(kb)["total_items"], 2)
+
+            # 2) real replay applies item #0 and leaves only item #1 in quarantine
+            real_rp = dream_compiler.replay_quarantine(kb, "q-run-1", indices=[0], dry_run=False)
+            self.assertEqual(real_rp["applied"], 1)
+            self.assertEqual(real_rp["remaining_in_run"], 1)
+            self.assertTrue((kb / "projects" / "demo" / "replayable.md").is_file())
+            self.assertIn("[[replayable]]", (kb / "_index.md").read_text(encoding="utf-8"))
+
+            # 3) CLI via dream_gate.sh quarantine list works end-to-end
+            import os
+
+            env = {**os.environ, "KB_DIR": str(kb)}
+            r_gate = subprocess.run(
+                ["/bin/bash", str(TOOLS / "dream_gate.sh"), "quarantine", "list", "--json"],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(r_gate.returncode, 0, r_gate.stderr)
+            self.assertEqual(json.loads(r_gate.stdout)["total_items"], 1)
+
+            # 4) dismiss remaining item cleans up the file completely
+            dm = dream_compiler.dismiss_quarantine(kb, "q-run-1", indices=[1])
+            self.assertEqual(dm["dismissed_items"], 1)
+            self.assertEqual(dm["remaining_in_run"], 0)
+            self.assertEqual(dream_compiler.list_quarantine(kb)["total_items"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

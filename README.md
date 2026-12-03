@@ -48,15 +48,15 @@ $KB_DIR/                                # 默认 ~/knowledge，可用 KB_DIR 覆
 ```text
 tools/
   bootstrap.sh             新机器一键部署（初始化空白知识库与同义词表、挂接各 Agent 规则/Skill/stdio MCP 与 Claude 自动联想/赫布强化 Hook）
-  dream_gate.sh            触发闸门：窗口检查 / 多源导出 / pending 队列 / mark-done 推进 / history / undo / salvage
-  dream_always_on.sh       Always-On 轻量 Bash 启动器（加载 PATH 与 always-on.env 后 exec 转交 dream_run.py，兼容 launchd）
-  dream_run.py             Always-On Python 阶段状态机（熔断/预检/锁/并发 Analyzer 或 Patch IR 编译器模式/校验/治理回滚/召回评测/GC）
+  dream_gate.sh            触发闸门：窗口检查 / 多源导出 / pending 队列 / mark-done 推进 / history / undo / salvage / quarantine
+  dream_always_on.sh       Always-On 轻量 Bash 启动器（加载 PATH 与 always-on.env 后 exec 转交 dream_run.py，兼容 launchd；支持 `--preview-compiler` 无损试跑）
+  dream_run.py             Always-On Python 阶段状态机（熔断/预检/锁/并发 Analyzer 或 Patch IR 编译器模式/影子预览/校验/治理回滚/召回评测/GC）
   dream_store.py           统一 SQLite WAL 运行态持久库（.dream/runtime.db，收口 11 张状态/游标/队列/账本/赫布/打捞/快照表，平滑迁移并支持纯 SQLite 模式）
-  dream_compiler.py        Patch/Claim IR 确定性蒸馏编译器（逐条溯源/脱敏/军规预检、坏补丁单条隔离进 .dream/quarantine/、规范 Markdown 渲染与确定性 _index.md 维护）
+  dream_compiler.py        Patch/Claim IR 确定性蒸馏编译器（逐条溯源/脱敏/军规预检、彩色 Diff 预览、`quarantine list|show|replay|dismiss` 闭环、规范 Markdown 渲染与确定性 _index.md 维护）
   dream_governance.py      防退化治理引擎：snapshot(CAS 去重) / check-diff / undo / history / salvage（锁定军规防删、25% 缩减上限、90 天回滚）
   dream_brain.py           类人脑记忆图谱与激活扩散召回引擎（SQLite 原生 FTS5 Schema v3 + Hybrid Seed + 2 跳 PPR + SAG 2.0 + 三路赫布 + `eval` 召回基准评测）
   dream_brain_mcp.py       跨 Agent 零依赖 stdio MCP 服务（暴露 brain_recall / brain_read 分级防注入外壳 / brain_stats 含熔断告警 / brain_brief 开工简报 / brain_dashboard 状态快照）
-  dream_dashboard.py       状态面板：一份 collect() 三种出口（--json 快照 / --serve 本地 HTTP / MCP brain_dashboard），含可编辑蒸馏配置页（写回 always-on.env，自动备份）
+  dream_dashboard.py       状态面板：一份 collect() 三种出口（--json 快照 / --serve 本地 HTTP / MCP brain_dashboard），含「编译器 & 隔离区」试放行 Diff / 重放 / 忽略与可编辑蒸馏配置页（支持一键切换 `DREAM_DISTILL_MODE`）
   dream-panel/             macOS WKWebView 原生壳（main.swift + build.sh → /Applications/dream.app）
   dream_http_chat.py       http runner 的 OpenAI 兼容沙箱工具循环客户端（纯标准库，5 文件工具，乐观锁 sha256 + 历史读折叠 + token 统计）
   install_launchd.sh       macOS launchd 定时唤醒一键安装/卸载/状态查询

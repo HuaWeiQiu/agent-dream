@@ -366,11 +366,13 @@ class DreamBrainMCPServer:
             snap = importlib.import_module("dream_dashboard").collect(self.kb_dir)
         except Exception as exc:  # pragma: no cover
             return _tool_result(f"dashboard collect failed: {exc}", is_error=True)
-        h, L, S = snap["health"], snap["last_run"], snap["scheduler"]
+        h, L, S, C = snap["health"], snap["last_run"], snap["scheduler"], snap.get("compiler") or {}
+        cq = C.get("quarantine") or {}
         return _tool_result("\n".join([
             f"dream: {h['light']} {h['label']} | last_run={L.get('status')} ({h.get('last_run_age_min')} min ago) failures={h['consecutive_failures']} breaker_open={h['circuit_open']}",
             f"queue: pending={snap['queue']['pending']} lock_held={snap['queue']['lock_held']} | scheduler: launchd_loaded={S['loaded']} last_exit={S.get('last_exit')} next_in={S.get('next_run_in_min')} min",
             f"kb: notes={snap['kb']['notes_total']} projects={len(snap['kb']['projects'])} index_entries={snap['kb']['index'].get('entries')} over_200B={snap['kb']['index'].get('over_200_bytes')}",
+            f"compiler: mode={C.get('mode', 'legacy')} quarantine={cq.get('total_items', 0)} (runs={cq.get('runs_count', 0)}) pass_rate={C.get('pass_rate') if C.get('pass_rate') is not None else 'n/a'}",
             f"sim_open={snap['sim'].get('open_count')}",
             "runs: " + ", ".join(f"{r['run_id']}{'(undone)' if r['undone'] else ''}+{r['added']}~{r['modified']}" for r in snap["runs"][:5]),
         ]))

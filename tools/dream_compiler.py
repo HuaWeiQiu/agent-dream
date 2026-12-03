@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import difflib
 import json
 from pathlib import Path
 import re
@@ -625,8 +626,101 @@ def upsert_index_entries(kb_dir: Path, entries: Sequence[Dict[str, str]], *, dry
     return updated
 
 
+REASON_LABELS: Dict[str, str] = {
+    "provenance": "引文/溯源未命中",
+    "credential": "疑似凭证拦截",
+    "sandbox": "路径越界/沙箱拦截",
+    "governance": "治理/防缩水拦截",
+    "schema": "结构/字段非法",
+    "other": "其它原因",
+}
+
+
+def classify_reason(reason: str) -> str:
+    """Map a raw compiler rejection string to a stable UX category key."""
+    low = (reason or "").lower()
+    if any(k in low for k in ("credential", "secret", "token", "api_key", "private key")):
+        return "credential"
+    if any(k in low for k in ("source_quote", "source_document", "transcript", "quote not found", "provenance")):
+        return "provenance"
+    if any(k in low for k in ("sandbox", "traversal", "hidden", ".dream", "non-index", "must be under", "illegal target", "propose_sim must target", "propose_sim resolved target")):
+        return "sandbox"
+    if any(k in low for k in ("shrink", "governance", "confidence", "conflict", "locked")):
+        return "governance"
+    if any(k in low for k in ("unsupported op", "missing", "must be", "invalid", "frontmatter", "render", "json object")):
+        return "schema"
+    return "other"
+
+
+def summarize_reasons(records: Sequence[Dict[str, Any]]) -> Dict[str, int]:
+    """Count quarantine items per reason category (each item counted once per distinct category)."""
+    counts: Dict[str, int] = {}
+    for rec in records:
+        cats = rec.get("categories")
+        if not isinstance(cats, list) or not cats:
+            cats = sorted({classify_reason(str(r)) for r in (rec.get("reasons") or [])}) or ["other"]
+        for cat in cats:
+            c = str(cat) if str(cat) in REASON_LABELS else "other"
+            counts[c] = counts.get(c, 0) + 1
+    return dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
+def format_reason_summary(reason_counts: Dict[str, int]) -> str:
+    if not reason_counts:
+        return ""
+    return ", ".join(f"{cnt}× {REASON_LABELS.get(cat, cat)}" for cat, cnt in reason_counts.items() if cnt > 0)
+
+
+def _build_unified_diff(rel: str, old_text: Optional[str], new_text: str, *, max_lines: int = 120) -> Dict[str, Any]:
+    old_lines = (old_text or "").splitlines()
+    new_lines = new_text.splitlines()
+    diff_lines = list(
+        difflib.unified_diff(
+            old_lines,
+            new_lines,
+            fromfile=f"a/{rel}" if old_text is not None else "/dev/null",
+            tofile=f"b/{rel}",
+            lineterm="",
+            n=2,
+        )
+    )
+    added = sum(1 for ln in diff_lines if ln.startswith("+") and not ln.startswith("+++"))
+    removed = sum(1 for ln in diff_lines if ln.startswith("-") and not ln.startswith("---"))
+    truncated = len(diff_lines) > max_lines
+    shown = diff_lines[:max_lines]
+    if truncated:
+        shown.append(f"... ({len(diff_lines) - max_lines} more diff lines truncated)")
+    return {
+        "target": rel,
+        "action": "create" if old_text is None else "update",
+        "added_lines": added,
+        "removed_lines": removed,
+        "truncated": truncated,
+        "diff": "\n".join(shown),
+    }
+
+
+def _summarize_quarantine_item(rec: Dict[str, Any]) -> Dict[str, Any]:
+    reasons = [str(r) for r in (rec.get("reasons") or [])]
+    cats = sorted({classify_reason(r) for r in reasons}) or ["other"]
+    patch = rec.get("patch") if isinstance(rec.get("patch"), dict) else {}
+    quote = str(patch.get("source_quote") or "").strip()
+    desc = str(patch.get("description") or patch.get("title") or "").strip()
+    return {
+        "index": int(rec.get("index", 0)),
+        "target": str(rec.get("target") or ""),
+        "op": str(rec.get("op") or ""),
+        "categories": cats,
+        "reasons": reasons,
+        "source_document": str(patch.get("source_document") or ""),
+        "source_quote": (quote[:140] + "…") if len(quote) > 140 else quote,
+        "description": (desc[:140] + "…") if len(desc) > 140 else desc,
+    }
+
+
 def compile_patch_batch(
-    kb_dir: Path, batch: Dict[str, Any], run_id: str, max_shrink_ratio: float = 0.25, dry_run: bool = False,
+    kb_dir: Path, batch: Dict[str, Any], run_id: str, max_shrink_ratio: float = 0.25,
+    dry_run: bool = False, *, include_diff: bool = False, write_quarantine: bool = True,
 ) -> Dict[str, Any]:
     """Compile a PatchBatch v1 with independent per-patch verification and quarantine."""
     rid = _sanitize_run_id(run_id)
@@ -640,7 +734,7 @@ def compile_patch_batch(
     val_mod = _validate_mod()
     transcript_dir = kb_root / ".dream" / "transcripts"
     t_index, transcript_cache = val_mod.TranscriptIndex(transcript_dir), {}
-    applied_files, quarantined_records, index_entries, staged = [], [], [], {}
+    applied_files, quarantined_records, index_entries, staged, orig_texts, diffs = [], [], [], {}, {}, []
 
     with dream_io.file_lock(kb_root / ".dream" / ".compiler.lock"):
         for idx, patch in enumerate(valid_batch["patches"]):
@@ -662,6 +756,8 @@ def compile_patch_batch(
                     existing_text = target_path.read_text(encoding="utf-8", errors="replace")
                 except OSError as exc:
                     reasons.append(f"failed to read existing target {rel}: {exc}")
+            if rel not in orig_texts:
+                orig_texts[rel] = existing_text
             candidate_text, idx_entry, render_errs = _render_candidate(op, patch, rel, target_path, existing_text)
             reasons.extend(render_errs)
             reasons.extend(_check_credentials(patch, candidate_text, rel, target_path))
@@ -677,13 +773,19 @@ def compile_patch_batch(
             if idx_entry is not None:
                 index_entries.append(idx_entry)
 
+        if include_diff:
+            for rel, new_text in staged.items():
+                diffs.append(_build_unified_diff(rel, orig_texts.get(rel), new_text))
+
         index_updated = upsert_index_entries(kb_root, index_entries, dry_run=dry_run) if index_entries else 0
+        safe_records = _redact_obj(quarantined_records) if quarantined_records else []
+        quarantined_items = [_summarize_quarantine_item(r) for r in safe_records]
+        reason_counts = summarize_reasons(quarantined_items)
         quarantine_file = ""
-        if quarantined_records:
+        if safe_records:
             q_path = kb_root / ".dream" / "quarantine" / f"{rid}.json"
             quarantine_file = str(q_path)
-            if not dry_run:
-                safe_records = _redact_obj(quarantined_records)
+            if not dry_run and write_quarantine:
                 prev = dream_io.load_json(q_path, None)
                 prev_items = prev["quarantined"] if isinstance(prev, dict) and isinstance(prev.get("quarantined"), list) else []
                 dream_io.save_json(
@@ -692,23 +794,387 @@ def compile_patch_batch(
                     mode=0o600,
                 )
 
-    return {
+    res: Dict[str, Any] = {
         "applied": len(applied_files),
-        "quarantined": len(quarantined_records),
+        "quarantined": len(safe_records),
         "index_updated": index_updated,
         "quarantine_file": quarantine_file,
         "applied_files": applied_files,
+        "reason_counts": reason_counts,
+        "quarantined_items": quarantined_items,
+    }
+    if include_diff:
+        res["diffs"] = diffs
+    return res
+
+
+def _quarantine_dir(kb_dir: Path) -> Path:
+    return Path(kb_dir).expanduser().resolve() / ".dream" / "quarantine"
+
+
+def list_quarantine(kb_dir: Path, *, limit: int = 50) -> Dict[str, Any]:
+    """Read-only inventory of all quarantined compiler patches (newest runs first)."""
+    qdir = _quarantine_dir(kb_dir)
+    if not qdir.is_dir():
+        return {"runs_count": 0, "total_items": 0, "reason_counts": {}, "runs": []}
+    files = sorted((p for p in qdir.glob("*.json") if p.is_file() and not p.name.startswith(".")), key=lambda p: p.name, reverse=True)
+    runs: List[Dict[str, Any]] = []
+    all_items: List[Dict[str, Any]] = []
+    for p in files:
+        raw = dream_io.load_json(p, None)
+        if not isinstance(raw, dict) or not isinstance(raw.get("quarantined"), list):
+            continue
+        items = [_summarize_quarantine_item(r) for r in raw["quarantined"] if isinstance(r, dict)]
+        if not items:
+            continue
+        all_items.extend(items)
+        if limit <= 0 or len(runs) < limit:
+            runs.append({
+                "run_id": str(raw.get("run_id") or p.stem),
+                "updated_at": str(raw.get("updated_at") or ""),
+                "count": len(items),
+                "reason_counts": summarize_reasons(items),
+                "items": items,
+            })
+    return {
+        "runs_count": len(runs),
+        "total_items": len(all_items),
+        "reason_counts": summarize_reasons(all_items),
+        "runs": runs,
     }
 
 
+def show_quarantine(kb_dir: Path, run_id: str) -> Optional[Dict[str, Any]]:
+    """Read-only detailed view of a single quarantined run."""
+    rid = _sanitize_run_id(run_id)
+    q_path = _quarantine_dir(kb_dir) / f"{rid}.json"
+    raw = dream_io.load_json(q_path, None)
+    if not isinstance(raw, dict) or not isinstance(raw.get("quarantined"), list):
+        return None
+    items = [_summarize_quarantine_item(r) for r in raw["quarantined"] if isinstance(r, dict)]
+    return {
+        "run_id": str(raw.get("run_id") or rid),
+        "updated_at": str(raw.get("updated_at") or ""),
+        "file": str(q_path),
+        "count": len(items),
+        "reason_counts": summarize_reasons(items),
+        "items": items,
+        "records": [r for r in raw["quarantined"] if isinstance(r, dict)],
+    }
+
+
+def replay_quarantine(
+    kb_dir: Path, run_id: str, *, indices: Optional[Sequence[int]] = None,
+    max_shrink_ratio: float = 0.25, dry_run: bool = False, include_diff: bool = False,
+) -> Dict[str, Any]:
+    """Re-verify (and optionally apply) quarantined patches from a prior run."""
+    rid = _sanitize_run_id(run_id)
+    kb_root = Path(kb_dir).expanduser().resolve()
+    q_path = _quarantine_dir(kb_root) / f"{rid}.json"
+    raw = dream_io.load_json(q_path, None)
+    if not isinstance(raw, dict) or not isinstance(raw.get("quarantined"), list):
+        raise FileNotFoundError(f"quarantine run not found: {rid}")
+    records = [r for r in raw["quarantined"] if isinstance(r, dict)]
+    wanted: Optional[Set[int]] = set(indices) if indices is not None else None
+    selected: List[Tuple[int, Dict[str, Any]]] = [
+        (pos, rec) for pos, rec in enumerate(records)
+        if wanted is None or int(rec.get("index", pos)) in wanted
+    ]
+    if not selected:
+        raise ValueError(f"no matching quarantine items for run_id={rid} indices={indices}")
+
+    batch = {"version": SCHEMA_VERSION, "patches": [rec.get("patch") for _, rec in selected]}
+    rep = compile_patch_batch(
+        kb_root, batch, rid, max_shrink_ratio=max_shrink_ratio,
+        dry_run=dry_run, include_diff=include_diff, write_quarantine=False,
+    )
+    failed_sub_indices = {int(it["index"]) for it in rep.get("quarantined_items", [])}
+    applied_positions = {pos for sub_i, (pos, _rec) in enumerate(selected) if sub_i not in failed_sub_indices}
+
+    remaining_count = len(records) - len(applied_positions)
+    if not dry_run and applied_positions:
+        with dream_io.file_lock(kb_root / ".dream" / ".compiler.lock"):
+            kept: List[Dict[str, Any]] = []
+            # Update reasons on still-failing replayed records while keeping untouched records intact
+            failed_by_sub = {int(it["index"]): it for it in rep.get("quarantined_items", [])}
+            sub_map = {pos: sub_i for sub_i, (pos, _rec) in enumerate(selected)}
+            for pos, rec in enumerate(records):
+                if pos in applied_positions:
+                    continue
+                if pos in sub_map and sub_map[pos] in failed_by_sub:
+                    updated_rec = dict(rec)
+                    updated_rec["reasons"] = failed_by_sub[sub_map[pos]]["reasons"]
+                    kept.append(updated_rec)
+                else:
+                    kept.append(rec)
+            remaining_count = len(kept)
+            if kept:
+                dream_io.save_json(
+                    q_path,
+                    {"version": SCHEMA_VERSION, "run_id": rid, "updated_at": dream_io.now_iso(utc=True), "quarantined": _redact_obj(kept)},
+                    mode=0o600,
+                )
+            elif q_path.exists():
+                q_path.unlink()
+
+    return {
+        "run_id": rid,
+        "dry_run": dry_run,
+        "selected": len(selected),
+        "applied": rep["applied"],
+        "still_quarantined": rep["quarantined"],
+        "remaining_in_run": remaining_count,
+        "applied_files": rep["applied_files"],
+        "index_updated": rep["index_updated"],
+        "reason_counts": rep["reason_counts"],
+        "quarantined_items": rep["quarantined_items"],
+        **({"diffs": rep["diffs"]} if include_diff else {}),
+    }
+
+
+def dismiss_quarantine(
+    kb_dir: Path, run_id: str = "", *, indices: Optional[Sequence[int]] = None, all_runs: bool = False,
+) -> Dict[str, Any]:
+    """Dismiss specific quarantined patches, one run, or all quarantine runs."""
+    kb_root = Path(kb_dir).expanduser().resolve()
+    qdir = _quarantine_dir(kb_root)
+    removed_items, removed_runs = 0, 0
+    with dream_io.file_lock(kb_root / ".dream" / ".compiler.lock"):
+        if all_runs:
+            if qdir.is_dir():
+                for p in sorted(qdir.glob("*.json")):
+                    if not p.is_file() or p.name.startswith("."):
+                        continue
+                    raw = dream_io.load_json(p, None)
+                    if isinstance(raw, dict) and isinstance(raw.get("quarantined"), list):
+                        removed_items += len(raw["quarantined"])
+                    p.unlink()
+                    removed_runs += 1
+            return {"dismissed_runs": removed_runs, "dismissed_items": removed_items, "remaining_in_run": 0}
+        rid = _sanitize_run_id(run_id)
+        q_path = qdir / f"{rid}.json"
+        if not q_path.is_file():
+            raise FileNotFoundError(f"quarantine run not found: {rid}")
+        raw = dream_io.load_json(q_path, None)
+        records = [r for r in raw["quarantined"] if isinstance(r, dict)] if (isinstance(raw, dict) and isinstance(raw.get("quarantined"), list)) else []
+        if indices is None:
+            removed_items = len(records)
+            q_path.unlink()
+            return {"run_id": rid, "dismissed_runs": 1, "dismissed_items": removed_items, "remaining_in_run": 0}
+        wanted = set(indices)
+        kept = [r for pos, r in enumerate(records) if int(r.get("index", pos)) not in wanted]
+        removed_items = len(records) - len(kept)
+        if kept:
+            dream_io.save_json(
+                q_path,
+                {"version": SCHEMA_VERSION, "run_id": rid, "updated_at": dream_io.now_iso(utc=True), "quarantined": _redact_obj(kept)},
+                mode=0o600,
+            )
+        else:
+            q_path.unlink()
+            removed_runs = 1
+        return {"run_id": rid, "dismissed_runs": removed_runs, "dismissed_items": removed_items, "remaining_in_run": len(kept)}
+
+
+def _ansi(text: str, code: str, enabled: bool) -> str:
+    return f"\033[{code}m{text}\033[0m" if enabled else text
+
+
+def format_compile_report(report: Dict[str, Any], *, color: bool = False, show_diff: bool = False, run_id: str = "") -> str:
+    """Format compile / dry-run / replay report into concise human-readable terminal output."""
+    applied = int(report.get("applied", 0))
+    quarantined = int(report.get("quarantined", report.get("still_quarantined", 0)))
+    idx_upd = int(report.get("index_updated", 0))
+    header_parts = [
+        _ansi(f"APPLIED={applied}", "1;32" if applied else "2", color),
+        _ansi(f"QUARANTINED={quarantined}", "1;33" if quarantined else "32", color),
+        f"INDEX_UPDATED={idx_upd}",
+    ]
+    if report.get("dry_run"):
+        header_parts.insert(0, _ansi("[DRY-RUN]", "1;36", color))
+    lines = ["=== Compiler Report: " + " | ".join(header_parts) + " ==="]
+    rc_str = format_reason_summary(report.get("reason_counts") or {})
+    if rc_str:
+        lines.append(f"拦截分布: {rc_str}")
+    for rel in (report.get("applied_files") or []):
+        lines.append(f"  {_ansi('✓', '32', color)} {rel}")
+    for item in (report.get("quarantined_items") or []):
+        cats = "/".join(REASON_LABELS.get(c, c) for c in (item.get("categories") or ["other"]))
+        lines.append(f"  {_ansi('✗', '33', color)} [#{item.get('index')}] {item.get('op') or '?'} {item.get('target') or '(no target)'}  [{cats}]")
+        for r in (item.get("reasons") or []):
+            lines.append(f"      - {r}")
+    if show_diff and report.get("diffs"):
+        lines.append("")
+        lines.append("--- Diff Preview ---")
+        for d in report["diffs"]:
+            tag = _ansi(f"[{d['action'].upper()}]", "1;36", color)
+            lines.append(f"{tag} {d['target']} (+{d['added_lines']} -{d['removed_lines']})")
+            for dl in str(d.get("diff") or "").splitlines():
+                if dl.startswith("+") and not dl.startswith("+++"):
+                    lines.append(_ansi(dl, "32", color))
+                elif dl.startswith("-") and not dl.startswith("---"):
+                    lines.append(_ansi(dl, "31", color))
+                elif dl.startswith("@@"):
+                    lines.append(_ansi(dl, "36", color))
+                else:
+                    lines.append(dl)
+    if quarantined > 0 and run_id and not report.get("dry_run"):
+        lines.append(f"下一步: dream_gate.sh quarantine show {run_id}")
+    return "\n".join(lines)
+
+
+def _format_quarantine_list(inv: Dict[str, Any], *, color: bool = False) -> str:
+    total = inv.get("total_items", 0)
+    if not total:
+        return _ansi("隔离区为空（0 条待处理补丁）。", "32", color)
+    rc_str = format_reason_summary(inv.get("reason_counts") or {})
+    lines = [f"=== Compiler Quarantine: {total} 条待处理（共 {inv.get('runs_count', 0)} 轮） ==="]
+    if rc_str:
+        lines.append(f"原因分布: {rc_str}")
+    for run in inv.get("runs", []):
+        rsum = format_reason_summary(run.get("reason_counts") or {})
+        lines.append(f"\n• {run['run_id']}  ({run['count']} 条, {run.get('updated_at', '')})  [{rsum}]")
+        for it in run.get("items", []):
+            cats = "/".join(REASON_LABELS.get(c, c) for c in (it.get("categories") or ["other"]))
+            lines.append(f"    [#{it['index']}] {it['op']} {it['target']}  ({cats})")
+            if it.get("reasons"):
+                lines.append(f"          {it['reasons'][0]}")
+    lines.append("\n命令: dream_gate.sh quarantine show <run_id> | replay <run_id> [--dry-run --diff] | dismiss <run_id>")
+    return "\n".join(lines)
+
+
+def _format_quarantine_show(detail: Dict[str, Any], *, color: bool = False) -> str:
+    lines = [
+        f"=== Quarantine Run: {detail['run_id']} ({detail['count']} 条) ===",
+        f"Updated: {detail.get('updated_at', '')} | File: {detail.get('file', '')}",
+    ]
+    if rc_str := format_reason_summary(detail.get("reason_counts") or {}):
+        lines.append(f"原因分布: {rc_str}")
+    for it in detail.get("items", []):
+        cats = "/".join(REASON_LABELS.get(c, c) for c in (it.get("categories") or ["other"]))
+        idx_tag = _ansi("[#" + str(it["index"]) + "]", "1;33", color)
+        lines.append(f"\n{idx_tag} {it['op']} -> {it['target'] or '(no target)'}  [{cats}]")
+        if it.get("description"):
+            lines.append(f"  描述: {it['description']}")
+        if it.get("source_document"):
+            lines.append(f"  来源: {it['source_document']}")
+        if it.get("source_quote"):
+            lines.append(f"  引文: {it['source_quote']}")
+        for r in it.get("reasons", []):
+            lines.append(f"  原因: {r}")
+    lines.append(f"\n操作: dream_gate.sh quarantine replay {detail['run_id']} --dry-run --diff")
+    lines.append(f"      dream_gate.sh quarantine dismiss {detail['run_id']} [--index N]")
+    return "\n".join(lines)
+
+
+def _run_quarantine_cli(argv: Sequence[str], default_kb: str = "") -> int:
+    ap = argparse.ArgumentParser(prog="dream_compiler.py quarantine", description="Manage compiler quarantine patches")
+    ap.add_argument("--kb-dir", default=default_kb, help="Knowledge base root directory")
+    sub = ap.add_subparsers(dest="qcmd", required=True)
+
+    p_ls = sub.add_parser("list", help="List quarantined runs and items")
+    p_ls.add_argument("--kb-dir", default=argparse.SUPPRESS)
+    p_ls.add_argument("--limit", type=int, default=50)
+    p_ls.add_argument("--json", action="store_true", dest="as_json")
+
+    p_sh = sub.add_parser("show", help="Show detailed quarantine records for one run")
+    p_sh.add_argument("run_id")
+    p_sh.add_argument("--kb-dir", default=argparse.SUPPRESS)
+    p_sh.add_argument("--json", action="store_true", dest="as_json")
+
+    p_rp = sub.add_parser("replay", help="Re-compile quarantined patches against current KB")
+    p_rp.add_argument("run_id")
+    p_rp.add_argument("--kb-dir", default=argparse.SUPPRESS)
+    p_rp.add_argument("--index", type=int, action="append", dest="indices", default=None)
+    p_rp.add_argument("--max-shrink-ratio", type=float, default=0.25)
+    p_rp.add_argument("--dry-run", action="store_true")
+    p_rp.add_argument("--diff", action="store_true")
+    p_rp.add_argument("--json", action="store_true", dest="as_json")
+
+    p_dm = sub.add_parser("dismiss", help="Dismiss quarantined items or runs")
+    p_dm.add_argument("run_id", nargs="?", default="")
+    p_dm.add_argument("--kb-dir", default=argparse.SUPPRESS)
+    p_dm.add_argument("--index", type=int, action="append", dest="indices", default=None)
+    p_dm.add_argument("--all", action="store_true", dest="all_runs")
+    p_dm.add_argument("--json", action="store_true", dest="as_json")
+
+    a = ap.parse_args(argv)
+    if not a.kb_dir:
+        import dream_config
+
+        kb = dream_config.resolve_kb_dir()
+    else:
+        kb = Path(a.kb_dir)
+    use_color = sys.stdout.isatty() and not getattr(a, "as_json", False)
+
+    try:
+        if a.qcmd == "list":
+            inv = list_quarantine(kb, limit=a.limit)
+            print(json.dumps(inv, ensure_ascii=False, indent=2) if a.as_json else _format_quarantine_list(inv, color=use_color))
+            return 0
+        if a.qcmd == "show":
+            detail = show_quarantine(kb, a.run_id)
+            if detail is None:
+                print(f"ERROR: quarantine run not found: {a.run_id}", file=sys.stderr)
+                return 1
+            print(json.dumps(detail, ensure_ascii=False, indent=2) if a.as_json else _format_quarantine_show(detail, color=use_color))
+            return 0
+        if a.qcmd == "replay":
+            res = replay_quarantine(
+                kb, a.run_id, indices=a.indices, max_shrink_ratio=a.max_shrink_ratio,
+                dry_run=bool(a.dry_run), include_diff=bool(a.diff),
+            )
+            if a.as_json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                print(format_compile_report(res, color=use_color, show_diff=bool(a.diff), run_id=a.run_id))
+                print(f"剩余隔离条目: {res['remaining_in_run']}")
+            return 0
+        if a.qcmd == "dismiss":
+            if not a.all_runs and not a.run_id:
+                print("ERROR: specify <run_id> or --all", file=sys.stderr)
+                return 2
+            res = dismiss_quarantine(kb, a.run_id, indices=a.indices, all_runs=bool(a.all_runs))
+            if a.as_json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                print(f"已忽略 {res['dismissed_items']} 条隔离补丁（清理 {res['dismissed_runs']} 轮，当前轮剩余 {res['remaining_in_run']} 条）。")
+            return 0
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    # Route `quarantine` subcommand cleanly while preserving flat compile CLI compatibility
+    if "quarantine" in raw_argv:
+        q_pos = raw_argv.index("quarantine")
+        prefix, rest = raw_argv[:q_pos], raw_argv[q_pos + 1:]
+        default_kb = ""
+        i = 0
+        while i < len(prefix):
+            if prefix[i] == "--kb-dir" and i + 1 < len(prefix):
+                default_kb = prefix[i + 1]
+                i += 2
+            elif prefix[i].startswith("--kb-dir="):
+                default_kb = prefix[i].split("=", 1)[1]
+                i += 1
+            else:
+                i += 1
+        return _run_quarantine_cli(rest, default_kb=default_kb)
+
     ap = argparse.ArgumentParser(description="Typed Patch/Claim IR Distillation Compiler")
     ap.add_argument("--kb-dir", required=True, help="Knowledge base root directory")
     ap.add_argument("--run-id", required=True, help="Run ID (used for quarantine file naming)")
     ap.add_argument("--input", default="", help="Path to PatchBatch JSON or LLM stdout file (reads stdin if omitted)")
     ap.add_argument("--max-shrink-ratio", type=float, default=0.25, help="Max allowed body shrink ratio (default 0.25)")
     ap.add_argument("--dry-run", action="store_true", help="Validate and report without writing files")
-    args = ap.parse_args(argv)
+    ap.add_argument("--diff", action="store_true", help="Include per-file unified diff in output")
+    ap.add_argument("--pretty", action="store_true", help="Print human-readable report instead of raw JSON")
+    ap.add_argument("--color", action="store_true", help="Force ANSI colors in --pretty output")
+    args = ap.parse_args(raw_argv)
     try:
         raw = Path(args.input).read_text(encoding="utf-8") if args.input else sys.stdin.read()
     except OSError as exc:
@@ -719,11 +1185,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"ERROR: {err}", file=sys.stderr)
         return 2
     try:
-        report = compile_patch_batch(Path(args.kb_dir), batch, args.run_id, max_shrink_ratio=args.max_shrink_ratio, dry_run=bool(args.dry_run))
+        report = compile_patch_batch(
+            Path(args.kb_dir), batch, args.run_id, max_shrink_ratio=args.max_shrink_ratio,
+            dry_run=bool(args.dry_run), include_diff=bool(args.diff),
+        )
     except (FileNotFoundError, ValueError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+    if args.pretty:
+        report_for_fmt = {**report, "dry_run": bool(args.dry_run)}
+        print(format_compile_report(report_for_fmt, color=bool(args.color or sys.stdout.isatty()), show_diff=bool(args.diff), run_id=args.run_id))
+    else:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0
 
 
