@@ -759,6 +759,64 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
         self.assertEqual(self._analyzer_org_call_count(), 2)
         self.assertEqual(self._read_status()["status"], "success")
 
+    def test_analyzer_http_runner_is_rejected_before_any_token(self):
+        # analyzer=http 必须在 dry-run 之前被拒：它要读 transcript 写笔记，http 没有文件工具
+        self._install_mock_claude("ok")
+        r = self._run_always_on(extra_env={"ANALYZER_RUNNER": "http"})
+        combined = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 1, combined)
+        self.assertIn("http runner is organizer-only", combined)
+        self.assertEqual(self._probe_call_count(), 0)
+        self.assertEqual(self._read_status()["status"], "error_no_runner")
+
+    def test_organizer_http_runner_uses_http_probe_and_http_call(self):
+        # organizer=http：探针和真跑都走 http_chat，不打 claude；analyzer 仍走 claude
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        hits: list[str] = []
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):  # noqa: N802
+                n = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(n).decode("utf-8", errors="replace")
+                is_probe = "AGENT_DREAM_PREFLIGHT_PROBE" in body
+                hits.append("probe" if is_probe else "call")
+                resp = {"choices": [{"message": {"content": "OK" if is_probe else "organized"}}]}
+                out = __import__("json").dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        srv = HTTPServer(("127.0.0.1", 0), H)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            self._install_mock_claude("ok")
+            r = self._run_always_on(
+                extra_env={
+                    "ORGANIZER_RUNNER": "http",
+                    "ORGANIZER_MODEL": "auto/glm-5.3",
+                    "DREAM_HTTP_URL": f"http://127.0.0.1:{port}/v1/chat/completions",
+                }
+            )
+        finally:
+            srv.shutdown()
+        combined = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, combined)
+        self.assertIn("organizer=http/auto/glm-5.3", combined)
+        # claude 只被 analyzer 用（probe:1 + analyzer:1），organizer 两次都打到 http server
+        self.assertEqual(self._probe_lines(), ["probe:<default>"], combined)  # 只探 analyzer;organizer 走 http 不记这里
+        self.assertEqual([ln for ln in self.call_log.read_text(encoding="utf-8").splitlines() if ln == "organizer"], [])
+        self.assertEqual(hits, ["probe", "call"])
+        self.assertEqual(self._read_status()["status"], "success")
+
     def test_model_preflight_can_be_disabled(self):
         self._install_mock_claude("ok")
         r = self._run_always_on(

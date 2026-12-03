@@ -42,9 +42,16 @@ if [ -f "$ENV_FILE" ]; then
 fi
 
 # 默认参数（均可在 always-on.env 或环境变量覆盖）
-DREAM_RUNNER="${DREAM_RUNNER:-auto}"                           # auto | claude | codex
+DREAM_RUNNER="${DREAM_RUNNER:-auto}"                           # auto | claude | codex（旧全局值，作为两角色的默认）
+# 按角色选 runner：analyzer 必须是能读写文件的 CLI；organizer 额外允许 http（纯文本任务）。
+# 未设置时回落到 DREAM_RUNNER，老配置无感。
+ANALYZER_RUNNER="${ANALYZER_RUNNER:-${DREAM_RUNNER}}"          # auto | claude | codex | kimi
+ORGANIZER_RUNNER="${ORGANIZER_RUNNER:-${DREAM_RUNNER}}"        # auto | claude | codex | kimi | http
 ANALYZER_MODEL="${ANALYZER_MODEL:-}"                           # 留空=使用 CLI 默认模型
 ORGANIZER_MODEL="${ORGANIZER_MODEL:-}"                         # 留空=使用 CLI 默认模型
+# http runner（organizer 专用）：打 OpenAI 兼容端点，本机 magpie 默认地址；key 可空
+DREAM_HTTP_URL="${DREAM_HTTP_URL:-http://127.0.0.1:3425/v1/chat/completions}"
+DREAM_HTTP_KEY="${DREAM_HTTP_KEY:-}"
 ANALYZER_MAX_BUDGET_USD="${ANALYZER_MAX_BUDGET_USD:-10.00}"
 ORGANIZER_MAX_BUDGET_USD="${ORGANIZER_MAX_BUDGET_USD:-10.00}"
 ANALYZER_CONCURRENCY="${ANALYZER_CONCURRENCY:-2}"
@@ -219,7 +226,8 @@ if [ "$MODE" = "status" ]; then
   echo "KB_DIR:   $KB_DIR"
   echo "REPO_DIR: $REPO_DIR"
   echo "ENV_FILE: $ENV_FILE ($( [ -f "$ENV_FILE" ] && echo present || echo default ))"
-  echo "RUNNER:   $DREAM_RUNNER | ANALYZER_MODEL=${ANALYZER_MODEL:-<default>} | ORGANIZER_MODEL=${ORGANIZER_MODEL:-<default>}"
+  echo "ANALYZER: ${ANALYZER_RUNNER:-auto}/${ANALYZER_MODEL:-<default>}   ORGANIZER: ${ORGANIZER_RUNNER:-auto}/${ORGANIZER_MODEL:-<default>}"
+  [ "${ORGANIZER_RUNNER:-}" = "http" ] && echo "HTTP:     $DREAM_HTTP_URL (key=$([ -n "$DREAM_HTTP_KEY" ] && echo set || echo none))"
   echo "PREFLIGHT: $( [ "${DREAM_PREFLIGHT_MODELS:-1}" = "1" ] && echo "on (timeout=${DREAM_PREFLIGHT_TIMEOUT_SEC:-90}s budget=\$${DREAM_PREFLIGHT_BUDGET_USD:-0.50})" || echo "off" )"
   echo "LOCK:     $( [ -d "$LOCK_DIR" ] && echo "ACTIVE (pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || echo ?))" || echo "free" )"
   python3 - "$STATUS_FILE" "$MAX_CONSECUTIVE_FAILURES" << 'PY'
@@ -298,19 +306,32 @@ release_lock() {
   rm -rf "$LOCK_DIR" 2>/dev/null || true
 }
 
-detect_runner() {
-  if [ "$DREAM_RUNNER" != "auto" ]; then
-    command -v "$DREAM_RUNNER" >/dev/null 2>&1 && { echo "$DREAM_RUNNER"; return 0; }
+# resolve_runner <role>：把角色的 runner 配置解析成可执行名。
+#   http 是虚拟 runner（不检查 PATH，只在 organizer 角色合法，由调用方校验）
+#   auto 按 claude > codex > kimi 顺序找第一个存在的 CLI
+# 输出 runner 名；找不到输出空串（调用方按 error_no_runner 处理）
+resolve_runner() {
+  local role="$1"
+  local want
+  case "$role" in
+    analyzer)  want="$ANALYZER_RUNNER" ;;
+    organizer) want="$ORGANIZER_RUNNER" ;;
+    *)         want="${DREAM_RUNNER:-auto}" ;;
+  esac
+  if [ "$want" != "auto" ]; then
+    if [ "$want" = "http" ]; then echo "http"; return 0; fi
+    command -v "$want" >/dev/null 2>&1 && { echo "$want"; return 0; }
     return 1
   fi
-  if command -v claude >/dev/null 2>&1; then
-    echo "claude"; return 0
-  fi
-  if command -v codex >/dev/null 2>&1; then
-    echo "codex"; return 0
-  fi
+  local c
+  for c in claude codex kimi; do
+    command -v "$c" >/dev/null 2>&1 && { echo "$c"; return 0; }
+  done
   return 1
 }
+
+# 兼容旧调用方：无参=全局默认（analyzer 与 organizer 共用时的口径）
+detect_runner() { resolve_runner analyzer; }
 
 # 残留快照收尾：上次运行若被外力中断（脚本运行中被改、重启、kill -9），其快照会永远
 # 停在 active 且知识库处于半成品。EXIT trap 在这种死法下不可靠，所以这里主动收尾。
@@ -422,17 +443,38 @@ if [ "$PENDING_COUNT" -eq 0 ] && { [ "$NEW_SESSIONS" -lt "$MIN_NEW_SESSIONS" ] |
   exit 0
 fi
 
-RUNNER="$(detect_runner || true)"
-if [ "$DRY_RUN" -eq 1 ]; then
-  echo "WOULD_RUN runner=${RUNNER:-<missing>} pending=$PENDING_COUNT new_sessions=$NEW_SESSIONS new_tokens=$NEW_TOKENS analyzer_model=${ANALYZER_MODEL:-<default>} organizer_model=${ORGANIZER_MODEL:-<default>}"
-  exit 0
-fi
+RUNNER_ANALYZER="$(resolve_runner analyzer || true)"
+RUNNER_ORGANIZER="$(resolve_runner organizer || true)"
 
-if [ -z "$RUNNER" ]; then
-  echo "ERROR: no supported headless runner found (claude/codex)" >&2
-  write_status "error_no_runner" "DREAM_RUNNER=$DREAM_RUNNER not found in PATH"
+# 配置校验全部在 dry-run 之前：dry-run 也要能看见配置错误，不能假装能跑
+if [ -z "$RUNNER_ANALYZER" ]; then
+  echo "ERROR: analyzer runner not found (ANALYZER_RUNNER=$ANALYZER_RUNNER; need claude/codex/kimi in PATH)" >&2
+  write_status "error_no_runner" "ANALYZER_RUNNER=$ANALYZER_RUNNER not found in PATH"
   exit 1
 fi
+if [ -z "$RUNNER_ORGANIZER" ]; then
+  echo "ERROR: organizer runner not found (ORGANIZER_RUNNER=$ORGANIZER_RUNNER; need claude/codex/kimi/http)" >&2
+  write_status "error_no_runner" "ORGANIZER_RUNNER=$ORGANIZER_RUNNER not found"
+  exit 1
+fi
+# analyzer 配 http 直接拒：它要读 transcript 写笔记，http 没有文件工具
+if [ "$RUNNER_ANALYZER" = "http" ]; then
+  echo "ERROR: http runner is organizer-only (analyzer needs file Read/Write tools)" >&2
+  write_status "error_no_runner" "ANALYZER_RUNNER=http is not allowed"
+  exit 1
+fi
+# organizer=http 必须有模型 id（没有 CLI 默认值可回落）
+if [ "$RUNNER_ORGANIZER" = "http" ] && [ -z "$ORGANIZER_MODEL" ]; then
+  echo "ERROR: ORGANIZER_RUNNER=http requires ORGANIZER_MODEL (e.g. auto/glm-5.3)" >&2
+  write_status "error_no_runner" "http organizer without ORGANIZER_MODEL"
+  exit 1
+fi
+
+if [ "$DRY_RUN" -eq 1 ]; then
+  echo "WOULD_RUN analyzer=${RUNNER_ANALYZER}/${ANALYZER_MODEL:-<default>} organizer=${RUNNER_ORGANIZER}/${ORGANIZER_MODEL:-<default>} pending=$PENDING_COUNT new_sessions=$NEW_SESSIONS new_tokens=$NEW_TOKENS"
+  exit 0
+fi
+RUNNER="$RUNNER_ANALYZER"   # 旧变量名保留给只用一个 runner 的路径
 
 if ! acquire_lock; then
   exit 0
@@ -444,11 +486,30 @@ LOG_FILE="$LOGS_DIR/dream-$RUN_TS.log"
 exec > >(tee -a "$LOG_FILE") 2>&1
 
 echo "=== Always-On Dream Wakeup ($RUN_TS) ==="
-echo "runner=$RUNNER analyzer_model=${ANALYZER_MODEL:-<default>} organizer_model=${ORGANIZER_MODEL:-<default>}"
+echo "analyzer=${RUNNER_ANALYZER}/${ANALYZER_MODEL:-<default>} organizer=${RUNNER_ORGANIZER}/${ORGANIZER_MODEL:-<default>}"
 echo "pending_before=$PENDING_COUNT preflight_sessions=$NEW_SESSIONS preflight_tokens=$NEW_TOKENS"
 
 # ---- 1z. 残留快照收尾（已持锁；idle 路径上也会在退出前调用一次） ----
 cleanup_stale_snapshots --i-hold-lock
+
+# runner_for_role <role>：analyzer/organizer 各自的 runner 名（主流程已解析到 RUNNER_ANALYZER/RUNNER_ORGANIZER）
+runner_for_role() {
+  case "$1" in
+    analyzer)  echo "$RUNNER_ANALYZER" ;;
+    organizer) echo "$RUNNER_ORGANIZER" ;;
+    *)         echo "${RUNNER:-$RUNNER_ANALYZER}" ;;
+  esac
+}
+
+# http_chat <model> <prompt> <timeout_sec>：打 OpenAI 兼容端点（magpie），stdout 只输出正文。
+# 用法：out=$(http_chat "$model" "$prompt" 600)。非零退出=HTTP 错误或超时。key 可空。
+# 实现在 tools/dream_http_chat.py（python 标准库，3.9+），这里只做包装。
+http_chat() {
+  local model="$1" prompt_text="$2" tmo="${3:-600}"
+  [ -n "$model" ] || { echo "http runner requires ORGANIZER_MODEL" >&2; return 2; }
+  printf '%s' "$prompt_text" | python3 "$SCRIPT_DIR/dream_http_chat.py" \
+    --url "$DREAM_HTTP_URL" --key "$DREAM_HTTP_KEY" --model "$model" --timeout "$tmo"
+}
 
 # ---- 1a. 模型可用性预检：在导出/快照/烧 analyzer token 之前，先用同一 runner+model 发最小请求 ----
 # 为什么：模型 ID 在网关下线时，analyzer 仍可能正常（不同模型），要烧完全部 analyzer
@@ -462,8 +523,9 @@ run_with_timeout() {
 probe_model() {
   local role="$1"
   local model="$2"
-  local out rc
-  if [ "$RUNNER" = "claude" ]; then
+  local out rc runner
+  runner="$(runner_for_role "$role")"
+  if [ "$runner" = "claude" ]; then
     local cmd=(claude -p --no-session-persistence --output-format text)
     if [ -n "$DREAM_PREFLIGHT_BUDGET_USD" ] && [ "$DREAM_PREFLIGHT_BUDGET_USD" != "0" ]; then
       cmd+=(--max-budget-usd "$DREAM_PREFLIGHT_BUDGET_USD")
@@ -472,15 +534,25 @@ probe_model() {
     out=$(printf '%s' "$PREFLIGHT_PROBE_MARKER: reply with exactly OK and nothing else." \
       | AGENT_DREAM_NO_HOOK=1 run_with_timeout "$DREAM_PREFLIGHT_TIMEOUT_SEC" "${cmd[@]}" 2>&1)
     rc=$?
-  elif [ "$RUNNER" = "codex" ]; then
+  elif [ "$runner" = "codex" ]; then
     local cmd=(codex exec --skip-git-repo-check -s read-only)
     [ -n "$model" ] && cmd+=(-m "$model")
     cmd+=(-)
     out=$(printf '%s' "$PREFLIGHT_PROBE_MARKER: reply with exactly OK and nothing else." \
       | run_with_timeout "$DREAM_PREFLIGHT_TIMEOUT_SEC" "${cmd[@]}" 2>&1)
     rc=$?
+  elif [ "$runner" = "kimi" ]; then
+    local cmd=(kimi -y)
+    [ -n "$model" ] && cmd+=(-m "$model")
+    cmd+=(-p "$PREFLIGHT_PROBE_MARKER: reply with exactly OK and nothing else.")
+    out=$(cd "$KB_DIR" && run_with_timeout "$DREAM_PREFLIGHT_TIMEOUT_SEC" "${cmd[@]}" 2>&1)
+    rc=$?
+  elif [ "$runner" = "http" ]; then
+    # http 探针：直接打端点，30 秒内回任何正文即算通
+    out=$(http_chat "$model" "$PREFLIGHT_PROBE_MARKER: reply with exactly OK and nothing else." 30 2>&1)
+    rc=$?
   else
-    echo "ERROR: unsupported runner $RUNNER" >&2
+    echo "ERROR: unsupported runner '$runner' for role $role" >&2
     return 1
   fi
   if [ "$rc" -ne 0 ]; then
@@ -598,8 +670,10 @@ run_llm_prompt() {
   local model="$2"
   local budget="$3"
   local prompt_text="$4"
+  local runner
+  runner="$(runner_for_role "$role")"
 
-  if [ "$RUNNER" = "claude" ]; then
+  if [ "$runner" = "claude" ]; then
     local cmd=(
       claude -p
       --no-session-persistence
@@ -614,15 +688,29 @@ run_llm_prompt() {
       cmd+=(--model "$model")
     fi
     (cd "$KB_DIR" && AGENT_DREAM_NO_HOOK=1 printf '%s' "$prompt_text" | AGENT_DREAM_NO_HOOK=1 "${cmd[@]}")
-  elif [ "$RUNNER" = "codex" ]; then
+  elif [ "$runner" = "codex" ]; then
     local cmd=(codex exec -C "$KB_DIR" --skip-git-repo-check -s workspace-write)
     if [ -n "$model" ]; then
       cmd+=(-m "$model")
     fi
     cmd+=(-)
     printf '%s' "$prompt_text" | "${cmd[@]}"
+  elif [ "$runner" = "kimi" ]; then
+    # Kimi Code 非交互：-m 别名(-p 之前) -p "<prompt>" -y 自动批准；cwd 决定工作区。
+    # 注意：-m 的值必须是 ~/.kimi-code/config.toml 的 [models."..."] 键（如 magpie/auto/glm-5.3-flash），
+    # 不是 magpie 的 raw id。留空用 kimi 默认模型。本机 2026-12-03 实测 -p 对所有模型返回
+    # "Prompt turn ended with reason: failed"——preflight 会在真跑前拦住，不会烧 analyzer。
+    local cmd=(kimi -y --add-dir "$KB_DIR")
+    if [ -n "$model" ]; then
+      cmd+=(-m "$model")
+    fi
+    cmd+=(-p "$prompt_text")
+    (cd "$KB_DIR" && "${cmd[@]}")
+  elif [ "$runner" = "http" ]; then
+    # organizer 专用（主流程已拒 analyzer=http）；budget 在 http 模式不生效（magpie 侧有配额）
+    http_chat "$model" "$prompt_text" 900
   else
-    echo "ERROR: unsupported runner $RUNNER" >&2
+    echo "ERROR: unsupported runner '$runner' for role $role" >&2
     return 1
   fi
 }
