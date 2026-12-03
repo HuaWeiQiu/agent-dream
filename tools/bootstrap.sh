@@ -109,6 +109,12 @@ if [ ! -f "$KB_DIR/.dream/always-on.env" ]; then
 : "${ORGANIZER_MAX_BUDGET_USD:=10.00}"
 : "${ANALYZER_CONCURRENCY:=2}"
 
+# 启动前模型预检：导出/快照/Analyzer 之前先对 analyzer/organizer 模型各发一个最小请求，
+# 任一失败即退出不烧 token（0=关闭）。CLI 对未知模型按 1M 上下文预估，预算太低会在启动即超。
+: "${DREAM_PREFLIGHT_MODELS:=1}"
+: "${DREAM_PREFLIGHT_TIMEOUT_SEC:=90}"
+: "${DREAM_PREFLIGHT_BUDGET_USD:=0.50}"
+
 : "${MIN_HOURS:=20}"
 : "${MIN_IDLE_MINUTES:=30}"
 : "${MAX_LOOKBACK_DAYS:=7}"

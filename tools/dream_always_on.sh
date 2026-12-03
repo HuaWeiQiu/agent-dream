@@ -63,7 +63,7 @@ MAX_SHRINK_RATIO="${MAX_SHRINK_RATIO:-0.25}"                   # 治理闸门允
 DREAM_NOTIFY="${DREAM_NOTIFY:-1}"                              # 熔断时 macOS 本地通知开关（0=关闭）
 DREAM_PREFLIGHT_MODELS="${DREAM_PREFLIGHT_MODELS:-1}"          # 导出/快照前先探测 analyzer+organizer 模型可用性（0=关闭）
 DREAM_PREFLIGHT_TIMEOUT_SEC="${DREAM_PREFLIGHT_TIMEOUT_SEC:-90}"  # 单个模型探测的最长等待秒数
-DREAM_PREFLIGHT_BUDGET_USD="${DREAM_PREFLIGHT_BUDGET_USD:-0.02}"   # 单个模型探测的预算上限（USD）
+DREAM_PREFLIGHT_BUDGET_USD="${DREAM_PREFLIGHT_BUDGET_USD:-0.50}"   # 单个模型探测的预算上限（USD）；CLI 对未知模型按 1M 上下文预估，0.02 会在启动即超
 
 # 可选本地/远程 Embedding 参数（默认 off，零外部依赖；export 给 dream_brain.py build --prune）
 export DREAM_EMBED_PROVIDER="${DREAM_EMBED_PROVIDER:-off}"
@@ -220,7 +220,7 @@ if [ "$MODE" = "status" ]; then
   echo "REPO_DIR: $REPO_DIR"
   echo "ENV_FILE: $ENV_FILE ($( [ -f "$ENV_FILE" ] && echo present || echo default ))"
   echo "RUNNER:   $DREAM_RUNNER | ANALYZER_MODEL=${ANALYZER_MODEL:-<default>} | ORGANIZER_MODEL=${ORGANIZER_MODEL:-<default>}"
-  echo "PREFLIGHT: $( [ "${DREAM_PREFLIGHT_MODELS:-1}" = "1" ] && echo "on (timeout=${DREAM_PREFLIGHT_TIMEOUT_SEC:-90}s budget=\$${DREAM_PREFLIGHT_BUDGET_USD:-0.02})" || echo "off" )"
+  echo "PREFLIGHT: $( [ "${DREAM_PREFLIGHT_MODELS:-1}" = "1" ] && echo "on (timeout=${DREAM_PREFLIGHT_TIMEOUT_SEC:-90}s budget=\$${DREAM_PREFLIGHT_BUDGET_USD:-0.50})" || echo "off" )"
   echo "LOCK:     $( [ -d "$LOCK_DIR" ] && echo "ACTIVE (pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || echo ?))" || echo "free" )"
   python3 - "$STATUS_FILE" "$MAX_CONSECUTIVE_FAILURES" << 'PY'
 import json, sys
