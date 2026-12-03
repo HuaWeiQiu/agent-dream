@@ -51,13 +51,19 @@ tools/
   dream_always_on.sh       Always-On 零消耗待机 + 阈值唤醒 + 分级模型执行器（禁 Bash 沙箱、自动 snapshot/check-diff/undo 与 5 次失败熔断）
   dream_governance.py      防退化治理引擎：snapshot / check-diff / undo / history / salvage（锁定军规防删、25% 缩减上限、90 天回滚）
   dream_brain.py           类人脑记忆图谱与激活扩散召回引擎（Hybrid Seed 点火 + 2 跳 PPR + 三路自动赫布强化/遗忘 + 丘脑门控 + 分级防注入外壳/熔断告警）
-  dream_brain_mcp.py       跨 Agent 零依赖 stdio MCP 服务（暴露 brain_recall / brain_read 分级防注入外壳 / brain_stats 含熔断告警）
+  dream_brain_mcp.py       跨 Agent 零依赖 stdio MCP 服务（暴露 brain_recall / brain_read 分级防注入外壳 / brain_stats 含熔断告警 / brain_brief 开工简报 / brain_dashboard 状态快照）
+  dream_dashboard.py       状态面板：一份 collect() 三种出口（--json 快照 / --serve 本地 HTTP / MCP brain_dashboard），含可编辑蒸馏配置页（写回 always-on.env，自动备份）
+  dream-panel/             macOS WKWebView 原生壳（main.swift + build.sh → /Applications/dream.app）
+  dream_http_chat.py       http runner 的 OpenAI 兼容客户端（纯标准库，organizer 专用）
   install_launchd.sh       macOS launchd 定时唤醒一键安装/卸载/状态查询
   export_sessions.py       多源增量导出器（Claude / Codex / Antigravity / Kimi / DSH / ZCode / Cursor，turn 头标自动注入 [trust=...] 信任层级）
   dream.sh                 Alma thread 导出器
+  dream_yaml.py            validate.py 与 dream_governance.py 共享的 frontmatter 解析器（唯一真源，取代两模块各自的内置副本）
+  redact_existing.py       一次性重脱敏脚本（用新版 REDACT_PATTERNS 全量清洗存量 transcripts，--dry-run 预览）
   validate.py              硬闸门：溯源字段 / 跨源原文回查 / 凭证 / 断链 / 目录规范 / 瞬态噪声 / 反僵尸复生 / 陈旧度审计
   test_dream_brain.py      图谱构建/混合点火/激活扩散/抑制/赫布强化单测
   test_dream_brain_mcp.py  零依赖 stdio MCP 协议与端到端单测
+  test_dream_dashboard.py  状态面板单测（collect 只读性 / 配置写回白名单与注入拒绝）
   test_dream_governance.py 防退化治理引擎（snapshot/check-diff/undo/salvage/瞬态噪声/反僵尸复生）单测
   test_always_on_governance.py Always-On 治理闭环、自动回滚与熔断器端到端单测
   test_export_sessions.py  导出器全边界单测
@@ -79,7 +85,7 @@ prompts/
    * **MCP `brain_read` 自动记账**：任意接入 MCP 的 Agent 通过 `brain_read` 展开笔记时，自动在同一会话内累计读过的节点并建立/加强赫布共现边。
    * **夜间 `build --prune` 离线挖掘与修剪**：遍历新导出的全量 transcript（覆盖 8 类 Agent、0 额外 token），从 `[[slug]]` 与笔记路径引用中离线挖掘共读边，同时按艾宾浩斯遗忘曲线修剪低活跃弱边。
 3. **跨 Agent 零依赖 stdio MCP（`tools/dream_brain_mcp.py`）**
-   * 纯 Python 标准库 JSON-RPC 2.0 over stdio，提供 3 个轻量工具：`brain_recall`（返回指针卡片与激活扩散路径，不倾倒正文）、`brain_read`（严格路径防穿越校验读正文、附分级防提示词注入外壳并自动赫布强化）、`brain_stats`（查看图谱拓扑、强化统计与 Always-On 熔断告警）。
+   * 纯 Python 标准库 JSON-RPC 2.0 over stdio，提供 5 个轻量工具：`brain_recall`（返回指针卡片与激活扩散路径，不倾倒正文）、`brain_read`（严格路径防穿越校验读正文、附分级防提示词注入外壳并自动赫布强化）、`brain_stats`（查看图谱拓扑、强化统计与 Always-On 熔断告警）、`brain_brief`（开工简报：传 `cwd` 一行调用，按路径映射推断项目，返回必读笔记 / 近 7 天改动 / 待闭环 SIM 提案与 `_index.md` 指针）、`brain_dashboard`（只读状态快照，与状态面板同一份数据，见下文「状态面板」）。
    * `tools/bootstrap.sh` 已自动为检测到的 **Claude Code (`~/.claude.json`)、Antigravity (`~/.gemini/config/mcp_config.json`)、Codex (`~/.codex/config.toml`)、Cursor (`~/.cursor/mcp.json`)、Kimi Code (`~/.kimi-code/mcp.json`)、DeepSeek Harness (`~/.dsh/profiles/desktop/cordis.patch.yml`)** 幂等挂接 `agent-dream` MCP。
 
 ## 防重复、控 Token 与多场景机制
@@ -88,6 +94,7 @@ prompts/
 * **防半成品**：默认 **30 分钟冷静期**（`MIN_IDLE_MINUTES=30`），正在进行中的活跃会话先不导。
 * **控 Token 与防大长会话饥饿**：停跑很久重启默认最多回看 **7 天**（`MAX_LOOKBACK_DAYS=7`）；单次受 `MAX_SESSIONS=15`、`MAX_EST_TOKENS=250000` 与单会话硬顶 `MAX_SINGLE_SESSION_TOKENS` 预算保护；**遇到超大长会话不再整段饿死**，自动按预算滑动游标切出前段完整 turns 导出并停在切点，剩余 turns 下次唤醒无缝续吃；自动跳过过短/纯 429 报错会话；工具输出折叠重复行并截断；超大 transcript 按 turn 边界自动切分为 `.part1ofN`（默认 `150KB`/片）。
 * **Always-On 零消耗唤醒 + 并发加速**：`tools/dream_always_on.sh` + `tools/install_launchd.sh` 遵循 Anthropic Always-On 蓝图——平时 0 token 休眠，唤醒后先做零 token 预检（间隔 + 新增会话/token 阈值），未达阈值直接退出；达标后采用分级模型（Analyzer 轻量快模型支持 `ANALYZER_CONCURRENCY=2` 并发槽位 + Organizer 强模型），且 LLM 阶段禁用 Bash 工具防止提示词注入越权。
+* **按角色 runner**：`ANALYZER_RUNNER` / `ORGANIZER_RUNNER` 可分别为分析员与收尾员指定各自的 agent（`claude | codex | kimi | auto`；organizer 额外支持 `http`，直打 OpenAI 兼容端点如本机 magpie，复用 `DREAM_HTTP_URL` / `DREAM_HTTP_KEY`），未设置回落 `DREAM_RUNNER`，老配置无感；`http` 只给 organizer（analyzer 要文件读写工具，直接拒绝）。
 * **SIM 风格自进化提案账本**：借用 Google《Self-Improvement Memory》的记录格式（假设 → 预期 → 实测结果 → 验证上下文）以便跨模型迁移，但不复刻其自动评估闭环——本项目没有 benchmark，实测结果由人工回填；对反复出现的 Agent 规则/Skill 失效问题仅写入 `meta/sim-proposals.md`（状态 `pending_review`），绝不自动修改全局规则或 Skill，人工审批后再合并并回填验证结果。
 * **安全与重试**：导出期自动掩码 `sk-` / `ghp_` / `AKIA` / `PRIVATE KEY`；待蒸馏文件记入 `.dream/pending.json`，部分失败只重试未完成项。
 * **精准分类**：可选在 `$KB_DIR/.dream/projects.json` 配置路径映射，例如：
@@ -98,6 +105,9 @@ prompts/
   }
   ```
   导出器自动在 transcript 头部注入 `PROJECT_HINT` 与 `TARGET_DIR`，引导分析员准确落盘。
+* **脱敏形态扩充**：导出期自动掩码的 `REDACT_PATTERNS` 由 4 种扩到 14 种——新增 JWT（`eyJ` 三段式，含截断两段形态）、Bearer、GitHub 全家族（`gho_` / `ghu_` / `ghs_` / `ghr_` / `github_pat_`）、GitLab `glpat-`、Slack（`xox*` token 与 webhook URL）、Google `AIza`、Stripe `sk_live_` / `rk_live_`、`sk-ant-` 等新型前缀；存量 transcripts 用 `tools/redact_existing.py` 一次性重脱敏（`--dry-run` 预览）。
+* **SIM 待闭环提醒**：organizer 收尾后自动扫 `meta/sim-proposals.md`，把 `accepted` / `proposed` 且 `actual_outcome` 为空或仍是占位符的条目列到日志，条数计入 status 的 `sim_open` 字段（只提醒不阻塞，退出码不变）；`brain_brief` 同口径，两处计数永不打架。
+* **`_index.md` 指针卡纪律**：索引是新 agent 开工先读的指针卡，条目只写「是什么 + 何时读」；`validate.py` 在 strict-layout 档对超过 **200 UTF-8 字节**的条目判 FAIL（中文一字约 3 字节，取更严一侧口径），organizer 提示词带同一条硬约束，蒸馏期当场压缩。
 
 ## 防退化治理与安全边界
 
@@ -107,6 +117,18 @@ prompts/
 * **残留快照自动收尾**：运行若被外力中断（脚本运行中被修改导致 bash 解释器崩溃、机器重启、`kill -9`），`EXIT trap` 不可靠，快照会永远停在 `active` 且知识库处于半成品。下次启动（含 idle 退出前）会用 `dream_governance.py stale-active` 找出"创建时间晚于上次状态写入"的未回滚快照并自动 `undo`，收尾动作记入 `.dream/logs/stale-cleanup.log`；锁被持有时跳过，交由正在运行的进程处理。
 * **信任层级标注与分级防注入外壳**：`tools/export_sessions.py` 将混在 `role="user"` 中的 `tool_result` 拆为独立 `tool_result [trust=tool]` 轮次，并在每个 turn 头标自动标注 `[trust=owner]` / `[trust=owner+quoted]` / `[trust=assistant]` / `[trust=tool]`（正文零改动）；`tools/dream_brain.py` 与 `tools/dream_brain_mcp.py` 对读出笔记施加分级防提示词注入外壳（`military-rule` 标 `[硬约束]` / `[BINDING]`，普通笔记标参考非指令），并在 Hook 与 `brain_stats` 透出 Always-On 熔断告警。
 * **瞬态噪声与反僵尸复生检测（`tools/validate.py`）**：新增瞬态进度噪声 WARN 检测（PR 号 / SHA / CI 状态 / `pending` 等复合命中 ≥ 2 项），并在 `--mode deep` 下对照 `status: superseded` 与近 30 天打捞条目检测废弃方案复生（默认 WARN，加 `--strict-readd` 判为 FAIL）。
+
+## 状态面板
+
+`tools/dream_dashboard.py` 用一份 `collect()` 喂三种出口，口径永远一致：
+
+* `--json`：吐一份状态快照 JSON（脚本 / 其他 agent 直接吃）；
+* `--serve [port]`（默认 `8765`）：本地 HTTP，浏览器开一个页面（零外部依赖，标准库 `http.server`）——深色 magpie 风格，项目卡可折叠、运行行可展开、表格/卡片视图切换；
+* `brain_dashboard` MCP 工具：接入 MCP 的 agent 一行调用，拿到同一份数据（只读）。
+
+快照内容：最近一次运行状态与年龄、pending 队列、熔断器、launchd 调度、各项目 KB 体量、`_index.md` 指针卡纪律、待闭环 SIM 提案与最近 10 次运行（含回滚标记）。面板还带一页**可编辑蒸馏配置**：改 runner / model / 预算阈值后直接写回 `$KB_DIR/.dream/always-on.env`（只动白名单键，写前自动备份、滚动保留 5 份；`ANALYZER_RUNNER=http` 这类非法组合直接拒绝）。
+
+macOS 用户可用 `tools/dream-panel/build.sh` 把 WKWebView 原生壳编成独立 `/Applications/dream.app`——启动时自动拉起 `--serve`（随机空闲端口），关窗即收子进程，零第三方依赖（只需 Xcode Command Line Tools）。
 
 ## 新电脑一键部署（零数据耦合）
 

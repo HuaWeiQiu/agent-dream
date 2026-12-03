@@ -51,13 +51,19 @@ tools/
   dream_always_on.sh           Always-On 0-token standby + threshold wakeup + tiered models (no-Bash sandbox, auto snapshot/rollback & 5-failure circuit breaker)
   dream_governance.py          Anti-rot governance engine: snapshot / check-diff / undo / history / salvage (rule locks, 25% shrink cap, anti-zombie guard)
   dream_brain.py               Brain-like graph & spreading-activation recall engine (Hybrid Seed + 2-hop PPR + SAG 2.0 hyperedges + 3-path Hebbian + thalamic gate)
-  dream_brain_mcp.py           Zero-dependency stdio MCP server (brain_recall / brain_read with graduated framing / brain_stats with breaker health)
+  dream_brain_mcp.py           Zero-dependency stdio MCP server (brain_recall / brain_read with graduated framing / brain_stats with breaker health / brain_brief kickoff brief / brain_dashboard status snapshot)
+  dream_dashboard.py           Status panel: one collect(), three outputs (--json snapshot / --serve local HTTP / MCP brain_dashboard), with an editable distill-config page (writes back always-on.env, auto-backup)
+  dream-panel/                 Native macOS WKWebView shell (main.swift + build.sh -> /Applications/dream.app)
+  dream_http_chat.py           Minimal OpenAI-compatible client for the http runner (pure stdlib, organizer-only)
   install_launchd.sh           macOS launchd daily wakeup installer/uninstaller/status helper
   export_sessions.py           Multi-source delta exporter (Claude / Codex / Antigravity / Kimi / DSH / ZCode / Cursor) with [trust=...] turn headers
   dream.sh                     Alma thread exporter
+  dream_yaml.py                Shared frontmatter parser for validate.py & dream_governance.py (single source of truth, replacing per-module copies)
+  redact_existing.py           One-shot re-redaction script (re-scans existing transcripts with the expanded REDACT_PATTERNS, --dry-run preview)
   validate.py                  Hard validation gate: provenance / verbatim quote grep / secrets / broken links / layout / transient noise / anti-zombie / staleness
   test_dream_brain.py          Unit tests for brain graph, hybrid seed, spreading activation, SAG 2.0, inhibition & Hebbian
   test_dream_brain_mcp.py      Unit & subprocess E2E tests for stdio MCP server & frontmatter trust framing
+  test_dream_dashboard.py      Unit tests for the status panel (collect read-only / config write whitelist & injection rejection)
   test_dream_governance.py     Unit & adversarial regression tests for governance engine
   test_always_on_governance.py Bash 3.2 integration tests for Always-On circuit breaker & automatic rollback
   test_export_sessions.py      Unit tests for multi-source parsers, cursors, budgets & trust tagging
@@ -79,17 +85,33 @@ prompts/
    * **MCP `brain_read`**: every MCP client reading notes automatically reinforces nodes and in-session co-activation pairs.
    * **Nightly `build --prune`**: offline mining across all exported transcripts (8 agent runtimes, 0 extra tokens) plus Ebbinghaus decay pruning of stale weak edges.
 3. **Zero-Dependency Stdio MCP (`tools/dream_brain_mcp.py`)**
-   * Pure Python stdlib JSON-RPC 2.0 over stdio exposing `brain_recall`, `brain_read` (path-traversal hardened + graduated framing + Hebbian tracking), and `brain_stats` (topology + Always-On breaker health).
+   * Pure Python stdlib JSON-RPC 2.0 over stdio exposing `brain_recall`, `brain_read` (path-traversal hardened + graduated framing + Hebbian tracking), `brain_stats` (topology + Always-On breaker health), `brain_brief` (one-shot project kickoff: pass `cwd`, infers the project from path mapping, returns must-read notes / files changed in the last 7 days / open SIM proposals / the `_index.md` pointer), and `brain_dashboard` (read-only status snapshot, same data as the status panel — see "Status Panel" below).
    * `tools/bootstrap.sh` automatically wires detected installations of **Claude Code, Antigravity, Codex, Cursor, Kimi Code, and DeepSeek Harness**.
 
 ## Anti-Rot Governance & Security Boundaries
 
 * **Pre-distill Snapshots, Rule Locks & 25% Shrink Breaker (`tools/dream_governance.py`)**: tracks 90-day / 100-run snapshots in `.dream/history/`; locks `type: military-rule` and `locked: true` notes against silent deletion or >25% shrinkage; caps bulk shrinkage on living notes at `25%` (`MAX_SHRINK_RATIO=0.25`); captures removed decision/rule bullets into `.dream/salvage.json` for idempotent recovery.
 * **Always-On Failure Rollback & Circuit Breaker (`tools/dream_always_on.sh`)**: snapshots before distillation and verifies `check-diff` after validation; **every failure path** (`analyzer_failed`, `organizer_failed`, `validation_failed`, `governance_failed`) automatically runs `undo --force` and preserves `pending.json` so corrupt output never becomes the next baseline; opens the circuit breaker after `5` consecutive failures (`MAX_CONSECUTIVE_FAILURES=5`, reset with `--reset-breaker`).
+* **Per-Role Runners**: `ANALYZER_RUNNER` / `ORGANIZER_RUNNER` let the analyzer and organizer each pick their own agent (`claude | codex | kimi | auto`; organizer additionally supports `http`, calling an OpenAI-compatible endpoint such as a local magpie via `DREAM_HTTP_URL` / `DREAM_HTTP_KEY`); unset, both fall back to `DREAM_RUNNER` so existing configs keep working. `http` is organizer-only — the analyzer needs file Read/Write tools, so it's rejected outright.
 * **Pre-flight Model Probe**: before export/snapshot/Analyzer, sends one minimal request through the same runner + model for analyzer and organizer (`DREAM_PREFLIGHT_MODELS=1` on by default, identical models deduplicated, `DREAM_PREFLIGHT_BUDGET_USD=0.50` / `DREAM_PREFLIGHT_TIMEOUT_SEC=90` per probe). Any failure exits as `model_unavailable`: no export, no snapshot, no analyzer tokens spent, `pending.json` untouched, and it counts toward the breaker. `--status` highlights which model failed, preventing "a model retired at the gateway burns the analyzer every night and then rolls back".
 * **Stale Snapshot Auto-Recovery**: if a run is killed externally (editing the script while it runs crashes the bash interpreter; reboot; `kill -9`), the `EXIT` trap is unreliable and the snapshot stays `active` forever with the KB half-finished. On the next start (including before an idle exit), `dream_governance.py stale-active` finds un-rolled-back snapshots created after the last status write and automatically runs `undo`, logging to `.dream/logs/stale-cleanup.log`; skipped while the lock is held so a running process handles its own.
 * **Trust-Boundary Headers & Graduated Anti-Injection Framing**: `tools/export_sessions.py` splits embedded `tool_result` blocks out of `role="user"` into explicit `tool_result [trust=tool]` turns and tags every turn header `[trust=owner|owner+quoted|assistant|tool]` without altering body text; `dream_brain.py` and `dream_brain_mcp.py` apply graduated framing (`[硬约束]` / `[BINDING]` for `military-rule`, historical-reference framing for regular notes) and surface open breaker alerts while keeping chitchat `[SILENT]`.
 * **Transient Status Noise & Anti-Zombie Re-Add Guard (`tools/validate.py`)**: flags transient progress noise (PR #, commit SHA, CI status, pending/waiting) as WARN, and in `--mode deep` catches deprecated conclusions re-added from `status: superseded` notes or recent 30-day salvage unless explicitly re-typed by the owner (`--strict-readd` upgrades to FAIL).
+* **Expanded Secret Redaction**: export-time `REDACT_PATTERNS` grew from 4 shapes to 14 — adding JWTs (`eyJ` three-segment, including truncated two-segment forms), Bearer tokens, the full GitHub family (`gho_` / `ghu_` / `ghs_` / `ghr_` / `github_pat_`), GitLab `glpat-`, Slack (`xox*` tokens and webhook URLs), Google `AIza`, Stripe `sk_live_` / `rk_live_`, and newer `sk-ant-`-style prefixes; existing transcripts can be re-scanned once with `tools/redact_existing.py` (`--dry-run` preview).
+* **Open SIM Proposal Reminder**: after the organizer finishes, the run scans `meta/sim-proposals.md` and lists entries that are `accepted` / `proposed` while `actual_outcome` is empty or still a placeholder; the count lands in the status report's `sim_open` field (reminder only — never blocks, never changes the exit code). `brain_brief` uses the same rule, so the two counters can never disagree.
+* **`_index.md` Pointer-Card Discipline**: the index is the pointer card a new agent reads first — entries carry "what it is + when to read", nothing more; `validate.py` fails entries over **200 UTF-8 bytes** in strict-layout mode (one CJK character ≈ 3 bytes, the stricter of the two limits), the organizer prompt carries the same hard constraint, and overlong entries get compressed in-line during distillation.
+
+## Status Panel
+
+`tools/dream_dashboard.py` feeds three surfaces from one `collect()`, so the numbers can never drift apart:
+
+* `--json`: a status snapshot JSON for scripts / other agents to consume;
+* `--serve [port]` (default `8765`): a local HTTP page in the browser (zero dependencies, stdlib `http.server`) — dark magpie-style theme, collapsible project cards, expandable run rows, table/card view toggle;
+* the `brain_dashboard` MCP tool: any MCP-connected agent gets the same data in one call (read-only).
+
+The snapshot covers the last run's status and age, the pending queue, the circuit breaker, launchd scheduling, KB size per project, `_index.md` pointer-card discipline, open SIM proposals, and the last 10 runs with rollback flags. The panel also ships an **editable distill-config page**: change runners / models / budget thresholds and it writes straight back to `$KB_DIR/.dream/always-on.env` (whitelist keys only, automatic backup before each write with 5 rolling copies; invalid combos like `ANALYZER_RUNNER=http` are rejected).
+
+macOS users can run `tools/dream-panel/build.sh` to compile the native WKWebView shell into a standalone `/Applications/dream.app` — it launches `--serve` on a random free port at startup and kills the child process on window close, with zero third-party dependencies (Xcode Command Line Tools only).
 
 ## One-Command Bootstrap (Zero Data Coupling)
 
