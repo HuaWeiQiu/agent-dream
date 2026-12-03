@@ -60,8 +60,9 @@ tools/
   install_launchd.sh       macOS launchd 定时唤醒一键安装/卸载/状态查询
   export_sessions.py       多源增量导出器（Alma / Claude / Codex / Antigravity / Kimi / DSH / ZCode / Cursor，turn 头标自动注入 [trust=...] 信任层级，支持 `--gc-transcripts` 分级保留）
   dream.sh                 手动按 thread-id 导出单条 Alma 对话的辅助脚本（日常增量/脱敏导出由 export_sessions.py 统一承接）
-  dream_yaml.py            validate.py 与 dream_governance.py 共享的 frontmatter 解析器（唯一真源，两模块只做再导出）
-  dream_config.py          导出/唤醒默认值与 KB_DIR 回退顺序的唯一来源（Python import，Bash 用 --kb-dir / --shell）
+  dream_yaml.py            validate.py 与 dream_governance.py 共享的 frontmatter 与笔记原语（唯一真源，两模块只做再导出）
+  dream_io.py              零兄弟依赖共享基础层（原子写 / fcntl.flock / Py3.9 ISO 时间 / 安全 SQLite URI / 19 类脱敏快速路径 / 路径边界项目推断）
+  dream_config.py          导出/唤醒默认值、KB_DIR 回退顺序与 always-on.env 解析的唯一来源（Python import，Bash 用 --kb-dir / --shell）
   dream_env.sh             共享环境加载器：命令行变量 > always-on.env > 默认值（env 文件写成普通赋值也不会覆盖显式传入值）
   dream_ledger.py          Always-On 状态与结构化账本工具（原子写 last-auto-run.json 保留 last_success、追加 runs.jsonl、聚合 usage）
   dream_sim.py             SIM 提案账本解析与"待闭环"判定唯一实现（always_on / brain_brief / dashboard 共用）

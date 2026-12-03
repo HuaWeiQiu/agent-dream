@@ -16,6 +16,7 @@ from pathlib import Path
 TOOLS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS))
 import dream_config  # noqa: E402
+import dream_io  # noqa: E402
 import dream_sim  # noqa: E402
 import dream_yaml  # noqa: E402
 
@@ -371,6 +372,273 @@ class DreamLedgerTestCase(unittest.TestCase):
                 ])
             self.assertEqual(rc, 0)
             self.assertEqual(_json.loads(sp2.read_text(encoding="utf-8"))["consecutive_failures"], 1)
+
+
+class DreamWave0FoundationTestCase(unittest.TestCase):
+    """Wave-0 regression tests: M1, M2, C5, H8, M6, M9, file_lock, parse_env_file, atomic IO."""
+
+    def test_m1_clean_scalar_and_column0_frontmatter_close(self) -> None:
+        # Internal quotes must not be stripped (M1)
+        self.assertEqual(dream_yaml.clean_scalar('"A" 与 "B"'), '"A" 与 "B"')
+        self.assertEqual(dream_yaml.clean_scalar("'A' 与 'B'"), "'A' 与 'B'")
+        self.assertEqual(dream_yaml.clean_scalar('"hello"'), "hello")
+        self.assertEqual(dream_yaml.clean_scalar('"say \\"hi\\""'), 'say "hi"')
+        self.assertEqual(dream_yaml.clean_scalar("'it''s ok'"), "it's ok")
+        self.assertEqual(dream_yaml.clean_scalar("|"), "")
+
+        # Indented `  ---` inside a block scalar must NOT close frontmatter (M1)
+        doc = (
+            "---\n"
+            "name: demo-note\n"
+            "description: |\n"
+            "  first line\n"
+            "  ---\n"
+            "  after indented dashes\n"
+            "metadata:\n"
+            "  confidence: high\n"
+            "---\n"
+            "Body text here.\n"
+        )
+        fm, body = dream_yaml.split_frontmatter(doc)
+        self.assertIsNotNone(fm)
+        assert fm is not None
+        self.assertIn("after indented dashes", fm)
+        self.assertIn("confidence: high", fm)
+        self.assertEqual(body.strip(), "Body text here.")
+        fields, meta = dream_yaml.parse_frontmatter(fm)
+        self.assertEqual(fields["name"], "demo-note")
+        self.assertIn("after indented dashes", fields["description"])
+        self.assertEqual(meta["confidence"], "high")
+
+        # Column-0 `...` closes frontmatter
+        fm2, body2 = dream_yaml.split_frontmatter("---\nname: x\n...\nhello\n")
+        self.assertEqual(fm2, "name: x\n")
+        self.assertEqual(body2, "hello\n")
+
+    def test_dream_yaml_shared_kb_primitives(self) -> None:
+        self.assertEqual(dream_yaml.normalize_slug("[[projects/demo|Demo#sec]]"), "projects/demo")
+        self.assertEqual(dream_yaml.extract_refs("[[a]], [[b|B]], c"), ["a", "b", "c"])
+        self.assertTrue(dream_yaml.is_stub_body("\n\nMOVED TO [[new-note]]\n"))
+        self.assertFalse(dream_yaml.is_stub_body("# Title\nMOVED TO later\n"))
+        self.assertEqual(dream_yaml.value_items("[a.txt, b.txt]"), ["a.txt", "b.txt"])
+        self.assertTrue(dream_yaml.contains_filename("see foo.txt:10-20", "foo.txt"))
+        self.assertFalse(dream_yaml.contains_filename("see foo.txt.bak", "foo.txt"))
+        matched, bad = dream_yaml.resolve_source_documents(
+            "2026-01-01-demo.txt, missing.txt",
+            ["2026-01-01-demo.txt"],
+        )
+        self.assertEqual(matched, ["2026-01-01-demo.txt"])
+        self.assertEqual(bad, ["missing.txt"])
+
+    def test_m2_parse_iso_dt_python39_safe_z_and_naive(self) -> None:
+        import datetime
+
+        dt_z = dream_io.parse_iso_dt("2026-06-01T12:30:00Z")
+        self.assertIsNotNone(dt_z)
+        assert dt_z is not None
+        self.assertEqual(dt_z.tzinfo, datetime.timezone.utc)
+
+        dt_naive_local = dream_io.parse_iso_dt("2026-06-01T12:30:00", utc=False)
+        self.assertIsNotNone(dt_naive_local)
+        assert dt_naive_local is not None
+        self.assertIsNotNone(dt_naive_local.tzinfo)
+        # Aware comparison with Z datetime must never raise TypeError
+        _ = dt_z - dt_naive_local
+
+        dt_naive_utc = dream_io.parse_iso_dt("2026-06-01T12:30:00", utc=True)
+        self.assertIsNotNone(dt_naive_utc)
+        assert dt_naive_utc is not None
+        self.assertEqual(dt_naive_utc.tzinfo, datetime.timezone.utc)
+        self.assertEqual(dt_naive_utc, dt_z)
+
+        self.assertIsNone(dream_io.parse_iso_dt(""))
+        self.assertIsNone(dream_io.parse_iso_dt("not-a-date"))
+        self.assertIsNone(dream_io.parse_iso_dt(None))
+
+    def test_c5_redact_secrets_and_guarded_parity(self) -> None:
+        # Build synthetic test tokens dynamically so source contains no raw secret prefixes
+        sk_proj = "sk-proj-" + "abc_def1234567890_TAIL999"
+        sk_ant = "sk-ant-" + "api03_xyz_1234567890abcd"
+        sk_gen = "sk-" + "generic_1234567890abcd_end"
+        aws_sts = "ASIA" + "IOSFODNN7EXAMPLE"
+        aws_ak = "AKIA" + "IOSFODNN7EXAMPLE"
+        db_uri = "postgres://admin:" + "s3cr3tPass@db.example.com:5432/app"
+        redis_uri = "redis://:" + "redisSecret99@127.0.0.1:6379/0"
+        basic_hdr = "Authorization: Basic " + "dXNlcjpwYXNzMTIzNA=="
+        x_api = "X-API-Key: " + "secret_key_value_987654"
+        gh_pat = "github_pat_" + "1111111111111111111111_222222"
+        jwt_tok = "eyJhbGciOiJIUzI1NiJ9." + "eyJzdWIiOiIxMjM0NTY3ODkwIn0." + "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV"
+        pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----"
+
+        samples = [
+            (f"k1={sk_proj}", "[REDACTED:SK_KEY]", "TAIL999"),
+            (f"k2={sk_ant}", "[REDACTED:SK_KEY]", "1234567890abcd"),
+            (f"k3={sk_gen}", "[REDACTED:SK_KEY]", "1234567890abcd_end"),
+            (f"sts={aws_sts}", "[REDACTED:AWS_KEY]", aws_sts),
+            (f"ak={aws_ak}", "[REDACTED:AWS_KEY]", aws_ak),
+            (f"dsn={db_uri}", "postgres://[REDACTED:URI_CRED]@db.example.com:5432/app", "s3cr3tPass"),
+            (f"dsn={redis_uri}", "redis://[REDACTED:URI_CRED]@127.0.0.1:6379/0", "redisSecret99"),
+            (basic_hdr, "[REDACTED:BASIC_AUTH]", "dXNlcjpwYXNzMTIzNA=="),
+            (x_api, "[REDACTED:API_KEY]", "secret_key_value_987654"),
+            (f"pat={gh_pat}", "[REDACTED:GH_PAT]", gh_pat),
+            (f"jwt={jwt_tok}", "[REDACTED:JWT]", "eyJhbGciOiJIUzI1NiJ9"),
+            (pem, "[REDACTED:PRIVATE_KEY]", "MIIEowIBAAKCAQEA"),
+        ]
+
+        def unguarded(text: str) -> str:
+            out = text
+            for pat, repl in dream_io.REDACT_PATTERNS:
+                out = pat.sub(repl, out)
+            return out
+
+        for text, expected_sub, forbidden in samples:
+            got = dream_io.redact_secrets(text)
+            self.assertIn(expected_sub, got, text)
+            self.assertNotIn(forbidden, got, text)
+            # Byte-for-byte parity with unguarded loop
+            self.assertEqual(got, unguarded(text), text)
+            # Idempotency: second pass must not double-redact
+            self.assertEqual(dream_io.redact_secrets(got), got, f"not idempotent: {got}")
+
+        # Benign inputs must stay untouched
+        for clean in (
+            "risk-fingerprint-1234567890abcdef",
+            "https://example.com:8080/api/v1/users",
+            "Authorization: Bearer local-test-key",
+            "basic implementation without header",
+        ):
+            self.assertEqual(dream_io.redact_secrets(clean), clean)
+            self.assertEqual(dream_io.redact_secrets(clean), unguarded(clean))
+
+    def test_h8_sqlite_ro_uri_handles_hash_query_percent(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tricky = Path(tmp) / "kb#1?x%20dir"
+            tricky.mkdir(parents=True)
+            db = tricky / "brain.db"
+            conn = sqlite3.connect(str(db))
+            conn.execute("CREATE TABLE t (v TEXT)")
+            conn.execute("INSERT INTO t VALUES ('ok')")
+            conn.commit()
+            conn.close()
+
+            uri = dream_io.sqlite_ro_uri(db)
+            self.assertIn("%23", uri)
+            self.assertTrue(uri.endswith("?mode=ro"))
+            ro = sqlite3.connect(uri, uri=True)
+            try:
+                self.assertEqual(ro.execute("SELECT v FROM t").fetchone()[0], "ok")
+            finally:
+                ro.close()
+
+    def test_m6_infer_project_path_boundary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = Path(tmp)
+            (kb / "projects" / "app").mkdir(parents=True)
+            (kb / "projects" / "ai").mkdir(parents=True)
+
+            # `app` must NOT match `/work/happy` or `/work/apple` or `-Users-me-happy`
+            self.assertEqual(dream_io.infer_project_and_target("/work/happy", kb, {}), ("happy", "projects/happy/"))
+            self.assertEqual(dream_io.infer_project_and_target("/work/apple", kb, {}), ("apple", "projects/apple/"))
+            self.assertEqual(dream_io.infer_project_and_target("-Users-me-happy", kb, {}), ("happy", "projects/happy/"))
+            # `ai` must NOT match `/work/maintenance`
+            self.assertEqual(
+                dream_io.infer_project_and_target("/work/maintenance", kb, {}),
+                ("maintenance", "projects/maintenance/"),
+            )
+            # Exact segment matches MUST succeed
+            self.assertEqual(dream_io.infer_project_and_target("/work/app", kb, {}), ("app", "projects/app/"))
+            self.assertEqual(dream_io.infer_project_and_target("/work/app/src", kb, {}), ("app", "projects/app/"))
+            self.assertEqual(dream_io.infer_project_and_target("-Users-me-app", kb, {}), ("app", "projects/app/"))
+
+            # project_map boundary check: /work/app must NOT match /work/apple
+            pmap = {"/work/app": "mapped-app"}
+            self.assertEqual(
+                dream_io.infer_project_and_target("/work/app/sub", kb, pmap),
+                ("mapped-app", "projects/mapped-app/"),
+            )
+            self.assertEqual(
+                dream_io.infer_project_and_target("/work/apple", kb, pmap),
+                ("apple", "projects/apple/"),
+            )
+
+    def test_m9_iter_non_fence_lines_and_collect_md_files(self) -> None:
+        body = (
+            "line1\n"
+            "```python\n"
+            "inside1\n"
+            "```python\n"
+            "still_inside\n"
+            "```\n"
+            "line_after\n"
+        )
+        out = [ln for _, ln in dream_io.iter_non_fence_lines(body)]
+        self.assertEqual(out, ["line1", "line_after"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = Path(tmp)
+            (kb / "_index.md").write_text("# idx\n", encoding="utf-8")
+            (kb / "projects" / "demo").mkdir(parents=True)
+            (kb / "projects" / "demo" / "a.md").write_text("a\n", encoding="utf-8")
+            (kb / ".dream").mkdir()
+            (kb / ".dream" / "secret.md").write_text("s\n", encoding="utf-8")
+            (kb / ".hidden.md").write_text("h\n", encoding="utf-8")
+
+            with_idx = dream_io.collect_md_files(kb, include_index=True)
+            self.assertEqual([p.name for p in with_idx], ["_index.md", "a.md"])
+            no_idx = dream_io.collect_md_files(kb, include_index=False)
+            self.assertEqual([p.name for p in no_idx], ["a.md"])
+
+    def test_file_lock_and_atomic_write_mode(self) -> None:
+        import stat
+        import threading
+        import dream_ledger
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            secret = root / "always-on.env"
+            dream_io.atomic_write_text(secret, "KEY=1\n", mode=0o600)
+            self.assertEqual(stat.S_IMODE(secret.stat().st_mode), 0o600)
+
+            # Concurrent locked appends to runs.jsonl must lose 0 entries
+            errors: list = []
+
+            def worker(idx: int) -> None:
+                try:
+                    for j in range(5):
+                        dream_ledger.append_run(root, {"run_id": f"t{idx}-{j}", "status": "success"}, max_entries=100)
+                except Exception as exc:  # pragma: no cover
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(errors, [])
+            runs = dream_ledger.read_runs(root, limit=100)
+            self.assertEqual(len(runs), 20)
+
+    def test_parse_env_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ef = Path(tmp) / "always-on.env"
+            ef.write_text(
+                "# header comment\n"
+                ': "${DREAM_RUNNER:=http}"\n'
+                ': "${ANALYZER_RUNNER:=${DREAM_RUNNER}}"\n'
+                'MIN_HOURS=20 # inline comment\n'
+                'ANALYZER_MODEL="glm-5 # keep"\n'
+                "export MAX_SESSIONS='4' # trailing\n",
+                encoding="utf-8",
+            )
+            vals = dream_config.parse_env_file(ef, env={})
+            self.assertEqual(vals["DREAM_RUNNER"], "http")
+            self.assertEqual(vals["ANALYZER_RUNNER"], "http")
+            self.assertEqual(vals["MIN_HOURS"], "20")
+            self.assertEqual(vals["ANALYZER_MODEL"], "glm-5 # keep")
+            self.assertEqual(vals["MAX_SESSIONS"], "4")
+            self.assertEqual(dream_config.parse_env_file(Path(tmp) / "missing.env"), {})
 
 
 if __name__ == "__main__":

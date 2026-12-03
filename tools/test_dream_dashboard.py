@@ -1,15 +1,24 @@
-"""dream_dashboard 的回归：write_config 白名单/注入防护/嵌套替换；collect() 只读。"""
+"""dream_dashboard 与 shell 脚本回归：write_config/C1 XSS+CSP+0o600/M2/M3/H10/M5/collect 只读与缓存。"""
 
 from __future__ import annotations
 
+from contextlib import redirect_stdout
+import io
 import json
 import os
+from pathlib import Path
+import plistlib
+import stat
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
-from pathlib import Path
+from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+TOOLS_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(TOOLS_DIR))
 import dream_dashboard as dd  # noqa: E402
 
 
@@ -33,36 +42,35 @@ class WriteConfigTestCase(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def _vals(self) -> dict:
-        return {m.group(1): m.group(2) for m in __import__("re").finditer(r':=([^}]*)\}"', self.env.read_text(encoding="utf-8"))} if False else dd._distill_config(self.kb)
-
-    def test_replaces_plain_and_nested_values_in_place(self) -> None:
+    def test_replaces_plain_and_nested_values_in_place_with_0600_perms(self) -> None:
         r = dd.write_config(self.kb, {"ORGANIZER_RUNNER": "http", "ORGANIZER_MODEL": "auto/glm-5.3", "ANALYZER_CONCURRENCY": "3"})
         self.assertEqual(sorted(r["changed"]), ["ANALYZER_CONCURRENCY", "ORGANIZER_MODEL", "ORGANIZER_RUNNER"])
         self.assertEqual(r["skipped"], [])
         text = self.env.read_text(encoding="utf-8")
-        # 嵌套行被原地替换而不是追加第二行
         self.assertEqual(text.count(': "${ORGANIZER_RUNNER:='), 1)
         self.assertIn(': "${ORGANIZER_RUNNER:=http}"', text)
         self.assertIn(': "${ORGANIZER_MODEL:=auto/glm-5.3}"', text)
         self.assertIn(': "${ANALYZER_CONCURRENCY:=3}"', text)
-        # 备份存在
-        self.assertTrue(Path(r["backup"]).is_file())
+        bak = Path(r["backup"])
+        self.assertTrue(bak.is_file())
+        # C1: always-on.env 与 .bak-* 均强制 0o600
+        self.assertEqual(stat.S_IMODE(self.env.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(bak.stat().st_mode), 0o600)
 
     def test_rejects_injection_non_whitelist_and_bad_types(self) -> None:
         before_baks = list(self.env.parent.glob("always-on.env.bak-*"))
         r = dd.write_config(
             self.kb,
             {
-                "ANALYZER_MODEL": 'x"$(rm -rf /)',        # 双引号/$ 注入
-                "ORGANIZER_MODEL": "glm-5.3\nrm -rf /",   # ASCII 换行注入
-                "DREAM_HTTP_URL": "file:///etc/passwd",   # 非 http(s) scheme
-                "DREAM_HTTP_KEY": "a\u2028b",             # Unicode 行分隔符（splitlines 会裂行）
-                "KB_DIR": "/tmp",                         # 非白名单
-                "ORGANIZER_RUNNER": " nonsense",          # 非法 runner
-                "ANALYZER_CONCURRENCY": "٢",              # 非 ASCII 数字
-                "MIN_HOURS": 12,                          # 非字符串
-                "MAX_SESSIONS": "</script><img src=x>",   # HTML/XSS 标签
+                "ANALYZER_MODEL": 'x"$(rm -rf /)',
+                "ORGANIZER_MODEL": "glm-5.3\nrm -rf /",
+                "DREAM_HTTP_URL": "file:///etc/passwd",
+                "DREAM_HTTP_KEY": "a\u2028b",
+                "KB_DIR": "/tmp",
+                "ORGANIZER_RUNNER": " nonsense",
+                "ANALYZER_CONCURRENCY": "٢",
+                "MIN_HOURS": 12,
+                "MAX_SESSIONS": "</script><img src=x>",
             },
         )
         self.assertEqual(r["changed"], [])
@@ -70,18 +78,10 @@ class WriteConfigTestCase(unittest.TestCase):
         self.assertEqual(
             sorted(r["skipped"]),
             [
-                "ANALYZER_CONCURRENCY",
-                "ANALYZER_MODEL",
-                "DREAM_HTTP_KEY",
-                "DREAM_HTTP_URL",
-                "KB_DIR",
-                "MAX_SESSIONS",
-                "MIN_HOURS",
-                "ORGANIZER_MODEL",
-                "ORGANIZER_RUNNER",
+                "ANALYZER_CONCURRENCY", "ANALYZER_MODEL", "DREAM_HTTP_KEY", "DREAM_HTTP_URL",
+                "KB_DIR", "MAX_SESSIONS", "MIN_HOURS", "ORGANIZER_MODEL", "ORGANIZER_RUNNER",
             ],
         )
-        # 全部被拒时不创建多余备份，且 env 未被污染
         self.assertEqual(list(self.env.parent.glob("always-on.env.bak-*")), before_baks)
         text = self.env.read_text(encoding="utf-8")
         self.assertNotIn("rm -rf", text)
@@ -97,67 +97,82 @@ class WriteConfigTestCase(unittest.TestCase):
                 "DREAM_HTTP_URL": "http://127.0.0.1:3425/v1/chat/completions",
             },
         )
-        self.assertEqual(
-            sorted(r["changed"]),
-            ["ANALYZER_MODEL", "ANALYZER_RUNNER", "DREAM_HTTP_URL", "DREAM_RUNNER"],
-        )
+        self.assertEqual(sorted(r["changed"]), ["ANALYZER_MODEL", "ANALYZER_RUNNER", "DREAM_HTTP_URL", "DREAM_RUNNER"])
         self.assertEqual(r["skipped"], [])
         text = self.env.read_text(encoding="utf-8")
         self.assertIn(': "${ANALYZER_RUNNER:=http}"', text)
         self.assertIn(': "${DREAM_RUNNER:=http}"', text)
         self.assertIn(': "${ANALYZER_MODEL:=provider/GLM 5.3}"', text)
 
-    def test_post_config_csrf_host_and_content_type_guards(self) -> None:
-        import threading
+    def test_m3_allows_empty_string_reset_for_runner_model_and_key(self) -> None:
+        r = dd.write_config(
+            self.kb,
+            {"ANALYZER_RUNNER": "", "ORGANIZER_RUNNER": "", "ANALYZER_MODEL": "", "DREAM_HTTP_KEY": ""},
+        )
+        self.assertEqual(sorted(r["changed"]), ["ANALYZER_MODEL", "ANALYZER_RUNNER", "DREAM_HTTP_KEY", "ORGANIZER_RUNNER"])
+        self.assertEqual(r["skipped"], [])
+        cfg = dd._distill_config(self.kb)
+        self.assertEqual(cfg["analyzer"]["model"], "")
+        self.assertEqual(cfg["analyzer"]["explicit"], "")
+        self.assertEqual(cfg["analyzer"]["runner"], "claude")
+
+    def test_post_config_csrf_host_content_type_and_c1_csp_headers(self) -> None:
+        import http.server as hs
         import urllib.error
         import urllib.request
-        from http.server import HTTPServer
 
-        # 起一个真实 server 在随机空闲端口，验证 Host / Sec-Fetch-Site / Origin / Content-Type 防护
-        srv_holder: list[HTTPServer] = []
-        orig_http_server = __import__("http.server", fromlist=["HTTPServer"]).HTTPServer
+        srv_holder: list[hs.HTTPServer] = []
+        orig = hs.HTTPServer
 
-        class CapturingServer(orig_http_server):
+        class CapturingServer(orig):
             def __init__(self, addr, handler):
                 super().__init__(addr, handler)
                 srv_holder.append(self)
 
-        import http.server as hs
+            def serve_forever(self, poll_interval: float = 0.01) -> None:
+                super().serve_forever(poll_interval=0.01)
 
-        orig = hs.HTTPServer
+        def run_server() -> None:
+            with redirect_stdout(io.StringIO()):
+                dd._serve(self.kb, 0, False)
+
         hs.HTTPServer = CapturingServer
-        t = threading.Thread(target=dd._serve, args=(self.kb, 0, False), daemon=True)
+        t = threading.Thread(target=run_server, daemon=True)
         try:
             t.start()
-            import time
-
-            for _ in range(50):
+            for _ in range(100):
                 if srv_holder:
                     break
-                time.sleep(0.02)
+                time.sleep(0.005)
             self.assertTrue(srv_holder, "dashboard server did not start")
             srv = srv_holder[0]
             port = srv.server_port
             url = f"http://127.0.0.1:{port}/api/config"
 
+            # C1: GET / 返回严格 CSP 头并内置 escHtml 防 XSS
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                csp = resp.headers.get("Content-Security-Policy", "")
+                self.assertIn("default-src 'self'", csp)
+                self.assertIn("base-uri 'none'", csp)
+                self.assertIn("frame-ancestors 'none'", csp)
+                body = resp.read().decode("utf-8")
+                self.assertIn("const escHtml", body)
+                self.assertIn("renderProjects('kbProjects'", body)
+
             # 1) 跨站 Origin 必须 403
             req1 = urllib.request.Request(
-                url,
-                data=b'{"ANALYZER_MODEL":"evil"}',
-                headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
-                method="POST",
+                url, data=b'{"ANALYZER_MODEL":"evil"}',
+                headers={"Content-Type": "application/json", "Origin": "https://evil.example"}, method="POST",
             )
             with self.assertRaises(urllib.error.HTTPError) as cm1:
                 urllib.request.urlopen(req1, timeout=5)
             self.assertEqual(cm1.exception.code, 403)
             cm1.exception.close()
 
-            # 2) text/plain（绕过 CORS 预检的 simple request）必须 415
+            # 2) text/plain 必须 415
             req2 = urllib.request.Request(
-                url,
-                data=b'{"ANALYZER_MODEL":"evil"}',
-                headers={"Content-Type": "text/plain"},
-                method="POST",
+                url, data=b'{"ANALYZER_MODEL":"evil"}', headers={"Content-Type": "text/plain"}, method="POST",
             )
             with self.assertRaises(urllib.error.HTTPError) as cm2:
                 urllib.request.urlopen(req2, timeout=5)
@@ -166,21 +181,17 @@ class WriteConfigTestCase(unittest.TestCase):
 
             # 3) Sec-Fetch-Site: cross-site 必须 403
             req_sfs = urllib.request.Request(
-                url,
-                data=b'{"ANALYZER_MODEL":"evil"}',
-                headers={"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"},
-                method="POST",
+                url, data=b'{"ANALYZER_MODEL":"evil"}',
+                headers={"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"}, method="POST",
             )
             with self.assertRaises(urllib.error.HTTPError) as cm_sfs:
                 urllib.request.urlopen(req_sfs, timeout=5)
             self.assertEqual(cm_sfs.exception.code, 403)
             cm_sfs.exception.close()
 
-            # 4) 非法 Host（DNS Rebinding）必须 403
+            # 4) 非法 Host 必须 403
             req_host = urllib.request.Request(
-                f"http://127.0.0.1:{port}/api/status.json",
-                headers={"Host": f"attacker.example:{port}"},
-                method="GET",
+                f"http://127.0.0.1:{port}/api/status.json", headers={"Host": f"attacker.example:{port}"}, method="GET",
             )
             with self.assertRaises(urllib.error.HTTPError) as cm_host:
                 urllib.request.urlopen(req_host, timeout=5)
@@ -189,10 +200,8 @@ class WriteConfigTestCase(unittest.TestCase):
 
             # 5) 同源 Origin + application/json 正常 200
             req3 = urllib.request.Request(
-                url,
-                data=b'{"ANALYZER_CONCURRENCY":"4"}',
-                headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"},
-                method="POST",
+                url, data=b'{"ANALYZER_CONCURRENCY":"4"}',
+                headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"}, method="POST",
             )
             with urllib.request.urlopen(req3, timeout=5) as resp:
                 self.assertEqual(resp.status, 200)
@@ -209,19 +218,45 @@ class WriteConfigTestCase(unittest.TestCase):
         self.assertEqual(r["changed"], ["MIN_HOURS"])
         self.assertIn(': "${MIN_HOURS:=24}"', self.env.read_text(encoding="utf-8"))
 
-    def test_collect_is_readonly(self) -> None:
+    def test_collect_is_readonly_and_zero_notes_safe(self) -> None:
+        (self.kb / "projects" / "empty-proj").mkdir(parents=True)
         before = sorted((p, p.stat().st_mtime_ns) for p in self.kb.rglob("*") if p.is_file())
         snap = dd.collect(self.kb)
         after = sorted((p, p.stat().st_mtime_ns) for p in self.kb.rglob("*") if p.is_file())
         self.assertEqual(before, after)
         self.assertEqual(snap["config"]["default_runner"], "claude")
         self.assertEqual(snap["config"]["analyzer"]["model"], "glm-5.3-flash")
-        self.assertEqual(snap["health"]["light"], "gray")  # 无 last-auto-run
+        self.assertEqual(snap["health"]["light"], "gray")
+        # M3: notes_total == 0 安全，前端模板做除零保护
+        self.assertEqual(snap["kb"]["notes_total"], 0)
+        self.assertEqual(snap["kb"]["projects"], [{"project": "empty-proj", "notes": 0}])
+        self.assertIn("K.notes_total > 0 ?", dd.HTML)
+
+    def test_m2_iso_age_and_m3_launchd_parsing_and_ttl_cache(self) -> None:
+        # M2: Python 3.9 安全解析 Z 与 naive ISO 时间
+        self.assertIsInstance(dd._iso_age_minutes("2026-06-01T12:00:00Z"), float)
+        self.assertIsInstance(dd._iso_age_minutes("2026-06-01T12:00:00"), float)
+        self.assertIsNone(dd._iso_age_minutes("bad-iso"))
+
+        # M3: 负 LastExitStatus 与 L195 运算符优先级修复
+        plist_out = '{\n\t"PID" = 1234;\n\t"LastExitStatus" = -15;\n}'
+        self.assertEqual(dd._parse_launchd_output(plist_out), {"loaded": True, "pid": 1234, "last_exit": -15})
+        tab_out = '-\t-9\tcom.agent-dream.always-on " = comment'
+        self.assertEqual(dd._parse_launchd_output(tab_out), {"loaded": True, "pid": None, "last_exit": "-9"})
+
+        # TTL 缓存：--serve 模式下 30s 内只调用一次 launchctl
+        dd._LAUNCHD_CACHE["ts"], dd._LAUNCHD_CACHE["val"] = 0.0, None
+        fake = subprocess.CompletedProcess(["launchctl"], 0, stdout='{"PID": 77, "LastExitStatus": 0}', stderr="")
+        with mock.patch("dream_dashboard.subprocess.run", return_value=fake) as m_run:
+            first = dd._launchd_state(use_cache=True)
+            second = dd._launchd_state(use_cache=True)
+            self.assertEqual(first, {"loaded": True, "pid": 77, "last_exit": 0})
+            self.assertEqual(second, first)
+            self.assertEqual(m_run.call_count, 1)
 
     def test_lock_held_last_success_and_runs_jsonl_merge(self) -> None:
         import dream_ledger
 
-        # 1) .dream/.run.lock 需校验 PID 存活（死 PID 视作残留锁而非正在运行）
         self.assertFalse(dd._lock_held(self.kb))
         lock_dir = self.kb / ".dream" / ".run.lock"
         lock_dir.mkdir()
@@ -232,41 +267,24 @@ class WriteConfigTestCase(unittest.TestCase):
         (lock_dir / "pid").unlink()
         lock_dir.rmdir()
 
-        # 2) last_success 持久化后，即便当前状态为 idle_interval，_last_productive 仍返回上次成功
         sp = self.kb / ".dream" / "last-auto-run.json"
         dream_ledger.write_status(
-            sp,
-            "success",
-            "analyzed 1 file",
+            sp, "success", "analyzed 1 file",
             extra={"run_id": "2026-12-03-010000", "analyzed_ok": 1, "duration_sec": 35, "usage": {"total_tokens": 5000}},
             now_iso="2026-12-03T01:00:00+08:00",
         )
-        dream_ledger.write_status(
-            sp,
-            "idle_interval",
-            "hours_since=2 < min=20",
-            now_iso="2026-12-03T03:30:00+08:00",
-        )
-        # 3) runs.jsonl 写入一条成功 + 一条无快照的前置失败（model_unavailable）
+        dream_ledger.write_status(sp, "idle_interval", "hours_since=2 < min=20", now_iso="2026-12-03T03:30:00+08:00")
         dream_ledger.append_run(
             self.kb,
             {
-                "run_id": "2026-12-03-010000",
-                "status": "success",
-                "duration_sec": 35,
+                "run_id": "2026-12-03-010000", "status": "success", "duration_sec": 35,
                 "stage_sec": {"preflight": 3, "analyze": 20, "organize": 10, "validate": 1, "govern": 1},
-                "usage": {"total_tokens": 5000, "cost_usd": 0.02},
-                "rolled_back": False,
+                "usage": {"total_tokens": 5000, "cost_usd": 0.02}, "rolled_back": False,
             },
         )
         dream_ledger.append_run(
             self.kb,
-            {
-                "run_id": "2026-12-03-040000",
-                "status": "model_unavailable",
-                "duration_sec": 4,
-                "rolled_back": False,
-            },
+            {"run_id": "2026-12-03-040000", "status": "model_unavailable", "duration_sec": 4, "rolled_back": False},
         )
         snap = dd.collect(self.kb)
         self.assertEqual(snap["last_productive"]["run_id"], "2026-12-03-010000")
@@ -278,6 +296,95 @@ class WriteConfigTestCase(unittest.TestCase):
         ok_row = [r for r in snap["runs"] if r["run_id"] == "2026-12-03-010000"][0]
         self.assertEqual(ok_row["duration_sec"], 35)
         self.assertEqual(ok_row["usage"]["total_tokens"], 5000)
+
+
+class ShellScriptsSecurityAndEdgeCaseTestCase(unittest.TestCase):
+    """H10 (dream.sh), M2 (dream_gate.sh), M5 (install_launchd.sh & bootstrap.sh) 回归测试。"""
+
+    def test_h10_dream_sh_rejects_traversal_and_redacts_secrets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kb = root / "kb"
+            (kb / ".dream").mkdir(parents=True)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            fake_pat = "github_pat_" + "A1B2C3D4E5F6G7H8I9J0K1L2"
+            alma = bin_dir / "alma"
+            alma.write_text(
+                f"#!/bin/sh\necho 'TOKEN={fake_pat}'\necho 'END OF MESSAGE PAGES'\n",
+                encoding="utf-8",
+            )
+            alma.chmod(0o755)
+            env = {**os.environ, "KB_DIR": str(kb), "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}
+
+            for bad_tid in ("../evil", "a/b", ".."):
+                r = subprocess.run(["/bin/bash", str(TOOLS_DIR / "dream.sh"), bad_tid], env=env, capture_output=True, text=True, timeout=15)
+                self.assertEqual(r.returncode, 2, f"{bad_tid}: {r.stdout}{r.stderr}")
+                self.assertIn("invalid thread-id", r.stderr)
+
+            ok = subprocess.run(["/bin/bash", str(TOOLS_DIR / "dream.sh"), "tid_ok-1.0"], env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+            files = list((kb / ".dream" / "transcripts").glob("*-tid_ok-1.0.txt"))
+            self.assertEqual(len(files), 1)
+            body = files[0].read_text(encoding="utf-8")
+            self.assertIn("[REDACTED:GH_PAT]", body)
+            self.assertNotIn(fake_pat, body)
+
+    def test_m2_dream_gate_handles_z_and_naive_last_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = Path(tmp) / "kb"
+            (kb / ".dream").mkdir(parents=True)
+            (kb / ".dream" / "pending.json").write_text("[]", encoding="utf-8")
+            env = {**os.environ, "KB_DIR": str(kb), "MIN_HOURS": "20"}
+            for ts in ("2026-01-01T00:00:00Z", "2026-01-01T00:00:00"):
+                (kb / ".dream" / "state.json").write_text(json.dumps({"last_run": ts}), encoding="utf-8")
+                r = subprocess.run(["/bin/bash", str(TOOLS_DIR / "dream_gate.sh"), "check"], env=env, capture_output=True, text=True, timeout=15)
+                self.assertEqual(r.returncode, 0, f"{ts}: {r.stdout}{r.stderr}")
+                self.assertTrue(r.stdout.startswith("RUN "), r.stdout)
+
+    def test_m5_install_launchd_handles_octal_08_09_and_xml_escaping(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home & user"
+            kb = root / "kb & notes"
+            bin_dir = root / "bin"
+            for d in (home, kb, bin_dir):
+                d.mkdir(parents=True)
+            fake_launchctl = bin_dir / "launchctl"
+            fake_launchctl.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_launchctl.chmod(0o755)
+            env = {**os.environ, "HOME": str(home), "KB_DIR": str(kb), "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}
+            r = subprocess.run(
+                ["/bin/bash", str(TOOLS_DIR / "install_launchd.sh"), "install", "08", "09"],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("daily at 08:09", r.stdout)
+            plist_path = home / "Library" / "LaunchAgents" / "com.agent-dream.always-on.plist"
+            parsed = plistlib.loads(plist_path.read_bytes())
+            self.assertEqual(parsed["StartCalendarInterval"], {"Hour": 8, "Minute": 9})
+            self.assertEqual(parsed["EnvironmentVariables"]["KB_DIR"], str(kb))
+            self.assertIn("&amp;", plist_path.read_text(encoding="utf-8"))
+
+    def test_m5_bootstrap_quotes_claude_hooks_and_passes_custom_kb_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "fakehome"
+            (home / ".claude").mkdir(parents=True)
+            custom_kb = root / "my custom kb"
+            env = {**os.environ, "HOME": str(home), "PATH": "/usr/bin:/bin"}
+            r = subprocess.run(
+                ["/bin/bash", str(TOOLS_DIR / "bootstrap.sh"), "--kb-dir", str(custom_kb)],
+                env=env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            settings = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
+            prompt_cmd = settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+            read_cmd = settings["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
+            brain_py = str(TOOLS_DIR / "dream_brain.py")
+            self.assertEqual(prompt_cmd, f'python3 "{brain_py}" --kb-dir "{custom_kb}" hook')
+            self.assertEqual(read_cmd, f'python3 "{brain_py}" --kb-dir "{custom_kb}" hook-read')
+            self.assertEqual(stat.S_IMODE((custom_kb / ".dream" / "always-on.env").stat().st_mode), 0o600)
 
 
 if __name__ == "__main__":

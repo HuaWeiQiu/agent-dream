@@ -1002,6 +1002,143 @@ metadata:
         self.assertEqual(ev_edge["cases"], 1)
         self.assertEqual(ev_edge["misses_count"], 0)
 
+    # ------------------------------------------------------------------
+    # Phase 5 Regressions: Schema v2, H4, H8, M4
+    # ------------------------------------------------------------------
+
+    def test_h8_kb_dir_with_hash_and_special_chars_reads_sqlite_without_rebuild(self):
+        import sqlite3
+
+        special_kb = self.kb / "kb#hash?q 100%"
+        (special_kb / "lessons").mkdir(parents=True)
+        (special_kb / ".dream").mkdir(parents=True)
+        (special_kb / "lessons" / "hash-path-note.md").write_text(
+            "---\nname: hash-path-note\ndescription: SQLite URI escaping for hash paths\n"
+            "metadata:\n  type: baseline\n  source_document: s1.txt\n  source_quote: uri\n"
+            "  valid_from: 2026-12-01\n  confidence: high\n---\nEscaped URI handles # and ? safely.\n",
+            encoding="utf-8",
+        )
+        dream_brain.build_brain_graph(special_kb)
+        dbp = special_kb / ".dream" / "brain.db"
+        self.assertTrue(dbp.is_file())
+        conn = sqlite3.connect(str(dbp))
+        try:
+            meta = dict(conn.execute("SELECT k, v FROM meta").fetchall())
+            self.assertEqual(meta.get("schema_version"), "2")
+        finally:
+            conn.close()
+
+        with mock.patch.object(dream_brain, "build_brain_graph", side_effect=AssertionError("unexpected rebuild")):
+            loaded = dream_brain.load_graph_from_sqlite(special_kb)
+            self.assertIsNotNone(loaded)
+            res = dream_brain.recall_memories(special_kb, "SQLite URI escaping hash paths", top_k=3, threshold=0.20, now=self.now)
+            self.assertTrue(res["activated"])
+            self.assertEqual(res["activated"][0]["slug"], "hash-path-note")
+
+    def test_m4_type_hints_status_superseded_prune_idempotency_hidden_leaf_and_hook_no_rebuild(self):
+        import sqlite3
+        import typing
+
+        # 1. typing.get_type_hints(eval_recall) must not raise NameError for Any
+        hints = typing.get_type_hints(dream_brain.eval_recall)
+        self.assertIn("return", hints)
+
+        # 2. status: superseded without superseded-by is still marked superseded & inhibited
+        (self.kb / "lessons" / "standalone-superseded.md").write_text(
+            "---\nname: standalone-superseded\ndescription: 废弃的旧版量子调优开关参数\n"
+            "metadata:\n  type: pitfall\n  status: superseded\n  source_document: s9.txt\n"
+            "  source_quote: 量子调优\n  valid_from: 2026-12-01\n  confidence: high\n---\n旧参数已被废弃。\n",
+            encoding="utf-8",
+        )
+        g = dream_brain.build_brain_graph(self.kb)
+        self.assertIn("standalone-superseded", g["superseded"])
+        res_sup = dream_brain.recall_memories(self.kb, "量子调优开关参数", top_k=3, threshold=0.05, graph=None, now=self.now)
+        hit_sup = next((x for x in res_sup["activated"] if x["slug"] == "standalone-superseded"), None)
+        self.assertIsNotNone(hit_sup)
+        self.assertTrue(hit_sup["inhibited"])
+
+        # 3. Same-day prune_activity is idempotent (last_pruned prevents over-decay)
+        old_ts = (self.now - datetime.timedelta(days=30)).isoformat(timespec="seconds")
+        act = {
+            "nodes": {"n1": {"count": 5, "strength": 5.0, "last_accessed": old_ts}},
+            "coactivations": {"a|b": {"count": 4, "strength": 4.0, "last_coactivated": old_ts}},
+        }
+        dream_brain.prune_activity(act, decay_factor=0.9, now=self.now)
+        self.assertAlmostEqual(act["nodes"]["n1"]["strength"], 4.5, places=4)
+        self.assertEqual(act.get("last_pruned"), self.now.date().isoformat())
+        # Second call on the SAME day must not decay again
+        dream_brain.prune_activity(act, decay_factor=0.9, now=self.now)
+        self.assertAlmostEqual(act["nodes"]["n1"]["strength"], 4.5, places=4)
+        # Next day decays once more
+        dream_brain.prune_activity(act, decay_factor=0.9, now=self.now + datetime.timedelta(days=1))
+        self.assertAlmostEqual(act["nodes"]["n1"]["strength"], 4.05, places=4)
+
+        # 4. Hidden leaf file (.secret.md) rejected by hook-read
+        secret_leaf = self.kb / "projects" / "chat-app" / ".secret.md"
+        secret_leaf.write_text("# Hidden secret\n", encoding="utf-8")
+        self.assertIsNone(
+            dream_brain.run_claude_read_hook(
+                self.kb,
+                {"tool_name": "Read", "tool_input": {"file_path": str(secret_leaf)}, "session_id": "s-hidden"},
+                now=self.now,
+            )
+        )
+
+        # 5. Disambiguated parent/stem stub moved_to preserves parent/stem slug
+        (self.kb / "projects" / "chat-app" / "shared-name.md").write_text(
+            "---\nname: shared-a\ndescription: First shared note\nmetadata:\n  type: baseline\n"
+            "  valid_from: 2026-12-01\n  confidence: high\n---\nbody a\n",
+            encoding="utf-8",
+        )
+        (self.kb / "projects" / "gateway" / "shared-name.md").write_text(
+            "---\nname: shared-b\ndescription: Second shared note\nmetadata:\n  type: baseline\n"
+            "  valid_from: 2026-12-01\n  confidence: high\n---\nbody b\n",
+            encoding="utf-8",
+        )
+        (self.kb / "projects" / "gateway" / "stub-to-disambig.md").write_text(
+            "MOVED TO [[projects/gateway/shared-name]]\n", encoding="utf-8"
+        )
+        g2 = dream_brain.build_brain_graph(self.kb)
+        self.assertEqual(g2["nodes"]["stub-to-disambig"]["moved_to"], "gateway/shared-name")
+
+        # 6. run_claude_hook does NOT hardcode ~/knowledge/ for custom kb_dir
+        hit = dream_brain.run_claude_hook(self.kb, {"prompt": "办公室 UniFi 子 AP 无线回程掉线", "cwd": "/Users/me/chat-app"})
+        self.assertIsNotNone(hit)
+        self.assertNotIn("~/knowledge/", hit["hookSpecificOutput"]["additionalContext"])
+
+        # 7. Old v1 brain.db: run_claude_hook never triggers rebuild (auto_build=False),
+        #    while load_or_build_graph auto-rebuilds to schema_version=2!
+        dbp = self.kb / ".dream" / "brain.db"
+        dbp.unlink()
+        conn = sqlite3.connect(str(dbp))
+        try:
+            conn.execute("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+            conn.execute("INSERT INTO meta VALUES ('version', '1')")
+            conn.commit()
+        finally:
+            conn.close()
+        with mock.patch.object(dream_brain, "build_brain_graph", side_effect=AssertionError("hook must not rebuild")):
+            self.assertIsNone(dream_brain.run_claude_hook(self.kb, {"prompt": "办公室 UniFi 子 AP 无线回程掉线"}))
+        rebuilt = dream_brain.load_or_build_graph(self.kb)
+        self.assertGreaterEqual(rebuilt["stats"]["living_nodes"], 6)
+        conn2 = sqlite3.connect(str(dbp))
+        try:
+            self.assertEqual(dict(conn2.execute("SELECT k, v FROM meta").fetchall()).get("schema_version"), "2")
+        finally:
+            conn2.close()
+
+    def test_h4_concurrent_reinforce_memories_preserves_all_updates(self):
+        import concurrent.futures
+
+        def worker(i: int) -> None:
+            dream_brain.reinforce_memories(self.kb, ["unifi-mesh-isolated", "proxy-bottleneck-rule"], now=self.now)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+            list(ex.map(worker, range(12)))
+        act = dream_brain.load_activity(self.kb)
+        self.assertEqual(act["nodes"]["unifi-mesh-isolated"]["count"], 12)
+        self.assertEqual(act["coactivations"]["proxy-bottleneck-rule|unifi-mesh-isolated"]["count"], 12)
+
 
 if __name__ == "__main__":
     unittest.main()

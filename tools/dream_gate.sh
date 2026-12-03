@@ -1,145 +1,65 @@
 #!/usr/bin/env bash
-# dream_gate.sh — dream 触发闸门:判断"该不该跑 dream",汇总多源导出,并管理 pending 与窗口推进。
-# 设计依据 Anthropic dreaming cookbook:增量窗口 + 冷静期 + Token 预算 + 失败保留重试。
-# 用法:
-#   dream_gate.sh check              → 输出 RUN/SKIP + 待蒸馏队列数量(rc=0)
-#   dream_gate.sh pending            → 列出 .dream/pending.json 中待蒸馏 transcript
-#   dream_gate.sh export             → 导出多源增量会话到 .dream/transcripts/ 并记入 pending.json
-#   dream_gate.sh mark-done [file..]         → 标记指定文件(或全部)蒸馏完成;队列清空时推进 last_run
-#   dream_gate.sh history [--limit N]        → 查看最近蒸馏快照历史
-#   dream_gate.sh undo [--run-id ID] [--force] → 回滚指定(或最近)一次蒸馏快照
-#   dream_gate.sh salvage [list|dismiss|restore ...] → 管理治理闸门抢救出的高价值内容块
-# 环境变量:
-#   KB_DIR              知识库根目录(默认 ~/knowledge,兼容回退 ~/Documents/Alma/knowledge)
-#   MIN_HOURS           最小间隔小时数(默认 20)
-#   DREAM_SOURCES       导出源列表(默认见 dream_config.py，含 alma 及本地 7 源)
-#   HEARTBEAT_THREAD    要排除的 Alma 心跳线程 ID(可选)
-#   MIN_IDLE_MINUTES    活跃会话冷静期分钟数(默认 30)
-#   MAX_LOOKBACK_DAYS   停跑重启最大回看天数(默认 7)
-#   MAX_SESSIONS        单次最多导出会话数
-#   MAX_EST_TOKENS      单次预估 Token 预算上限
-#   MAX_SINGLE_SESSION_TOKENS 单会话 Token 硬顶
-#   MAX_BYTES           单份分片字节上限
-#   （以上默认值统一来自 tools/dream_config.py，并读取 $KB_DIR/.dream/always-on.env 覆盖，
-#     保证手动导出与夜间 Always-On 唤醒的切片口径一致）
+# dream_gate.sh — dream 触发闸门：check | pending | export | mark-done | history | undo | salvage
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 KB_DIR="$(python3 "$SCRIPT_DIR/dream_config.py" --kb-dir)"
-export KB_DIR
-export KB="$KB_DIR"
-
-# 本机运行参数：命令行环境变量 > always-on.env > dream_config.py 默认值（见 dream_env.sh）
+export KB_DIR KB="$KB_DIR"
 # shellcheck source=dream_env.sh
 source "$SCRIPT_DIR/dream_env.sh"
 dream_load_env "$KB_DIR/.dream/always-on.env"
 
-STATE="$KB_DIR/.dream/state.json"
-HEARTBEAT_THREAD="${HEARTBEAT_THREAD:-}"
-CMD="${1:-check}"
+STATE="$KB_DIR/.dream/state.json" HEARTBEAT_THREAD="${HEARTBEAT_THREAD:-}" CMD="${1:-check}"
 shift || true
 
-if [ "$CMD" = "pending" ]; then
-  exec python3 "$SCRIPT_DIR/export_sessions.py" --kb-dir "$KB_DIR" --list-pending
-fi
+case "$CMD" in
+  pending) exec python3 "$SCRIPT_DIR/export_sessions.py" --kb-dir "$KB_DIR" --list-pending ;;
+  mark-done) exec python3 "$SCRIPT_DIR/export_sessions.py" --kb-dir "$KB_DIR" --complete ${1+"$@"} ;;
+  history|undo|salvage) exec python3 "$SCRIPT_DIR/dream_governance.py" --kb-dir "$KB_DIR" "$CMD" ${1+"$@"} ;;
+  check|export) ;;
+  *) echo "未知命令: $CMD (支持: check | pending | export | mark-done [file..] | history | undo | salvage)" >&2; exit 2 ;;
+esac
 
-if [ "$CMD" = "mark-done" ]; then
-  if [ "$#" -gt 0 ]; then
-    exec python3 "$SCRIPT_DIR/export_sessions.py" --kb-dir "$KB_DIR" --complete "$@"
-  else
-    exec python3 "$SCRIPT_DIR/export_sessions.py" --kb-dir "$KB_DIR" --complete
-  fi
-fi
-
-if [ "$CMD" = "history" ] || [ "$CMD" = "undo" ] || [ "$CMD" = "salvage" ]; then
-  if [ "$#" -gt 0 ]; then
-    exec python3 "$SCRIPT_DIR/dream_governance.py" --kb-dir "$KB_DIR" "$CMD" "$@"
-  else
-    exec python3 "$SCRIPT_DIR/dream_governance.py" --kb-dir "$KB_DIR" "$CMD"
-  fi
-fi
-
-last_run=$(python3 - "$STATE" << 'PY' 2>/dev/null || echo ""
-import json, sys
-with open(sys.argv[1], encoding="utf-8") as f:
-    print(json.load(f).get("last_run", ""))
-PY
-)
-if [ -z "$last_run" ]; then echo "SKIP no-state ($STATE)"; exit 0; fi
-
-hours_since=$(python3 - "$last_run" << 'PY'
+GATE_INFO=$(python3 - "$SCRIPT_DIR" "$STATE" "$MIN_HOURS" << 'PY'
 import datetime, sys
-lr = datetime.datetime.fromisoformat(sys.argv[1])
-now = datetime.datetime.now().astimezone()
-print((now - lr).total_seconds() / 3600)
+sys.path.insert(0, sys.argv[1])
+from dream_io import load_json, parse_iso_dt
+st = load_json(sys.argv[2], {})
+lr = parse_iso_dt(st.get("last_run") if isinstance(st, dict) else None, utc=True)
+if lr is None:
+    print("NO_STATE 0")
+else:
+    hrs = (datetime.datetime.now(datetime.timezone.utc) - lr).total_seconds() / 3600
+    print(f"{'DUE' if hrs >= float(sys.argv[3]) else 'WAIT'} {hrs}")
 PY
 )
-
-is_due() {
-  python3 - "$hours_since" "$MIN_HOURS" << 'PY'
-import sys
-sys.exit(0 if float(sys.argv[1]) >= float(sys.argv[2]) else 1)
-PY
-}
-
-has_source() {
-  case ",$DREAM_SOURCES," in
-    *,"$1",*) return 0 ;;
-    *) return 1 ;;
-  esac
-}
+read -r GATE_STATUS hours_since <<< "$GATE_INFO"
+[ "$GATE_STATUS" = "NO_STATE" ] && { echo "SKIP no-state ($STATE)"; exit 0; }
 
 case "$CMD" in
-check)
-  PENDING_CNT=$(python3 "$SCRIPT_DIR/export_sessions.py" --kb-dir "$KB_DIR" --list-pending | tail -n 1)
-  if is_due; then
-    echo "RUN hours_since=$hours_since sources=$DREAM_SOURCES ($PENDING_CNT)"
-  else
-    echo "SKIP hours_since=$hours_since min=$MIN_HOURS ($PENDING_CNT)"
-  fi
-  ;;
-export)
-  if is_due; then
-    EXPORTED_ANY=0
-
-    # 统一由 export_sessions.py 导出全部已启用来源（含 alma 与本地 7 源：增量游标/预算/脱敏/trust 边界一致）
-    LOCAL_SOURCES=""
+  check)
+    PENDING_CNT=$(python3 "$SCRIPT_DIR/export_sessions.py" --kb-dir "$KB_DIR" --list-pending | tail -n 1)
+    if [ "$GATE_STATUS" = "DUE" ]; then echo "RUN hours_since=$hours_since sources=$DREAM_SOURCES ($PENDING_CNT)"
+    else echo "SKIP hours_since=$hours_since min=$MIN_HOURS ($PENDING_CNT)"; fi ;;
+  export)
+    [ "$GATE_STATUS" = "DUE" ] || { echo "SKIP hours_since=$hours_since min=$MIN_HOURS"; exit 0; }
+    EXPORTED_ANY=0 LOCAL_SOURCES=""
     for s in alma claude codex antigravity kimi dsh zcode cursor; do
-      if has_source "$s"; then
-        LOCAL_SOURCES="${LOCAL_SOURCES:+$LOCAL_SOURCES,}$s"
-      fi
+      case ",$DREAM_SOURCES," in *,"$s",*) LOCAL_SOURCES="${LOCAL_SOURCES:+$LOCAL_SOURCES,}$s" ;; esac
     done
     if [ -n "$LOCAL_SOURCES" ] && [ -f "$SCRIPT_DIR/export_sessions.py" ]; then
       EXTRA_ARGS=()
-      if [ -n "$HEARTBEAT_THREAD" ]; then
-        EXTRA_ARGS+=(--exclude "$HEARTBEAT_THREAD")
-      fi
-      OUT=$(python3 "$SCRIPT_DIR/export_sessions.py" \
-        --kb-dir "$KB_DIR" \
-        --sources "$LOCAL_SOURCES" \
-        --min-idle-minutes "$MIN_IDLE_MINUTES" \
-        --max-lookback-days "$MAX_LOOKBACK_DAYS" \
-        --max-sessions "$MAX_SESSIONS" \
-        --max-est-tokens "$MAX_EST_TOKENS" \
-        --max-single-session-tokens "$MAX_SINGLE_SESSION_TOKENS" \
-        --max-bytes "$MAX_BYTES" \
+      [ -n "$HEARTBEAT_THREAD" ] && EXTRA_ARGS+=(--exclude "$HEARTBEAT_THREAD")
+      OUT=$(python3 "$SCRIPT_DIR/export_sessions.py" --kb-dir "$KB_DIR" --sources "$LOCAL_SOURCES" \
+        --min-idle-minutes "$MIN_IDLE_MINUTES" --max-lookback-days "$MAX_LOOKBACK_DAYS" \
+        --max-sessions "$MAX_SESSIONS" --max-est-tokens "$MAX_EST_TOKENS" \
+        --max-single-session-tokens "$MAX_SINGLE_SESSION_TOKENS" --max-bytes "$MAX_BYTES" \
         ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"})
       printf '%s\n' "$OUT"
-      if ! printf '%s\n' "$OUT" | grep -q '^total: 0 session(s)'; then
-        EXPORTED_ANY=1
-      fi
+      printf '%s\n' "$OUT" | grep -q '^total: 0 session(s)' || EXPORTED_ANY=1
     fi
-
     if [ "$EXPORTED_ANY" -eq 0 ]; then
       echo "RUN no-new-sessions (window $hours_since h, sources=$DREAM_SOURCES) — 若 pending 为空则推进窗口避免空转"
       python3 "$SCRIPT_DIR/export_sessions.py" --kb-dir "$KB_DIR" --complete >/dev/null 2>&1 || true
-    fi
-  else
-    echo "SKIP hours_since=$hours_since min=$MIN_HOURS"
-  fi
-  ;;
-*)
-  echo "未知命令: $CMD (支持: check | pending | export | mark-done [file..] | history | undo | salvage)" >&2
-  exit 2
-  ;;
+    fi ;;
 esac

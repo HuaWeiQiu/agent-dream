@@ -42,7 +42,7 @@ class _MockOpenAIServer:
 
         self._srv = HTTPServer(("127.0.0.1", 0), H)
         self.url = f"http://127.0.0.1:{self._srv.server_address[1]}/v1/chat/completions"
-        self._thread = threading.Thread(target=self._srv.serve_forever, daemon=True)
+        self._thread = threading.Thread(target=self._srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
 
     def __enter__(self) -> "_MockOpenAIServer":
         self._thread.start()
@@ -213,7 +213,7 @@ class DreamHttpChatSandboxTestCase(unittest.TestCase):
 
         srv = HTTPServer(("127.0.0.1", 0), H)
         url = f"http://127.0.0.1:{srv.server_address[1]}/v1/chat/completions"
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         t.start()
         old_stdin = sys.stdin
         old_key = os.environ.get("DREAM_HTTP_KEY")
@@ -556,6 +556,69 @@ class DreamHttpChatSandboxTestCase(unittest.TestCase):
         self.assertEqual(rc2, 0, err2)
         t4_unfolded = [m for m in seen_payloads[3]["messages"] if m.get("tool_call_id") == "c1"][0]["content"]
         self.assertIn("detailed log line", t4_unfolded)
+
+    def test_m8_globstar_matches_direct_and_nested_while_single_star_stays_shallow(self) -> None:
+        kb = self.kb.resolve()
+        (kb / "projects" / "top.md").write_text("# top\n", encoding="utf-8")
+        (kb / "projects" / "demo" / "sub").mkdir(parents=True)
+        (kb / "projects" / "demo" / "sub" / "deep.md").write_text("# deep\n", encoding="utf-8")
+
+        star_hits = dhc._tool_glob(kb, {"pattern": "projects/*.md"}).splitlines()
+        self.assertEqual(star_hits, ["projects/top.md"])
+
+        globstar_hits = dhc._tool_glob(kb, {"pattern": "projects/**/*.md"}).splitlines()
+        self.assertEqual(
+            globstar_hits,
+            ["projects/demo/note-a.md", "projects/demo/sub/deep.md", "projects/top.md"],
+        )
+
+        root_star = dhc._tool_glob(kb, {"pattern": "*.md"}).splitlines()
+        self.assertEqual(root_star, ["_index.md"])
+
+    def test_h5_redos_file_size_caps_and_url_scheme_rejected(self) -> None:
+        kb = self.kb.resolve()
+        # ReDoS nested quantifiers, backreference, and >500 char pattern
+        for bad_pat in ("(a+)+b", "([a-z]*)*x", r"(foo)\1", "a" * 501):
+            res = dhc._tool_grep(kb, {"pattern": bad_pat})
+            self.assertTrue(res.startswith("ERROR:"), f"should reject {bad_pat!r}: {res}")
+        # Benign alternation/quantifiers still allowed
+        self.assertIn("note-a.md", dhc._tool_grep(kb, {"pattern": "(alpha|beta) line"}))
+
+        # File size caps (>10MB read/edit, >5MB write)
+        big = kb / "projects" / "demo" / "too_big.md"
+        with big.open("wb") as fh:
+            fh.seek(dhc.MAX_FILE_READ_BYTES + 1)
+            fh.write(b"x")
+        self.assertIn("too large", dhc._tool_read_file(kb, {"path": "projects/demo/too_big.md"}))
+        self.assertIn("too large", dhc._tool_edit_file(kb, {"path": "projects/demo/too_big.md", "old_string": "x", "new_string": "y"}))
+        self.assertIn("too large", dhc._tool_write_file(kb, {"path": "projects/demo/huge_w.md", "content": "a" * (dhc.MAX_FILE_WRITE_BYTES + 1)}))
+
+        # Non-http/https URL scheme rejected
+        rc, _out, err = dhc.run_agent_loop(
+            url="file:///etc/passwd", key="", model="m", prompt="hi", kb_dir=kb, timeout=5.0, max_turns=1
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("unsupported URL scheme", err)
+
+    def test_h4_write_and_edit_locks_serialize_new_and_leave_no_dotfiles_in_kb(self) -> None:
+        import concurrent.futures
+
+        kb = self.kb.resolve()
+
+        def _try_create(i: int) -> str:
+            return dhc._tool_write_file(
+                kb, {"path": "projects/demo/race.md", "content": f"writer-{i}\n", "expected_sha256": "NEW"}
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(_try_create, range(6)))
+        ok_count = sum(1 for r in results if r.startswith("OK: created"))
+        conflict_count = sum(1 for r in results if "optimistic lock conflict" in r)
+        self.assertEqual(ok_count, 1, results)
+        self.assertEqual(conflict_count, 5, results)
+        # Advisory lock files live only under .dream/.edit-locks/, never inside projects/
+        self.assertEqual([p.name for p in (kb / "projects" / "demo").iterdir() if p.name.startswith(".")], [])
+        self.assertTrue((kb / ".dream" / ".edit-locks").is_dir())
 
 
 if __name__ == "__main__":

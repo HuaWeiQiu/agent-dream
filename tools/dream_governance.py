@@ -1,198 +1,109 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""知识库治理闸门与反僵尸/打捞引擎（纯 Python 3 标准库，零外部依赖）。
-
-既可作为模块被 validate.py import，也可作为独立 CLI 运行：
-  python3 tools/dream_governance.py --kb-dir <kb> snapshot --run-id <id>
-  python3 tools/dream_governance.py --kb-dir <kb> check-diff --run-id <id> [--max-shrink-ratio 0.25] [--apply-salvage] [--allow-locked] [--allow-shrink]
-  python3 tools/dream_governance.py --kb-dir <kb> undo [--run-id <id>] [--force]
-  python3 tools/dream_governance.py --kb-dir <kb> history [--limit 20]
-  python3 tools/dream_governance.py --kb-dir <kb> salvage [list | dismiss <hash> | restore <hash>]
-"""
+"""知识库治理闸门与反僵尸/打捞引擎（纯 Python 3 标准库，零外部依赖）。"""
 
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import datetime
+import gzip
 import hashlib
 import json
+import math
 import os
+from pathlib import Path
 import re
 import shutil
 import sys
-from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
-# 解析器唯一真源在 dream_yaml.py；下划线别名保持本模块历史接口（_norm_key/_clean_scalar 等）不变。
-from dream_yaml import (  # noqa: F401
-    BLOCK_SCALAR_MARKS,
-    BLOCK_SCALAR_RE,
-    EMPTY_VALUE_MARKERS,
-    FM_KEY_RE,
-    _closes_quote,
-    _line_indent,
-    _split_inline_metadata,
-    _starts_unclosed_quote,
-    _unwrap_outer_quoted_line,
-    clean_scalar as _clean_scalar,
-    is_block_scalar as _is_block_scalar,
-    is_empty_value as _is_empty_value,
-    norm_key as _norm_key,
-    parse_frontmatter,
-    split_frontmatter,
-)
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+import zlib
 
-# ---------------------------------------------------------------------------
-# 常量
-# ---------------------------------------------------------------------------
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from dream_io import (  # noqa: E402,F401
+    atomic_write_bytes as _atomic_write_bytes, atomic_write_text as _atomic_write_text,
+    collect_md_files, is_within, iter_non_fence_lines as _iter_non_fence_lines,
+    load_json as _load_json, now_iso, parse_iso_dt,
+    save_json as _atomic_write_json, sha256_bytes as _sha256_bytes,
+)
+from dream_yaml import (  # noqa: E402,F401
+    BLOCK_SCALAR_MARKS, BLOCK_SCALAR_RE, EMPTY_VALUE_MARKERS, FILENAME_CHARS, FM_KEY_RE,
+    _closes_quote, _line_indent, _split_inline_metadata, _starts_unclosed_quote,
+    _unwrap_outer_quoted_line, clean_scalar as _clean_scalar,
+    contains_filename as _contains_filename, extract_refs as _extract_refs,
+    is_block_scalar as _is_block_scalar, is_empty_value as _is_empty_value,
+    is_stub_body as _is_stub_body, norm_key as _norm_key, normalize_slug as _normalize_slug,
+    parse_frontmatter, resolve_source_documents, split_frontmatter, value_items,
+)
 
 HISTORY_RETENTION_DAYS = 90
 HISTORY_MAX_RUNS = 100
 SALVAGE_RECENT_DAYS = 30
-
-RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-
 INDEX_NAME = "_index.md"
 NO_QUOTE_MARKER = "无直接原文,系综合推断"
+_MANIFEST_META_KEYS = ("type", "locked", "is_stub", "body_chars", "moved_to", "name", "permalink")
 
-FILENAME_CHARS = set(
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"
-)
-
-# Rule 3: 决策/规则信号（中英文）
+RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_WS_RE = re.compile(r"\s+")
+_WIKI_LINK_ONE_RE = re.compile(r"\[\[([^\]]+)\]\]")
 SALVAGE_SIGNAL_RE = re.compile(
     r"(?:军规|禁止|必须|严禁|最终决定|根因|\b(?:always|never|must|decided|rule|prefers|instead\s+of)\b)",
     re.IGNORECASE,
 )
-
-# 纯标点/分隔线检测（至少包含一个字母、数字或中文字符才视为有效文本行）
 HAS_CONTENT_CHAR_RE = re.compile(r"[A-Za-z0-9\u4e00-\u9fff]")
 
-# 瞬态进度特征（单行命中 >= 2 项触发 WARN）
 TRANSIENT_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
     ("pr_ref", re.compile(r"(?:\bPR\s*#\d+\b|/pull/\d+\b)", re.IGNORECASE)),
-    (
-        "hex_sha",
-        re.compile(
-            r"(?<![0-9A-Za-z_])(?=[0-9a-f]{7,40}(?![0-9A-Za-z_]))"
-            r"(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}"
-        ),
-    ),
+    ("hex_sha", re.compile(r"(?<![0-9A-Za-z_])(?=[0-9a-f]{7,40}(?![0-9A-Za-z_]))(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}")),
     ("round_n", re.compile(r"\bround\s*#?\d+\b", re.IGNORECASE)),
     ("ci_status", re.compile(r"\bCI\s+(?:green|red)\b", re.IGNORECASE)),
     ("pending_wait", re.compile(r"\b(?:pending|waiting)\b", re.IGNORECASE)),
-    (
-        "ephemeral_id",
-        re.compile(r"\b(?:ctx|task|dispatch|term|wf)_[0-9a-z]{6,}\b", re.IGNORECASE),
-    ),
+    ("ephemeral_id", re.compile(r"\b(?:ctx|task|dispatch|term|wf)_[0-9a-z]{6,}\b", re.IGNORECASE)),
 )
-
+_TRANSIENT_NON_HEX_RE = re.compile(
+    r"(?:\b(?:pr\s*#\d+|round\s*#?\d+|ci\s+(?:green|red)|pending|waiting|(?:ctx|task|dispatch|term|wf)_[0-9a-z]{6,})\b|/pull/\d+\b)",
+    re.IGNORECASE,
+)
 TRANSIENT_EXEMPT_TYPES = {"military-rule", "decision"}
 
-# 轮次头匹配（严格匹配 export_sessions / alma 轮次头，避免 `[2026-12-02] user login failed` 误切轮）
 TURN_BRACKET_RE = re.compile(
-    r"^\[([a-z][a-z0-9_-]*-\d+)\]\s+"
-    r"(user|human|assistant|system|tool_call|tool_result|tool)"
+    r"^\[([a-z][a-z0-9_-]*-\d+)\]\s+(user|human|assistant|system|tool_call|tool_result|tool)"
     r"(?:(?:\s+\[context-anchor\])?(?:\s+\[trust=([a-z0-9_+-]+)\])?(?:\s+\[context-anchor\])?)"
     r"(?:\s+[—-]\s+sent-at:.*)?\s*$",
     re.IGNORECASE,
 )
 UNTRUSTED_TURN_TRUSTS = {"tool", "external", "assistant", "system"}
-TURN_COLON_RE = re.compile(
-    r"^(user|human|assistant|system|tool_call|tool_result|tool)\s*:\s*(.*)$",
-    re.IGNORECASE,
-)
-TURN_HEADING_RE = re.compile(
-    r"^#{1,6}\s+(user|human|assistant|system|tool_call|tool_result|tool)\b",
-    re.IGNORECASE,
-)
-
-# 用户轮次内需要剥离的粘贴块 / 工具输出块
-PASTED_TAG_RE = re.compile(r"<(/?)pasted_content\b[^>]*>", re.IGNORECASE)
-PASTED_BLOCK_RE = re.compile(
-    r"<pasted_content\b[^>]*>.*?(?:</pasted_content>|$)",
-    re.IGNORECASE | re.DOTALL,
-)
-EMBEDDED_TOOL_BLOCK_RE = re.compile(
-    r"<(?:tool_result|tool_output|tool_response|command-stdout|system-reminder)\b[^>]*>.*?"
-    r"(?:</(?:tool_result|tool_output|tool_response|command-stdout|system-reminder)>|$)",
-    re.IGNORECASE | re.DOTALL,
+TURN_COLON_RE = re.compile(r"^(user|human|assistant|system|tool_call|tool_result|tool)\s*:\s*(.*)$", re.IGNORECASE)
+TURN_HEADING_RE = re.compile(r"^#{1,6}\s+(user|human|assistant|system|tool_call|tool_result|tool)\b", re.IGNORECASE)
+PASTED_TAG_RE = re.compile(r"<(/?)(pasted_content)\b[^>]*>", re.IGNORECASE)
+EMBEDDED_TOOL_TAG_RE = re.compile(
+    r"<(/?)(tool_result|tool_output|tool_response|command-stdout|system-reminder)\b[^>]*>", re.IGNORECASE
 )
 TOOL_LINE_PREFIX_RE = re.compile(
     r"^\s*(?:\[(?:tool_result|tool_call|tool_output|tool_use|tool)(?:\s*:[^\]]*)?\]|tool_result\s*:|tool_output\s*:)",
     re.IGNORECASE,
 )
-
 FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 
-
-# ---------------------------------------------------------------------------
-# 通用工具：时间 / 原子写 / 路径安全 / Frontmatter 解析
-# ---------------------------------------------------------------------------
-
-def _now_utc() -> datetime.datetime:
-    return datetime.datetime.now(datetime.timezone.utc)
+_MD_LIST_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
+_MD_WIKI_RE = re.compile(r"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]")
+_MD_CODE_RE = re.compile(r"`([^`]*)`")
+_MD_BOLD_STAR_RE = re.compile(r"\*\*([^*]+)\*\*")
+_MD_BOLD_UNDER_RE = re.compile(r"__([^_]+)__")
+_EN_TOK_RE = re.compile(r"[a-z0-9][a-z0-9_.\-]{1,}")
+_ZH_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
 
 
 def _now_iso() -> str:
-    return _now_utc().isoformat(timespec="seconds")
+    return now_iso(utc=True)
 
 
 def _parse_iso(ts: Optional[str]) -> Optional[datetime.datetime]:
-    if not ts:
-        return None
-    try:
-        s = ts.strip()
-        if s.endswith("Z"):
-            s = s[:-1] + "+00:00"
-        dt = datetime.datetime.fromisoformat(s)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=datetime.timezone.utc)
-        return dt.astimezone(datetime.timezone.utc)
-    except ValueError:
-        return None
-
-
-def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    try:
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            if tmp.exists():
-                tmp.unlink()
-        except OSError:
-            pass
-        raise
-
-
-def _atomic_write_bytes(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    try:
-        tmp.write_bytes(data)
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            if tmp.exists():
-                tmp.unlink()
-        except OSError:
-            pass
-        raise
-
-
-def _atomic_write_json(path: Path, obj: Any) -> None:
-    _atomic_write_text(path, json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
-
-
-def _load_json(path: Path, default: Any) -> Any:
-    if not path.is_file():
-        return default
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return default
+    return parse_iso_dt(ts, utc=True)
 
 
 def _validate_run_id(run_id: str) -> str:
@@ -210,274 +121,171 @@ def _validate_rel_posix(rel: str) -> Path:
     return Path(*parts)
 
 
-def _is_within(base: Path, target: Path) -> bool:
-    try:
-        target.relative_to(base)
-        return True
-    except ValueError:
-        return False
-
-
 def _safe_join(base: Path, rel: str) -> Path:
-    base_resolved = base.resolve()
-    rel_path = _validate_rel_posix(rel)
-    joined = base_resolved / rel_path
-    # 逐级检查是否经过逃逸软链，再检查 resolve 边界
+    base_res = base.resolve()
+    joined = base_res / _validate_rel_posix(rel)
     resolved = joined.resolve()
-    if not _is_within(base_resolved, resolved) or resolved == base_resolved:
-        raise ValueError(f"路径越界: {rel!r} 超出 {base_resolved}")
+    if not is_within(resolved, base_res) or resolved == base_res:
+        raise ValueError(f"路径越界: {rel!r} 超出 {base_res}")
     return joined
-
-
-def _sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
 
 
 def _get_field(fields: Dict[str, str], meta: Dict[str, str], name: str) -> str:
     k = _norm_key(name)
-    if k in fields:
-        return _clean_scalar(fields[k])
-    if k in meta:
-        return _clean_scalar(meta[k])
-    return ""
-
-
-def _is_stub_body(body: str) -> bool:
-    for line in body.splitlines():
-        s = line.strip()
-        if not s:
-            continue
-        return s.upper().startswith("MOVED TO")
-    return False
+    return _clean_scalar(fields[k]) if k in fields else (_clean_scalar(meta[k]) if k in meta else "")
 
 
 def _count_body_chars(body: str) -> int:
-    return len(re.sub(r"\s+", "", body))
+    return len(_WS_RE.sub("", body))
 
 
-def _normalize_slug(raw: str) -> str:
-    s = _clean_scalar(raw).strip()
-    if s.startswith("[[") and s.endswith("]]"):
-        s = s[2:-2]
-    if "|" in s:
-        s = s.split("|", 1)[0]
-    if "#" in s:
-        s = s.split("#", 1)[0]
-    s = s.strip().strip("'\"")
-    if s.endswith(".md"):
-        s = s[:-3]
-    if s.startswith("/"):
-        s = s.lstrip("/")
-    return s.strip()
-
-
-def _extract_refs(raw: Optional[str]) -> List[str]:
-    if _is_empty_value(raw):
-        return []
-    v = _clean_scalar(raw)
-    refs: List[str] = []
-
-    def take(match: re.Match) -> str:
-        refs.append(match.group(1))
-        return ""
-
-    rest = re.sub(r"\[\[([^\]]+)\]\]", take, v)
-    for part in re.split(r"[,\n]", rest):
-        part = _clean_scalar(part).strip("[]")
-        if part:
-            refs.append(part)
-
-    out: List[str] = []
-    for ref in refs:
-        slug = _normalize_slug(ref)
-        if slug and slug not in out:
-            out.append(slug)
-    return out
-
-
-def _extract_moved_to_target(
-    body: str, fields: Dict[str, str], meta: Dict[str, str]
-) -> str:
+def _extract_moved_to_target(body: str, fields: Dict[str, str], meta: Dict[str, str]) -> str:
     fm_target = _get_field(fields, meta, "moved_to")
     if fm_target and not _is_empty_value(fm_target):
         refs = _extract_refs(fm_target)
         return refs[0] if refs else _normalize_slug(fm_target)
-
     for line in body.splitlines():
         s = line.strip()
         if not s:
             continue
         if s.upper().startswith("MOVED TO"):
-            m = re.search(r"\[\[([^\]]+)\]\]", s)
+            m = _WIKI_LINK_ONE_RE.search(s)
             if m:
                 return _normalize_slug(m.group(1))
             tail = s[len("MOVED TO"):].strip(" :：->—–\t")
-            if tail:
-                first_tok = tail.split()[0]
-                return _normalize_slug(first_tok)
+            return _normalize_slug(tail.split()[0]) if tail else ""
         break
     return ""
 
 
 def _collect_kb_markdown(kb_dir: Path) -> List[Tuple[str, Path]]:
-    """收集 <kb> 下除隐藏目录（如 .dream/、.git/）外所有 .md 文件（含 _index.md）。"""
-    kb_resolved = kb_dir.resolve()
-    items: List[Tuple[str, Path]] = []
-    for path in sorted(kb_dir.rglob("*.md")):
-        try:
-            rel_path = path.relative_to(kb_dir)
-        except ValueError:
-            continue
-        if any(part.startswith(".") for part in rel_path.parts[:-1]):
-            continue
-        if not path.is_file():
-            continue
-        try:
-            resolved = path.resolve()
-        except OSError:
-            continue
-        if not _is_within(kb_resolved, resolved):
-            continue
-        items.append((rel_path.as_posix(), path))
-    return items
+    kb_res = kb_dir.resolve()
+    kb_str, prefix_len, items = str(kb_res), len(str(kb_res)) + 1, []
+    for dirpath, dirnames, filenames in os.walk(kb_str):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and not os.path.islink(os.path.join(dirpath, d)))
+        rel_dir = "" if dirpath == kb_str else dirpath[prefix_len:].replace(os.sep, "/")
+        for fname in sorted(filenames):
+            if not fname.endswith(".md") or fname.startswith("."):
+                continue
+            full, p = os.path.join(dirpath, fname), Path(dirpath, fname)
+            if os.path.islink(full):
+                try:
+                    if not p.is_file() or not is_within(p.resolve(), kb_res):
+                        continue
+                except OSError:
+                    continue
+            items.append((f"{rel_dir}/{fname}" if rel_dir else fname, p))
+    return sorted(items, key=lambda x: x[0])
 
 
-def _inspect_markdown_file(rel: str, path: Path) -> Dict[str, Any]:
-    raw_bytes = path.read_bytes()
+def _inspect_bytes(rel: str, raw_bytes: bytes, sha: Optional[str] = None) -> Dict[str, Any]:
     text = raw_bytes.decode("utf-8", errors="replace")
     fm_text, body = split_frontmatter(text)
     fields, meta = parse_frontmatter(fm_text)
     note_type = _get_field(fields, meta, "type").lower()
-    locked_val = _get_field(fields, meta, "locked").lower()
-    locked = (locked_val in ("true", "yes", "1")) or (note_type == "military-rule")
+    locked = (_get_field(fields, meta, "locked").lower() in ("true", "yes", "1")) or (note_type == "military-rule")
     is_stub = _is_stub_body(body)
-    body_chars = _count_body_chars(body)
-    moved_to = _extract_moved_to_target(body, fields, meta) if is_stub else ""
-    name = _get_field(fields, meta, "name")
-    permalink = _get_field(fields, meta, "permalink")
     return {
-        "rel": rel,
-        "raw_bytes": raw_bytes,
-        "text": text,
-        "body": body,
-        "sha256": _sha256_bytes(raw_bytes),
-        "size": len(raw_bytes),
-        "type": note_type,
-        "locked": locked,
-        "is_stub": is_stub,
-        "body_chars": body_chars,
-        "moved_to": moved_to,
-        "name": name,
-        "permalink": permalink,
+        "rel": rel, "raw_bytes": raw_bytes, "text": text, "body": body,
+        "sha256": sha or _sha256_bytes(raw_bytes), "size": len(raw_bytes),
+        "type": note_type, "locked": locked, "is_stub": is_stub,
+        "body_chars": _count_body_chars(body),
+        "moved_to": _extract_moved_to_target(body, fields, meta) if is_stub else "",
+        "name": _get_field(fields, meta, "name"), "permalink": _get_field(fields, meta, "permalink"),
     }
 
 
-def _history_dir(kb_dir: Path) -> Path:
-    return kb_dir / ".dream" / "history"
-
-
-def _runs_dir(kb_dir: Path) -> Path:
-    return _history_dir(kb_dir) / "runs"
+def _inspect_markdown_file(rel: str, path: Path) -> Dict[str, Any]:
+    return _inspect_bytes(rel, path.read_bytes())
 
 
 def _history_index_path(kb_dir: Path) -> Path:
-    return _history_dir(kb_dir) / "index.json"
+    return kb_dir / ".dream" / "history" / "index.json"
 
 
-def _salvage_path(kb_dir: Path) -> Path:
-    return kb_dir / ".dream" / "salvage.json"
-
-
-def _load_history_index(kb_dir: Path) -> Dict[str, Any]:
-    data = _load_json(_history_index_path(kb_dir), {"version": 1, "runs": []})
-    if not isinstance(data, dict) or not isinstance(data.get("runs"), list):
-        return {"version": 1, "runs": []}
-    return data
-
-
-def _save_history_index(kb_dir: Path, data: Dict[str, Any]) -> None:
-    _atomic_write_json(_history_index_path(kb_dir), data)
-
-
-def _load_salvage_store(kb_dir: Path) -> Dict[str, Any]:
-    data = _load_json(_salvage_path(kb_dir), {"version": 1, "entries": {}})
-    if not isinstance(data, dict) or not isinstance(data.get("entries"), dict):
-        return {"version": 1, "entries": {}}
-    return data
-
-
-def _save_salvage_store(kb_dir: Path, data: Dict[str, Any]) -> None:
-    _atomic_write_json(_salvage_path(kb_dir), data)
+def _load_store(path: Path, key: str, empty: Any) -> Dict[str, Any]:
+    data = _load_json(path, None)
+    return data if isinstance(data, dict) and isinstance(data.get(key), type(empty)) else {"version": 1, key: empty}
 
 
 def load_salvage_candidates(kb_dir: Path) -> List[Dict[str, Any]]:
-    """供 validate.py 加载 .dream/salvage.json 条目列表。"""
-    store = _load_salvage_store(kb_dir)
-    out: List[Dict[str, Any]] = []
-    for h, entry in store.get("entries", {}).items():
-        if isinstance(entry, dict):
-            item = dict(entry)
-            item.setdefault("hash", h)
-            out.append(item)
-    return out
+    entries = _load_store(kb_dir / ".dream" / "salvage.json", "entries", {})["entries"]
+    return [dict(e, hash=e.get("hash", h)) for h, e in entries.items() if isinstance(e, dict)]
+
+
+def _read_snapshot_bytes(kb_dir: Path, run_dir: Path, rel: str, snap: Optional[Dict[str, Any]] = None) -> Optional[bytes]:
+    """兼容新版 CAS blobs/<sha256> 与旧版 runs/<id>/files/<rel> 快照读取。"""
+    _validate_rel_posix(rel)
+    if isinstance(snap, dict):
+        blobs = kb_dir / ".dream" / "history" / "blobs"
+        for key in ("blob", "sha256"):
+            sha = snap.get(key)
+            if isinstance(sha, str) and _SHA256_RE.fullmatch(sha) and (bp := blobs / sha).is_file():
+                return bp.read_bytes()
+    files_dir = run_dir / "files"
+    if files_dir.is_dir():
+        src = _safe_join(files_dir, rel)
+        if src.is_file():
+            return src.read_bytes()
+    return None
+
+
+def _read_transcript_text(path: Path) -> str:
+    """读取 transcript 原文；透明解压 .gz 归档（M11）。"""
+    try:
+        if path.name.endswith(".gz"):
+            with gzip.open(path, "rt", encoding="utf-8", errors="replace") as fh:
+                return fh.read()
+        return path.read_text(encoding="utf-8", errors="replace")
+    except (OSError, EOFError, zlib.error):
+        return ""
 
 
 # ---------------------------------------------------------------------------
-# 子命令 1: snapshot
+# 子命令 1: snapshot（CAS blob 去重 + 原子 run 目录 + 显式 state）
 # ---------------------------------------------------------------------------
 
 def _prune_old_runs(
-    kb_dir: Path,
-    index_data: Dict[str, Any],
-    keep_run_id: str,
-    now: Optional[datetime.datetime] = None,
+    kb_dir: Path, index_data: Dict[str, Any], keep_run_id: str, now: Optional[datetime.datetime] = None
 ) -> List[str]:
-    now_dt = now or _now_utc()
-    cutoff = now_dt - datetime.timedelta(days=HISTORY_RETENTION_DAYS)
-    runs: List[Dict[str, Any]] = index_data.get("runs", [])
-
-    kept: List[Dict[str, Any]] = []
-    pruned_ids: List[str] = []
-
-    for entry in runs:
-        rid = str(entry.get("run_id", ""))
-        if not rid:
-            continue
-        if rid == keep_run_id:
-            kept.append(entry)
+    cutoff = (now or datetime.datetime.now(datetime.timezone.utc)) - datetime.timedelta(days=HISTORY_RETENTION_DAYS)
+    kept, pruned_ids = [], []
+    for entry in index_data.get("runs", []):
+        if not (rid := str(entry.get("run_id", ""))):
             continue
         dt = _parse_iso(entry.get("created_at"))
-        if dt is not None and dt < cutoff:
-            pruned_ids.append(rid)
-        else:
-            kept.append(entry)
-
-    # 最多保留 HISTORY_MAX_RUNS 条最新记录
+        (pruned_ids.append(rid) if (rid != keep_run_id and dt is not None and dt < cutoff) else kept.append(entry))
     if len(kept) > HISTORY_MAX_RUNS:
-        overflow = kept[:-HISTORY_MAX_RUNS]
+        pruned_ids.extend(str(e["run_id"]) for e in kept[:-HISTORY_MAX_RUNS] if e.get("run_id") and e.get("run_id") != keep_run_id)
         kept = kept[-HISTORY_MAX_RUNS:]
-        for entry in overflow:
-            rid = str(entry.get("run_id", ""))
-            if rid and rid != keep_run_id:
-                pruned_ids.append(rid)
-
     index_data["runs"] = kept
 
-    runs_root = _runs_dir(kb_dir)
-    if runs_root.is_dir():
-        runs_root_resolved = runs_root.resolve()
+    runs_root = kb_dir / ".dream" / "history" / "runs"
+    if pruned_ids and runs_root.is_dir():
+        runs_res = runs_root.resolve()
         for rid in pruned_ids:
             try:
                 _validate_run_id(rid)
             except ValueError:
                 continue
             target = runs_root / rid
-            if target.exists() and target.is_dir():
-                resolved = target.resolve()
-                if _is_within(runs_root_resolved, resolved) and resolved != runs_root_resolved:
-                    shutil.rmtree(target, ignore_errors=True)
+            if target.is_dir() and is_within(target.resolve(), runs_res) and target.resolve() != runs_res:
+                shutil.rmtree(target, ignore_errors=True)
+        blobs_dir = kb_dir / ".dream" / "history" / "blobs"
+        if blobs_dir.is_dir():
+            referenced: Set[str] = set()
+            for e in kept:
+                m = _load_json(runs_root / str(e.get("run_id", "")) / "manifest.json", None)
+                if isinstance(m, dict):
+                    for fi in (m.get("files") or {}).values():
+                        if isinstance(fi, dict):
+                            referenced.update(v for k in ("blob", "sha256") if isinstance((v := fi.get(k)), str))
+            for p in blobs_dir.iterdir():
+                if p.is_file() and _SHA256_RE.fullmatch(p.name) and p.name not in referenced:
+                    try:
+                        p.unlink()
+                    except OSError:
+                        pass
     return pruned_ids
 
 
@@ -486,962 +294,537 @@ def run_snapshot(kb_dir: Path, run_id: str) -> Dict[str, Any]:
     if not kb_dir.is_dir():
         raise FileNotFoundError(f"知识库目录不存在: {kb_dir}")
 
-    run_dir = _runs_dir(kb_dir) / run_id
-    files_dir = run_dir / "files"
-    if files_dir.exists():
-        shutil.rmtree(files_dir)
-    files_dir.mkdir(parents=True, exist_ok=True)
+    index_data = _load_store(_history_index_path(kb_dir), "runs", [])
+    runs_root = kb_dir / ".dream" / "history" / "runs"
+    blobs_dir = kb_dir / ".dream" / "history" / "blobs"
+    blobs_dir.mkdir(parents=True, exist_ok=True)
+    runs_root.mkdir(parents=True, exist_ok=True)
+
+    prev_by_sha: Dict[str, Dict[str, Any]] = {}
+    for entry in reversed(index_data.get("runs", [])):
+        rid = entry.get("run_id")
+        if isinstance(rid, str):
+            prev_m = _load_json(runs_root / rid / "manifest.json", None)
+            if isinstance(prev_m, dict) and isinstance(prev_m.get("files"), dict):
+                prev_by_sha = {
+                    str(f["sha256"]): f for f in prev_m["files"].values()
+                    if isinstance(f, dict) and isinstance(f.get("sha256"), str) and "name" in f
+                }
+                break
 
     created_at = _now_iso()
     manifest_files: Dict[str, Dict[str, Any]] = {}
-
     for rel, path in _collect_kb_markdown(kb_dir):
-        info = _inspect_markdown_file(rel, path)
-        snap_dest = _safe_join(files_dir, rel)
-        _atomic_write_bytes(snap_dest, info["raw_bytes"])
+        raw_bytes = path.read_bytes()
+        sha = _sha256_bytes(raw_bytes)
+        if not (blob_path := blobs_dir / sha).is_file():
+            _atomic_write_bytes(blob_path, raw_bytes)
+        src = prev_by_sha.get(sha) or _inspect_bytes(rel, raw_bytes, sha)
         manifest_files[rel] = {
-            "sha256": info["sha256"],
-            "size": info["size"],
-            "type": info["type"],
-            "locked": info["locked"],
-            "is_stub": info["is_stub"],
-            "body_chars": info["body_chars"],
-            "snapshot_rel": f"files/{rel}",
+            "sha256": sha, "blob": sha, "size": len(raw_bytes),
+            **{k: src.get(k, "") if k in ("moved_to", "name", "permalink") else src[k] for k in _MANIFEST_META_KEYS},
         }
 
     manifest = {
-        "version": 1,
-        "run_id": run_id,
-        "created_at": created_at,
-        "file_count": len(manifest_files),
-        "files": manifest_files,
+        "version": 2, "storage": "cas", "run_id": run_id,
+        "created_at": created_at, "file_count": len(manifest_files), "files": manifest_files,
     }
-    _atomic_write_json(run_dir / "manifest.json", manifest)
+    run_dir = runs_root / run_id
+    if run_dir.exists():
+        if (run_dir / "files").exists():
+            shutil.rmtree(run_dir / "files", ignore_errors=True)
+        _atomic_write_json(run_dir / "manifest.json", manifest)
+    else:
+        stage = runs_root / f".{run_id}.tmp.{os.getpid()}"
+        shutil.rmtree(stage, ignore_errors=True)
+        stage.mkdir(parents=True, exist_ok=True)
+        try:
+            _atomic_write_json(stage / "manifest.json", manifest)
+            os.replace(stage, run_dir)
+        except Exception:
+            shutil.rmtree(stage, ignore_errors=True)
+            raise
 
-    index_data = _load_history_index(kb_dir)
     runs = [r for r in index_data.get("runs", []) if r.get("run_id") != run_id]
-    runs.append(
-        {
-            "run_id": run_id,
-            "created_at": created_at,
-            "file_count": len(manifest_files),
-            "undone": False,
-            "undone_at": None,
-            "checked_at": None,
-            "added": [],
-            "modified": [],
-            "deleted": [],
-            "violations": [],
-            "salvaged_count": 0,
-            "post_hashes": {},
-        }
-    )
+    runs.append({
+        "run_id": run_id, "created_at": created_at, "file_count": len(manifest_files),
+        "state": "in_progress", "owner_pid": os.getpid(),
+        "undone": False, "undone_at": None, "checked_at": None,
+        "added": [], "modified": [], "deleted": [], "violations": [], "salvaged_count": 0, "post_hashes": {},
+    })
     index_data["runs"] = runs
     _prune_old_runs(kb_dir, index_data, keep_run_id=run_id)
-    _save_history_index(kb_dir, index_data)
+    _atomic_write_json(_history_index_path(kb_dir), index_data)
     return manifest
 
 
 # ---------------------------------------------------------------------------
-# 子命令 2: check-diff
+# 子命令 2: check-diff（SHA-256 短路 + Rule 1/2/3 + C3 / H2）
 # ---------------------------------------------------------------------------
 
-def _resolve_living_target(
-    target_slug: str,
-    self_rel: str,
-    current: Dict[str, Dict[str, Any]],
-) -> Optional[str]:
-    if not target_slug:
-        return None
-    norm = _normalize_slug(target_slug)
+def _resolve_living_target(target_slug: str, self_rel: str, current: Dict[str, Dict[str, Any]]) -> Optional[str]:
+    norm = _normalize_slug(target_slug) if target_slug else ""
     if not norm:
         return None
     norm_low = norm.lower()
-    cand_rels = [norm, f"{norm}.md"]
-
-    for rel in cand_rels:
+    for rel in (norm, f"{norm}.md"):
         info = current.get(rel)
-        if (
-            info
-            and rel != self_rel
-            and not info["is_stub"]
-            and Path(rel).name.lower() != INDEX_NAME
-        ):
+        if info and rel != self_rel and not info["is_stub"] and Path(rel).name.lower() != INDEX_NAME:
             return rel
-
-    matches: List[str] = []
     for rel, info in current.items():
         if rel == self_rel or info["is_stub"] or Path(rel).name.lower() == INDEX_NAME:
             continue
         rel_no_ext = rel[:-3] if rel.endswith(".md") else rel
-        stem = Path(rel).stem
-        name = _normalize_slug(info.get("name", ""))
-        perm = _normalize_slug(info.get("permalink", ""))
+        name, perm = _normalize_slug(info.get("name", "")), _normalize_slug(info.get("permalink", ""))
         perm_tail = perm.rsplit("/", 1)[-1] if perm else ""
-        if (
-            rel_no_ext.lower() == norm_low
-            or stem.lower() == norm_low
-            or (name and name.lower() == norm_low)
-            or (perm and perm.lower() == norm_low)
-            or (perm_tail and perm_tail.lower() == norm_low)
-        ):
-            matches.append(rel)
-    return matches[0] if matches else None
+        if norm_low in (rel_no_ext.lower(), Path(rel).stem.lower(), name.lower(), perm.lower(), perm_tail.lower()):
+            return rel
+    return None
 
 
-def _iter_non_fence_lines(body: str) -> Iterable[Tuple[int, str]]:
-    """逐行遍历正文，跳过 ``` / ~~~ 围栏代码块，产出 (1-based line_no, raw_line)。"""
-    in_fence = False
-    fence_char = ""
-    fence_len = 0
-    for idx, line in enumerate(body.splitlines(), 1):
-        m = FENCE_RE.match(line)
-        if m:
-            marker = m.group(1)
-            if not in_fence:
-                in_fence = True
-                fence_char = marker[0]
-                fence_len = len(marker)
-                continue
-            if marker[0] == fence_char and len(marker) >= fence_len:
-                in_fence = False
-                fence_char = ""
-                fence_len = 0
-                continue
-        if in_fence:
-            continue
-        yield idx, line
-
-
-def _extract_removed_salvage_lines(
-    rel: str, old_body: str, new_body: str
-) -> List[Tuple[str, str]]:
-    """找出旧文相对新文被移除、且命中决策/规则信号的非空行。返回 [(hash, stripped_line)]。"""
-    new_lines_set: Set[str] = {
-        line.strip()
-        for _, line in _iter_non_fence_lines(new_body)
-        if line.strip()
-    }
-    seen: Set[str] = set()
-    hits: List[Tuple[str, str]] = []
+def _extract_removed_salvage_lines(rel: str, old_body: str, new_body: str) -> List[Tuple[str, str]]:
+    new_lines = {ln.strip() for _, ln in _iter_non_fence_lines(new_body) if ln.strip()}
+    seen, hits = set(), []
     for _, line in _iter_non_fence_lines(old_body):
         s = line.strip()
-        if not s or s in seen:
-            continue
-        if s in new_lines_set:
-            continue
-        if not HAS_CONTENT_CHAR_RE.search(s):
-            continue
-        if not SALVAGE_SIGNAL_RE.search(s):
-            continue
-        seen.add(s)
-        h = hashlib.sha256(f"{rel}\n{s}".encode("utf-8")).hexdigest()
-        hits.append((h, s))
+        if s and s not in seen and s not in new_lines and HAS_CONTENT_CHAR_RE.search(s) and SALVAGE_SIGNAL_RE.search(s):
+            seen.add(s)
+            hits.append((hashlib.sha256(f"{rel}\n{s}".encode("utf-8")).hexdigest(), s))
     return hits
 
 
 def run_check_diff(
-    kb_dir: Path,
-    run_id: str,
-    max_shrink_ratio: float = 0.25,
-    apply_salvage: bool = False,
-    allow_locked: bool = False,
-    allow_shrink: bool = False,
+    kb_dir: Path, run_id: str, max_shrink_ratio: float = 0.25,
+    apply_salvage: bool = False, allow_locked: bool = False, allow_shrink: bool = False,
 ) -> Dict[str, Any]:
     _validate_run_id(run_id)
-    run_dir = _runs_dir(kb_dir) / run_id
+    run_dir = kb_dir / ".dream" / "history" / "runs" / run_id
     manifest_path = run_dir / "manifest.json"
     if not manifest_path.is_file():
         raise FileNotFoundError(f"找不到 snapshot manifest: {manifest_path}")
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     snap_files: Dict[str, Dict[str, Any]] = manifest.get("files", {})
-    files_dir = run_dir / "files"
 
+    # SHA-256 原始字节短路：未变更文件直接复用快照元数据
     current: Dict[str, Dict[str, Any]] = {}
     for rel, path in _collect_kb_markdown(kb_dir):
-        current[rel] = _inspect_markdown_file(rel, path)
+        raw_bytes = path.read_bytes()
+        sha = _sha256_bytes(raw_bytes)
+        snap = snap_files.get(rel)
+        current[rel] = dict(snap, rel=rel) if (snap and snap.get("sha256") == sha and "name" in snap) else _inspect_bytes(rel, raw_bytes, sha)
 
-    snap_rels = set(snap_files.keys())
-    curr_rels = set(current.keys())
-
-    added = sorted(curr_rels - snap_rels)
-    deleted = sorted(snap_rels - curr_rels)
-    modified = sorted(
-        rel
-        for rel in (snap_rels & curr_rels)
-        if current[rel]["sha256"] != snap_files[rel]["sha256"]
-    )
+    snap_rels, curr_rels = set(snap_files), set(current)
+    added, deleted = sorted(curr_rels - snap_rels), sorted(snap_rels - curr_rels)
+    modified = sorted(r for r in (snap_rels & curr_rels) if current[r]["sha256"] != snap_files[r]["sha256"])
     post_hashes = {rel: info["sha256"] for rel, info in current.items()}
-
     violations: List[str] = []
 
-    # Rule 1: 军规 / 锁定保护
-    for rel in sorted(snap_files):
-        snap = snap_files[rel]
-        if not snap.get("locked") or snap.get("is_stub"):
-            continue
-        if rel not in current:
-            if not allow_locked:
-                violations.append(f"[Rule 1 / locked] 禁止删除锁定/军规笔记: {rel}")
-            continue
-        curr = current[rel]
-        if curr["is_stub"]:
-            if not allow_locked:
-                violations.append(
-                    f"[Rule 1 / locked] 禁止将锁定/军规笔记改为存根: {rel}"
-                )
-            continue
-        old_chars = int(snap.get("body_chars", 0))
-        new_chars = int(curr["body_chars"])
-        if old_chars > 0 and new_chars < old_chars and new_chars < 10:
-            if not allow_locked:
-                violations.append(
-                    f"[Rule 1 / locked] 禁止将锁定/军规笔记正文缩减至不足 10 字符: "
-                    f"{rel} ({old_chars} -> {new_chars} chars)"
-                )
-        elif old_chars >= 20:
-            shrink = (old_chars - new_chars) / old_chars
-            if shrink > max_shrink_ratio and not allow_locked:
-                violations.append(
-                    f"[Rule 1 / locked] 锁定/军规笔记正文缩减 {shrink:.1%} "
-                    f"超过阈值 {max_shrink_ratio:.0%}: {rel} ({old_chars} -> {new_chars} chars)"
-                )
+    def add_v(msg: str, exempt: bool) -> None:
+        if not exempt:
+            violations.append(msg)
 
-    # Rule 2: 25% 缩减熔断
     for rel in sorted(snap_files):
         snap = snap_files[rel]
         if snap.get("is_stub"):
             continue
-        old_chars = int(snap.get("body_chars", 0))
-        if old_chars < 200:
-            continue
+        old_chars, curr = int(snap.get("body_chars", 0)), current.get(rel)
+        if snap.get("locked"):
+            if curr is None:
+                add_v(f"[Rule 1 / locked] 禁止删除锁定/军规笔记: {rel}", allow_locked)
+            elif curr["is_stub"]:
+                add_v(f"[Rule 1 / locked] 禁止将锁定/军规笔记改为存根: {rel}", allow_locked)
+            else:
+                if not curr.get("locked"):
+                    add_v(f"[Rule 1 / locked] 禁止降级或解除锁定/军规标记: {rel}", allow_locked)
+                new_chars = int(curr["body_chars"])
+                if old_chars > 0 and new_chars < old_chars and new_chars < 10:
+                    add_v(f"[Rule 1 / locked] 禁止将锁定/军规笔记正文缩减至不足 10 字符: {rel} ({old_chars} -> {new_chars} chars)", allow_locked)
+                elif old_chars >= 10 and (sh := (old_chars - new_chars) / old_chars) > max_shrink_ratio:
+                    add_v(f"[Rule 1 / locked] 锁定/军规笔记正文缩减 {sh:.1%} 超过阈值 {max_shrink_ratio:.0%}: {rel} ({old_chars} -> {new_chars} chars)", allow_locked)
+        if old_chars >= 200:
+            if curr is None:
+                add_v(f"[Rule 2 / shrink] 禁止删除原正文 >= 200 字符的活笔记: {rel} ({old_chars} chars)", allow_shrink)
+            elif curr["is_stub"]:
+                tgt = curr.get("moved_to", "")
+                if _resolve_living_target(tgt, rel, current) is None:
+                    add_v(f"[Rule 2 / shrink] 活笔记转为存根但未合法迁移到目标活笔记: {rel} (moved_to={tgt!r})", allow_shrink)
+            elif (sh := (old_chars - int(curr["body_chars"])) / old_chars) > max_shrink_ratio:
+                add_v(f"[Rule 2 / shrink] 活笔记正文缩减 {sh:.1%} 超过阈值 {max_shrink_ratio:.0%}: {rel} ({old_chars} -> {int(curr['body_chars'])} chars)", allow_shrink)
 
-        if rel not in current:
-            if not allow_shrink:
-                violations.append(
-                    f"[Rule 2 / shrink] 禁止删除原正文 >= 200 字符的活笔记: "
-                    f"{rel} ({old_chars} chars)"
-                )
-            continue
-
-        curr = current[rel]
-        if curr["is_stub"]:
-            target_slug = curr.get("moved_to", "")
-            resolved_target = _resolve_living_target(target_slug, rel, current)
-            if resolved_target is None and not allow_shrink:
-                violations.append(
-                    f"[Rule 2 / shrink] 活笔记转为存根但未合法迁移到目标活笔记: "
-                    f"{rel} (moved_to={target_slug!r})"
-                )
-            continue
-
-        new_chars = int(curr["body_chars"])
-        shrink = (old_chars - new_chars) / old_chars
-        if shrink > max_shrink_ratio and not allow_shrink:
-            violations.append(
-                f"[Rule 2 / shrink] 活笔记正文缩减 {shrink:.1%} 超过阈值 "
-                f"{max_shrink_ratio:.0%}: {rel} ({old_chars} -> {new_chars} chars)"
-            )
-
-    # Rule 3: 误杀打捞
-    salvage_candidates_found: List[Tuple[str, str, str]] = []
+    salvage_found: List[Tuple[str, str, str]] = []
     for rel in modified + deleted:
-        snap_file = _safe_join(files_dir, rel)
-        if not snap_file.is_file():
-            continue
-        old_text = snap_file.read_text(encoding="utf-8", errors="replace")
-        _, old_body = split_frontmatter(old_text)
-        new_body = current[rel]["body"] if rel in current else ""
-        for h, line in _extract_removed_salvage_lines(rel, old_body, new_body):
-            salvage_candidates_found.append((h, rel, line))
+        old_raw = _read_snapshot_bytes(kb_dir, run_dir, rel, snap_files.get(rel))
+        if old_raw is not None:
+            _, old_body = split_frontmatter(old_raw.decode("utf-8", errors="replace"))
+            salvage_found.extend((h, rel, ln) for h, ln in _extract_removed_salvage_lines(rel, old_body, current[rel]["body"] if rel in current else ""))
 
-    checked_at = _now_iso()
-    salvaged_count = 0
-    if apply_salvage and not violations and salvage_candidates_found:
-        store = _load_salvage_store(kb_dir)
-        entries = store.setdefault("entries", {})
-        for h, rel, line in salvage_candidates_found:
+    checked_at, salvaged_count = _now_iso(), 0
+    salvage_path = kb_dir / ".dream" / "salvage.json"
+    if apply_salvage and not violations and salvage_found:
+        store = _load_store(salvage_path, "entries", {})
+        entries = store["entries"]
+        for h, rel, line in salvage_found:
             if h not in entries:
-                entries[h] = {
-                    "hash": h,
-                    "state": "candidate",
-                    "run_id": run_id,
-                    "rel": rel,
-                    "line": line,
-                    "removed_at": checked_at,
-                }
+                entries[h] = {"hash": h, "state": "candidate", "run_id": run_id, "rel": rel, "line": line, "removed_at": checked_at}
                 salvaged_count += 1
-        _save_salvage_store(kb_dir, store)
+        _atomic_write_json(salvage_path, store)
 
-    # 更新 history/index.json
-    index_data = _load_history_index(kb_dir)
-    runs = index_data.get("runs", [])
-    target_entry: Optional[Dict[str, Any]] = None
-    for entry in runs:
-        if entry.get("run_id") == run_id:
-            target_entry = entry
-            break
+    index_data = _load_store(_history_index_path(kb_dir), "runs", [])
+    runs = index_data["runs"]
+    target_entry = next((e for e in runs if e.get("run_id") == run_id), None)
     if target_entry is None:
-        target_entry = {
-            "run_id": run_id,
-            "created_at": manifest.get("created_at", checked_at),
-            "file_count": len(snap_files),
-            "undone": False,
-            "undone_at": None,
-        }
+        target_entry = {"run_id": run_id, "created_at": manifest.get("created_at", checked_at), "file_count": len(snap_files), "undone": False, "undone_at": None}
         runs.append(target_entry)
-
-    target_entry.update(
-        {
-            "added": added,
-            "modified": modified,
-            "deleted": deleted,
-            "violations": violations,
-            "salvaged_count": salvaged_count,
-            "checked_at": checked_at,
-            "post_hashes": post_hashes,
-        }
-    )
-    index_data["runs"] = runs
-    _save_history_index(kb_dir, index_data)
-
+    target_entry.update({
+        "state": "committed" if not violations else "in_progress",
+        "added": added, "modified": modified, "deleted": deleted, "violations": violations,
+        "salvaged_count": salvaged_count, "checked_at": checked_at, "post_hashes": post_hashes,
+    })
+    _atomic_write_json(_history_index_path(kb_dir), index_data)
     return {
-        "run_id": run_id,
-        "added": added,
-        "modified": modified,
-        "deleted": deleted,
-        "violations": violations,
-        "salvaged_count": salvaged_count,
-        "salvage_matched_total": len(salvage_candidates_found),
-        "checked_at": checked_at,
+        "run_id": run_id, "added": added, "modified": modified, "deleted": deleted,
+        "violations": violations, "salvaged_count": salvaged_count,
+        "salvage_matched_total": len(salvage_found), "checked_at": checked_at,
     }
 
 
 # ---------------------------------------------------------------------------
-# 子命令 3: undo
+# 子命令 3: stale-active & undo（C3 显式状态机 + CAS/旧版双兼容）
 # ---------------------------------------------------------------------------
 
 def find_stale_active_runs(kb_dir: Path, status_path: Optional[Path] = None) -> List[str]:
-    """找出"被外力中断"的运行留下的未回滚快照 run_id（按时间升序）。
-
-    判定：快照 undone=False 且其 created_at 晚于 last-auto-run.json 的 timestamp。
-    正常运行无论成功/失败/idle 都会 write_status；若某快照创建后从未写过任何状态，
-    说明进程在 write_status 之前被外力杀死（如运行中脚本被修改导致 bash 解释器崩溃、
-    机器重启、kill -9），EXIT trap 不可靠，快照会永久停留在 active 且知识库处于半成品状态。
-    成功运行的快照同样 undone=False，但其 created_at 早于随后的 success 状态写入，故不会误判。
-    """
-    if status_path is None:
-        status_path = kb_dir / ".dream" / "last-auto-run.json"
-    status_ts = _load_json(status_path, {})
-    if not isinstance(status_ts, dict):
+    """仅标记未提交的 in_progress 快照为 stale，绝不误伤已 committed 运行（C3）。"""
+    status_obj = _load_json(status_path or (kb_dir / ".dream" / "last-auto-run.json"), {})
+    if not isinstance(status_obj, dict):
         return []
-    ts_raw = status_ts.get("timestamp")
+    ts_raw = status_obj.get("timestamp")
     ts = _parse_iso(ts_raw) if isinstance(ts_raw, str) else None
-    index_data = _load_history_index(kb_dir)
+    runs_root = kb_dir / ".dream" / "history" / "runs"
+
     stale: List[str] = []
-    for entry in index_data.get("runs", []):
+    for entry in _load_store(_history_index_path(kb_dir), "runs", [])["runs"]:
         if not isinstance(entry, dict) or entry.get("undone"):
             continue
-        rid = entry.get("run_id")
-        created = entry.get("created_at")
-        if not rid or not isinstance(created, str):
+        state = entry.get("state")
+        if state is None:
+            state = "committed" if (entry.get("checked_at") and not entry.get("violations")) else "in_progress"
+        if state != "in_progress":
             continue
-        created_dt = _parse_iso(created)
-        if created_dt is None:
-            continue
-        # 无 status 文件时，任何 active 快照都无法证明其运行正常收尾 → 视为 stale
-        if ts is None or created_dt > ts:
-            if (_runs_dir(kb_dir) / rid / "manifest.json").is_file():
-                stale.append(rid)
+        rid, created = entry.get("run_id"), entry.get("created_at")
+        created_dt = _parse_iso(created) if isinstance(created, str) else None
+        if rid and created_dt is not None and (ts is None or created_dt > ts) and (runs_root / rid / "manifest.json").is_file():
+            stale.append(rid)
     return stale
 
 
-def run_undo(
-    kb_dir: Path,
-    run_id: Optional[str] = None,
-    force: bool = False,
-) -> Dict[str, Any]:
-    index_data = _load_history_index(kb_dir)
-    runs: List[Dict[str, Any]] = index_data.get("runs", [])
+def run_undo(kb_dir: Path, run_id: Optional[str] = None, force: bool = False) -> Dict[str, Any]:
+    index_data = _load_store(_history_index_path(kb_dir), "runs", [])
+    runs: List[Dict[str, Any]] = index_data["runs"]
+    runs_root = kb_dir / ".dream" / "history" / "runs"
 
+    # 1. 选择目标 run
     selected: Optional[Dict[str, Any]] = None
     if run_id is not None:
         _validate_run_id(run_id)
-        for entry in runs:
-            if entry.get("run_id") == run_id:
-                selected = entry
-                break
+        selected = next((e for e in runs if e.get("run_id") == run_id), None)
         if selected is None:
-            manifest_path = _runs_dir(kb_dir) / run_id / "manifest.json"
-            if not manifest_path.is_file():
+            if not (runs_root / run_id / "manifest.json").is_file():
                 raise FileNotFoundError(f"找不到 run_id={run_id!r} 的快照")
             selected = {"run_id": run_id, "undone": False}
             runs.append(selected)
         elif selected.get("undone") and not force:
-            raise RuntimeError(
-                f"run_id={run_id!r} 已经执行过 undo（如需强制覆盖请传 --force）"
-            )
+            raise RuntimeError(f"run_id={run_id!r} 已经执行过 undo（如需强制覆盖请传 --force）")
     else:
-        for entry in reversed(runs):
-            rid = entry.get("run_id")
-            if not rid or entry.get("undone"):
-                continue
-            if (_runs_dir(kb_dir) / rid / "manifest.json").is_file():
-                selected = entry
-                run_id = rid
+        for e in reversed(runs):
+            rid = e.get("run_id")
+            if rid and not e.get("undone") and (runs_root / rid / "manifest.json").is_file():
+                selected, run_id = e, rid
                 break
         if selected is None or run_id is None:
             raise FileNotFoundError("没有可回滚的未 undone 快照运行记录")
 
-    run_dir = _runs_dir(kb_dir) / run_id
+    run_dir = runs_root / run_id
     manifest_path = run_dir / "manifest.json"
     if not manifest_path.is_file():
         raise FileNotFoundError(f"快照 manifest 缺失: {manifest_path}")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    snap_files: Dict[str, Dict[str, Any]] = manifest.get("files", {})
-    files_dir = run_dir / "files"
+    snap_files: Dict[str, Dict[str, Any]] = json.loads(manifest_path.read_text(encoding="utf-8")).get("files", {})
+    current_hashes = {rel: _sha256_bytes(path.read_bytes()) for rel, path in _collect_kb_markdown(kb_dir)}
 
-    current_hashes: Dict[str, str] = {}
-    for rel, path in _collect_kb_markdown(kb_dir):
-        current_hashes[rel] = _sha256_bytes(path.read_bytes())
+    checked_at, post_hashes = selected.get("checked_at"), selected.get("post_hashes") or {}
+    files_to_delete = list(selected.get("added") or []) if checked_at else sorted(set(current_hashes) - set(snap_files))
+    files_to_restore = [rel for rel, s in sorted(snap_files.items()) if current_hashes.get(rel) != s["sha256"]]
 
-    checked_at = selected.get("checked_at")
-    post_hashes: Dict[str, str] = selected.get("post_hashes") or {}
-
-    if checked_at:
-        files_to_delete = list(selected.get("added") or [])
-    else:
-        files_to_delete = sorted(set(current_hashes.keys()) - set(snap_files.keys()))
-
-    files_to_restore = [
-        rel
-        for rel, snap in sorted(snap_files.items())
-        if current_hashes.get(rel) != snap["sha256"]
-    ]
-
-    # 冲突检查：若 check-diff 后文件被人工修改过，拒绝覆盖（除非 --force）
-    conflicts: List[str] = []
     if not force and checked_at is not None and isinstance(post_hashes, dict):
-        touched: Set[str] = set(files_to_restore) | set(files_to_delete)
-        touched.update(selected.get("modified") or [])
-        touched.update(selected.get("deleted") or [])
-        touched.update(selected.get("added") or [])
-        for rel in sorted(touched):
-            expected = post_hashes.get(rel)
-            actual = current_hashes.get(rel)
-            if actual != expected:
-                conflicts.append(
-                    f"冲突: {rel} 在 check-diff 后已被外部修改（请人工确认或传 --force）"
-                )
+        touched = set(files_to_restore) | set(files_to_delete)
+        for k in ("modified", "deleted", "added"):
+            touched.update(selected.get(k) or [])
+        conflicts = [
+            f"冲突: {rel} 在 check-diff 后已被外部修改（请人工确认或传 --force）"
+            for rel in sorted(touched) if current_hashes.get(rel) != post_hashes.get(rel)
+        ]
+        if conflicts:
+            return {"ok": False, "run_id": run_id, "conflicts": conflicts, "restored": 0, "deleted": 0}
 
-    if conflicts:
-        return {
-            "ok": False,
-            "run_id": run_id,
-            "conflicts": conflicts,
-            "restored": 0,
-            "deleted": 0,
-        }
-
-    # 先验证全部目标路径合法（防路径穿越），避免半途失败
-    restore_pairs: List[Tuple[Path, Path]] = []
+    restore_items: List[Tuple[bytes, Path]] = []
     for rel in files_to_restore:
-        src = _safe_join(files_dir, rel)
-        dst = _safe_join(kb_dir, rel)
-        if not src.is_file():
-            raise FileNotFoundError(f"快照原文缺失: {src}")
-        restore_pairs.append((src, dst))
+        dst, data = _safe_join(kb_dir, rel), _read_snapshot_bytes(kb_dir, run_dir, rel, snap_files[rel])
+        if data is None:
+            raise FileNotFoundError(f"快照原文缺失: {rel}")
+        restore_items.append((data, dst))
 
-    delete_paths: List[Path] = []
-    for rel in files_to_delete:
-        dst = _safe_join(kb_dir, rel)
-        if dst.is_file():
-            delete_paths.append(dst)
+    delete_paths = [dst for rel in files_to_delete if (dst := _safe_join(kb_dir, rel)).is_file()]
+    for data, dst in restore_items:
+        _atomic_write_bytes(dst, data)
+    deleted_count = sum(1 for dst in delete_paths if dst.is_file() and (dst.unlink() or True))
 
-    for src, dst in restore_pairs:
-        _atomic_write_bytes(dst, src.read_bytes())
+    selected.update({"undone": True, "undone_at": _now_iso(), "state": "undone"})
+    _atomic_write_json(_history_index_path(kb_dir), index_data)
 
-    deleted_count = 0
-    for dst in delete_paths:
-        if dst.is_file():
-            dst.unlink()
-            deleted_count += 1
-
-    selected["undone"] = True
-    selected["undone_at"] = _now_iso()
-    index_data["runs"] = runs
-    _save_history_index(kb_dir, index_data)
-
-    salvage_cleaned = 0
-    salvage_file = _salvage_path(kb_dir)
-    if salvage_file.is_file():
-        store = _load_salvage_store(kb_dir)
-        entries = store.get("entries")
-        if isinstance(entries, dict):
-            to_remove = [
-                h
-                for h, e in entries.items()
-                if isinstance(e, dict)
-                and e.get("run_id") == run_id
-                and e.get("state") == "candidate"
-            ]
-            if to_remove:
-                for h in to_remove:
-                    del entries[h]
-                salvage_cleaned = len(to_remove)
-                _save_salvage_store(kb_dir, store)
-
-    return {
-        "ok": True,
-        "run_id": run_id,
-        "conflicts": [],
-        "restored": len(restore_pairs),
-        "deleted": deleted_count,
-        "salvage_cleaned": salvage_cleaned,
-    }
+    salvage_cleaned, salvage_path = 0, kb_dir / ".dream" / "salvage.json"
+    if salvage_path.is_file():
+        store = _load_store(salvage_path, "entries", {})
+        entries = store["entries"]
+        to_remove = [h for h, e in entries.items() if isinstance(e, dict) and e.get("run_id") == run_id and e.get("state") == "candidate"]
+        for h in to_remove:
+            del entries[h]
+        if to_remove:
+            salvage_cleaned = len(to_remove)
+            _atomic_write_json(salvage_path, store)
+    return {"ok": True, "run_id": run_id, "conflicts": [], "restored": len(restore_items), "deleted": deleted_count, "salvage_cleaned": salvage_cleaned}
 
 
 # ---------------------------------------------------------------------------
-# 子命令 4: history
+# 子命令 4 & 5: history & salvage
 # ---------------------------------------------------------------------------
 
 def format_history(kb_dir: Path, limit: int = 20) -> str:
-    index_data = _load_history_index(kb_dir)
-    runs: List[Dict[str, Any]] = index_data.get("runs", [])
+    runs: List[Dict[str, Any]] = _load_store(_history_index_path(kb_dir), "runs", [])["runs"]
     if not runs:
         return "history: (empty)"
     recent = list(reversed(runs))[: max(1, limit)]
     lines = [f"history: showing {len(recent)} of {len(runs)} run(s)"]
-    for entry in recent:
-        rid = entry.get("run_id", "?")
-        created = entry.get("created_at", "?")
-        nfiles = entry.get("file_count", 0)
-        added = len(entry.get("added") or [])
-        mod = len(entry.get("modified") or [])
-        deleted = len(entry.get("deleted") or [])
-        viol = len(entry.get("violations") or [])
-        salv = entry.get("salvaged_count", 0)
-        status = "undone" if entry.get("undone") else "active"
+    for e in recent:
+        status = "undone" if e.get("undone") else "active"
         lines.append(
-            f"  - {rid} | {created} | files={nfiles} | +{added}/~{mod}/-{deleted} "
-            f"| violations={viol} | salvaged={salv} | {status}"
+            f"  - {e.get('run_id', '?')} | {e.get('created_at', '?')} | files={e.get('file_count', 0)} "
+            f"| +{len(e.get('added') or [])}/~{len(e.get('modified') or [])}/-{len(e.get('deleted') or [])} "
+            f"| violations={len(e.get('violations') or [])} | salvaged={e.get('salvaged_count', 0)} | {status}"
         )
     return "\n".join(lines)
 
 
-# ---------------------------------------------------------------------------
-# 子命令 5: salvage
-# ---------------------------------------------------------------------------
-
-def _match_salvage_prefix(
-    entries: Dict[str, Dict[str, Any]], prefix: str
-) -> Tuple[Optional[str], List[str]]:
-    p = prefix.strip().lower()
-    if not p:
-        return None, []
-    cand_matches = [
-        h
-        for h, e in entries.items()
-        if h.lower().startswith(p) and e.get("state") == "candidate"
-    ]
-    if len(cand_matches) == 1:
-        return cand_matches[0], cand_matches
-    if len(cand_matches) > 1:
-        return None, sorted(cand_matches)
-    all_matches = [h for h in entries if h.lower().startswith(p)]
-    if len(all_matches) == 1:
-        return all_matches[0], all_matches
-    return None, sorted(all_matches)
+def _require_salvage_entry(kb_dir: Path, hash_prefix: str) -> Tuple[Dict[str, Any], str]:
+    store = _load_store(kb_dir / ".dream" / "salvage.json", "entries", {})
+    entries = store["entries"]
+    p = hash_prefix.strip().lower()
+    cand = [h for h, e in entries.items() if p and h.lower().startswith(p) and e.get("state") == "candidate"]
+    matches = cand if cand else [h for h in entries if p and h.lower().startswith(p)]
+    if len(matches) == 1:
+        return store, matches[0]
+    if len(matches) > 1:
+        raise ValueError(f"hash 前缀 {hash_prefix!r} 不唯一，命中: {', '.join(c[:12] for c in sorted(matches)[:5])}")
+    raise KeyError(f"找不到匹配 hash 前缀 {hash_prefix!r} 的打捞条目")
 
 
 def run_salvage_list(kb_dir: Path) -> List[Dict[str, Any]]:
-    store = _load_salvage_store(kb_dir)
-    out = [
-        dict(e, hash=h)
-        for h, e in store.get("entries", {}).items()
-        if isinstance(e, dict) and e.get("state") == "candidate"
-    ]
+    entries = _load_store(kb_dir / ".dream" / "salvage.json", "entries", {})["entries"]
+    out = [dict(e, hash=h) for h, e in entries.items() if isinstance(e, dict) and e.get("state") == "candidate"]
     out.sort(key=lambda x: (str(x.get("removed_at", "")), str(x.get("rel", ""))), reverse=True)
     return out
 
 
 def run_salvage_dismiss(kb_dir: Path, hash_prefix: str) -> Dict[str, Any]:
-    store = _load_salvage_store(kb_dir)
-    entries = store.get("entries", {})
-    matched, cands = _match_salvage_prefix(entries, hash_prefix)
-    if matched is None:
-        if len(cands) > 1:
-            raise ValueError(
-                f"hash 前缀 {hash_prefix!r} 不唯一，命中: "
-                + ", ".join(c[:12] for c in cands[:5])
-            )
-        raise KeyError(f"找不到匹配 hash 前缀 {hash_prefix!r} 的打捞条目")
-
-    entries[matched]["state"] = "dismissed"
-    entries[matched]["updated_at"] = _now_iso()
-    _save_salvage_store(kb_dir, store)
-    return dict(entries[matched], hash=matched)
+    store, matched = _require_salvage_entry(kb_dir, hash_prefix)
+    entry = store["entries"][matched]
+    entry.update({"state": "dismissed", "updated_at": _now_iso()})
+    _atomic_write_json(kb_dir / ".dream" / "salvage.json", store)
+    return dict(entry, hash=matched)
 
 
 def _resolve_salvage_source_document(kb_dir: Path, entry: Dict[str, Any]) -> str:
-    """为回退新建的 meta/sim-proposals.md 解析合法 source_document（优先指向真实 transcript）。"""
     tdir = kb_dir / ".dream" / "transcripts"
-    transcript_names: List[str] = []
-    if tdir.is_dir():
-        try:
-            transcript_names = sorted(p.name for p in tdir.iterdir() if p.is_file())
-        except OSError:
-            transcript_names = []
-
-    run_id = str(entry.get("run_id") or "").strip()
-    rel = str(entry.get("rel") or "").strip()
-    if run_id and rel and transcript_names:
+    try:
+        names = sorted(p.name for p in tdir.iterdir() if p.is_file()) if tdir.is_dir() else []
+    except OSError:
+        names = []
+    run_id, rel = str(entry.get("run_id") or "").strip(), str(entry.get("rel") or "").strip()
+    if run_id and rel and names:
         try:
             _validate_run_id(run_id)
-            snap_file = _safe_join(_runs_dir(kb_dir) / run_id / "files", rel)
-            if snap_file.is_file():
-                snap_text = snap_file.read_text(encoding="utf-8", errors="replace")
-                fm_text, _ = split_frontmatter(snap_text)
-                fields, meta = parse_frontmatter(fm_text)
-                orig_src = _get_field(fields, meta, "source_document")
+            run_dir = kb_dir / ".dream" / "history" / "runs" / run_id
+            manifest = _load_json(run_dir / "manifest.json", {})
+            snap = (manifest.get("files") or {}).get(rel) if isinstance(manifest, dict) else None
+            raw = _read_snapshot_bytes(kb_dir, run_dir, rel, snap)
+            if raw is not None:
+                orig_src = _get_field(*parse_frontmatter(split_frontmatter(raw.decode("utf-8", errors="replace"))[0]), "source_document")
                 if orig_src and not _is_empty_value(orig_src):
-                    matched = [
-                        name
-                        for name in sorted(transcript_names, key=len, reverse=True)
-                        if _contains_filename(orig_src, name)
-                    ]
+                    matched = [n for n in sorted(names, key=len, reverse=True) if _contains_filename(orig_src, n)]
                     if matched:
                         return ", ".join(matched)
         except (ValueError, OSError):
             pass
-
-    if transcript_names:
-        return transcript_names[-1]
-    return "salvage-restore"
-
-
-def _build_sim_proposals_frontmatter(today: str, source_doc: str) -> str:
-    return (
-        "---\n"
-        "name: sim-proposals\n"
-        "title: SIM 自进化提案与打捞恢复账本\n"
-        "description: 误杀打捞恢复与自进化提案账本（原文件已移除时自动回退新建）。\n"
-        "tags:\n"
-        "  - sim\n"
-        "  - salvage-restore\n"
-        "metadata:\n"
-        "  type: open-question\n"
-        f"  source_document: {source_doc}\n"
-        f'  source_quote: "{NO_QUOTE_MARKER}"\n'
-        f"  valid_from: {today}\n"
-        "  confidence: low\n"
-        "---\n\n"
-        "# SIM 自进化提案与打捞恢复账本\n"
-    )
+    return names[-1] if names else "salvage-restore"
 
 
 def run_salvage_restore(kb_dir: Path, hash_prefix: str) -> Dict[str, Any]:
-    store = _load_salvage_store(kb_dir)
-    entries = store.get("entries", {})
-    matched, cands = _match_salvage_prefix(entries, hash_prefix)
-    if matched is None:
-        if len(cands) > 1:
-            raise ValueError(
-                f"hash 前缀 {hash_prefix!r} 不唯一，命中: "
-                + ", ".join(c[:12] for c in cands[:5])
-            )
-        raise KeyError(f"找不到匹配 hash 前缀 {hash_prefix!r} 的打捞条目")
-
-    entry = entries[matched]
-    rel = str(entry.get("rel", ""))
-    line = str(entry.get("line", "")).strip()
-    today = datetime.date.today().isoformat()
-
+    store, matched = _require_salvage_entry(kb_dir, hash_prefix)
+    entry = store["entries"][matched]
+    rel, line, today = str(entry.get("rel", "")), str(entry.get("line", "")).strip(), datetime.date.today().isoformat()
     if entry.get("state") == "restored":
-        return dict(
-            entry,
-            hash=matched,
-            restored_to=str(entry.get("restored_to") or rel),
-            already_restored=True,
-        )
+        return dict(entry, hash=matched, restored_to=str(entry.get("restored_to") or rel), already_restored=True)
 
-    fallback = False
     try:
-        orig_path = _safe_join(kb_dir, rel)
+        orig_path: Optional[Path] = _safe_join(kb_dir, rel)
     except ValueError:
         orig_path = None
-
-    if orig_path is not None and orig_path.is_file():
-        target_path = orig_path
-        target_rel = rel
-    else:
-        target_path = kb_dir / "meta" / "sim-proposals.md"
-        target_rel = "meta/sim-proposals.md"
-        fallback = True
+    fallback = not (orig_path is not None and orig_path.is_file())
+    target_path = (kb_dir / "meta" / "sim-proposals.md") if fallback else orig_path
+    assert target_path is not None
+    target_rel = "meta/sim-proposals.md" if fallback else rel
 
     existing = target_path.read_text(encoding="utf-8", errors="replace") if target_path.is_file() else ""
+    salvage_path = kb_dir / ".dream" / "salvage.json"
     if line and line in existing:
-        entry["state"] = "restored"
-        entry["restored_to"] = target_rel
-        entry["updated_at"] = _now_iso()
-        _save_salvage_store(kb_dir, store)
+        entry.update({"state": "restored", "restored_to": target_rel, "updated_at": _now_iso()})
+        _atomic_write_json(salvage_path, store)
         return dict(entry, hash=matched, restored_to=target_rel, already_restored=True)
 
     if fallback and not existing.strip():
-        source_doc = _resolve_salvage_source_document(kb_dir, entry)
-        existing = _build_sim_proposals_frontmatter(today, source_doc)
+        src_doc = _resolve_salvage_source_document(kb_dir, entry)
+        existing = (
+            "---\nname: sim-proposals\ntitle: SIM 自进化提案与打捞恢复账本\n"
+            "description: 误杀打捞恢复与自进化提案账本（原文件已移除时自动回退新建）。\n"
+            "tags:\n  - sim\n  - salvage-restore\nmetadata:\n  type: open-question\n"
+            f'  source_document: {src_doc}\n  source_quote: "{NO_QUOTE_MARKER}"\n'
+            f"  valid_from: {today}\n  confidence: low\n---\n\n# SIM 自进化提案与打捞恢复账本\n"
+        )
 
     heading = f"## 打捞恢复 ({today})"
-    origin_note = f"（原文件: `{rel}`）" if fallback else ""
-    restored_line = (
-        f"{line} {origin_note}".strip()
-        if line.startswith(("- ", "* "))
-        else f"- {line} {origin_note}".strip()
-    )
-
+    origin = f"（原文件: `{rel}`）" if fallback else ""
+    restored_line = f"{line} {origin}".strip() if line.startswith(("- ", "* ")) else f"- {line} {origin}".strip()
     sep = "\n\n" if existing and not existing.endswith("\n\n") else ("\n" if existing and not existing.endswith("\n") else "")
-    if heading in existing.splitlines():
-        new_text = existing.rstrip("\n") + f"\n{restored_line}\n"
-    else:
-        new_text = existing + sep + f"{heading}\n{restored_line}\n"
-
+    new_text = existing.rstrip("\n") + f"\n{restored_line}\n" if heading in existing.splitlines() else existing + sep + f"{heading}\n{restored_line}\n"
     _atomic_write_text(target_path, new_text)
-
-    entry["state"] = "restored"
-    entry["restored_to"] = target_rel
-    entry["updated_at"] = _now_iso()
-    _save_salvage_store(kb_dir, store)
+    entry.update({"state": "restored", "restored_to": target_rel, "updated_at": _now_iso()})
+    _atomic_write_json(salvage_path, store)
     return dict(entry, hash=matched, restored_to=target_rel, already_restored=False)
 
 
 # ---------------------------------------------------------------------------
-# 可复用检测函数（供 validate.py import）
+# 反僵尸与瞬态噪声检测（H1 深度剥离 / M11 .gz / 21×–34× 前缀索引）
 # ---------------------------------------------------------------------------
 
-def _update_pasted_depth(line: str, depth: int) -> int:
-    for m in PASTED_TAG_RE.finditer(line):
-        if m.group(1) == "/":
-            if depth > 0:
-                depth -= 1
-        else:
-            depth += 1
-    return depth
-
-
-def _is_closing_fence(line: str, fm: re.Match, fence_char: str, fence_len: int) -> bool:
-    marker = fm.group(1)
-    return (
-        marker[0] == fence_char
-        and len(marker) >= fence_len
-        and not line[fm.end():].strip()
-    )
-
-
-def _strip_nested_pasted_blocks(text: str) -> str:
-    """用深度计数器剥离嵌套或未闭合的 <pasted_content> 块，防止非贪婪正则提前闭合泄漏。"""
-    out: List[str] = []
-    pos = 0
-    depth = 0
-    for m in PASTED_TAG_RE.finditer(text):
-        is_close = m.group(1) == "/"
-        if depth == 0:
+def _strip_nested_tag_blocks(text: str, tag_re: re.Pattern) -> str:
+    """用标签深度栈剥离嵌套或未闭合的块标签（<pasted_content> / <tool_result> 等，修复 H1）。"""
+    if "<" not in text:
+        return text
+    out, pos, stack = [], 0, []
+    for m in tag_re.finditer(text):
+        is_close, tag = m.group(1) == "/", m.group(2).lower()
+        if not stack:
+            out.append(text[pos:m.start()])
             if not is_close:
-                out.append(text[pos:m.start()])
                 out.append("\n")
-                depth = 1
-            else:
-                out.append(text[pos:m.start()])
+                stack.append(tag)
             pos = m.end()
+        elif not is_close:
+            stack.append(tag)
         else:
-            if is_close:
-                depth -= 1
-                if depth == 0:
-                    pos = m.end()
-            else:
-                depth += 1
-    if depth == 0:
-        out.append(text[pos:])
-    return "".join(out)
+            for idx in range(len(stack) - 1, -1, -1):
+                if stack[idx] == tag:
+                    del stack[idx:]
+                    break
+            if not stack:
+                pos = m.end()
+    return "".join(out if stack else (*out, text[pos:]))
+
+
+def _match_turn_header(line: str, bracket_mode: bool) -> Tuple[Optional[str], Optional[str]]:
+    if bracket_mode:
+        mb = TURN_BRACKET_RE.match(line)
+        if not mb:
+            return None, None
+        role, trust = mb.group(2).lower(), (mb.group(3) or "").strip().lower()
+        return (trust if trust in UNTRUSTED_TURN_TRUSTS else role), None
+    if (mh := TURN_HEADING_RE.match(line)):
+        return mh.group(1).lower(), None
+    if (mc := TURN_COLON_RE.match(line)):
+        return mc.group(1).lower(), mc.group(2)
+    return None, None
 
 
 def _closed_pasted_line_mask(lines: Sequence[str], bracket_mode: bool) -> Set[int]:
-    """返回处于配对闭合 <pasted_content>...</pasted_content> 区间内的行号集合。
-
-    - 每次配对弹栈即屏蔽该区间（不要求栈完全清空，避免前置孤立开标签摧毁后续全篇防护）；
-    - 非 user 轮次（assistant/tool_result/system）中的散文标签提及绝不入栈，避免跨轮吞掉真实 user 轮；
-    - 未闭合的孤立 <pasted_content> 不进入 mask，避免误吞后续真实 user 轮。
-    """
     masked: Set[int] = set()
     open_stack: List[int] = []
-    cur_is_user = False  # 首轮头之前的序言不属于 user 轮，与 extract_owner_typed_text 初始 cur_role=None 一致
-
+    cur_is_user = False
     for idx, line in enumerate(lines):
         if not open_stack:
-            if bracket_mode:
-                mb = TURN_BRACKET_RE.match(line)
-                if mb:
-                    role = mb.group(2).lower()
-                    trust = (mb.group(3) or "").strip().lower()
-                    eff = trust if trust in UNTRUSTED_TURN_TRUSTS else role
-                    cur_is_user = eff in ("user", "human")
+            role, inline = _match_turn_header(line, bracket_mode)
+            if role is not None:
+                cur_is_user = role in ("user", "human")
+                if inline is None or not cur_is_user:
                     continue
-            else:
-                mh = TURN_HEADING_RE.match(line)
-                if mh:
-                    cur_is_user = mh.group(1).lower() in ("user", "human")
-                    continue
-                mc = TURN_COLON_RE.match(line)
-                if mc:
-                    cur_is_user = mc.group(1).lower() in ("user", "human")
-                    if not cur_is_user:
-                        continue
-                    line = mc.group(2)
-
+                line = inline
+        if "pasted_content" not in line.lower():
+            continue
         for m in PASTED_TAG_RE.finditer(line):
             if m.group(1) == "/":
                 if open_stack:
-                    start_idx = open_stack.pop()
-                    for k in range(start_idx, idx + 1):
-                        masked.add(k)
+                    masked.update(range(open_stack.pop(), idx + 1))
             elif cur_is_user or open_stack:
                 open_stack.append(idx)
     return masked
 
 
 def _closed_fence_line_mask(lines: Sequence[str], pasted_mask: Set[int]) -> Set[int]:
-    """返回非 bracket 模式下成对闭合的 Markdown 代码围栏内部及闭合行行号（不含开围栏首行，防相邻围栏粘连）。"""
     masked: Set[int] = set()
     open_idx: Optional[int] = None
-    fence_char = ""
-    fence_len = 0
-
+    fence_char, fence_len = "", 0
     for idx, raw_line in enumerate(lines):
         if idx in pasted_mask:
             continue
-        check_line = raw_line
-        if open_idx is None:
-            mc = TURN_COLON_RE.match(raw_line)
-            if mc:
-                check_line = mc.group(2)
+        check_line = mc.group(2) if (open_idx is None and (mc := TURN_COLON_RE.match(raw_line))) else raw_line
         fm = FENCE_RE.match(check_line)
         if open_idx is None:
             if fm:
-                open_idx = idx
-                fence_char = fm.group(1)[0]
-                fence_len = len(fm.group(1))
-        elif fm and _is_closing_fence(check_line, fm, fence_char, fence_len):
-            for k in range(open_idx + 1, idx + 1):
-                masked.add(k)
-            open_idx = None
-            fence_char = ""
-            fence_len = 0
+                open_idx, fence_char, fence_len = idx, fm.group(1)[0], len(fm.group(1))
+        elif fm and fm.group(1)[0] == fence_char and len(fm.group(1)) >= fence_len and not check_line[fm.end():].strip():
+            masked.update(range(open_idx + 1, idx + 1))
+            open_idx, fence_char, fence_len = None, "", 0
     return masked
 
 
-def _has_bracket_turns(lines: Sequence[str]) -> bool:
-    """检测 transcript 是否采用标准 `[source-N] role` 轮次头。"""
-    return any(TURN_BRACKET_RE.match(raw_line) is not None for raw_line in lines)
-
-
 def extract_owner_typed_text(transcript_text: str) -> str:
-    """只提取 user 轮次中非工具输出、非 <pasted_content>、非围栏代码块、非 > 引用行的纯用户手输文本。"""
+    """只提取 user 轮次中非工具输出、非 <pasted_content>、非围栏代码块、非 > 引用的纯用户手输文本。"""
     if not transcript_text:
         return ""
-
     raw_lines = transcript_text.splitlines()
-    use_bracket_only = _has_bracket_turns(raw_lines)
-    pasted_mask = _closed_pasted_line_mask(raw_lines, bracket_mode=use_bracket_only)
-    closed_fence_mask = set() if use_bracket_only else _closed_fence_line_mask(raw_lines, pasted_mask)
+    bracket_mode = any(TURN_BRACKET_RE.match(ln) is not None for ln in raw_lines)
+    pasted_mask = _closed_pasted_line_mask(raw_lines, bracket_mode)
+    closed_fence_mask = set() if bracket_mode else _closed_fence_line_mask(raw_lines, pasted_mask)
 
-    user_chunks: List[str] = []
-    cur_role: Optional[str] = None
-    cur_lines: List[str] = []
-
-    def flush() -> None:
-        if cur_role in ("user", "human") and cur_lines:
-            user_chunks.append("\n".join(cur_lines))
-
+    user_chunks, cur_role, cur_lines = [], None, []
     for idx, raw_line in enumerate(raw_lines):
-        in_closed_paste = idx in pasted_mask
-
-        if use_bracket_only:
-            if not in_closed_paste:
-                m_bracket = TURN_BRACKET_RE.match(raw_line)
-                if m_bracket:
-                    role = m_bracket.group(2).lower()
-                    trust = (m_bracket.group(3) or "").strip().lower()
-                    next_role = trust if trust in UNTRUSTED_TURN_TRUSTS else role
-                    flush()
-                    cur_role = next_role
-                    cur_lines = []
-                    continue
-
-            if cur_role not in ("user", "human"):
+        if idx not in pasted_mask and idx not in closed_fence_mask:
+            role, inline = _match_turn_header(raw_line, bracket_mode)
+            if role is not None:
+                if cur_role in ("user", "human") and cur_lines:
+                    user_chunks.append("\n".join(cur_lines))
+                cur_role, cur_lines = role, ([inline] if (inline and inline.strip()) else [])
                 continue
-            cur_lines.append(raw_line)
-            continue
-
-        # 非标准 bracket 格式（自由冒号/标题 transcript）
-        if in_closed_paste:
-            if cur_role in ("user", "human"):
-                cur_lines.append(raw_line)
-            continue
-
-        # 成对闭合的围栏内部及闭合行一律不触发切轮（开围栏首行不在 mask 内，避免相邻闭合围栏粘连）
-        if idx in closed_fence_mask:
-            if cur_role in ("user", "human"):
-                cur_lines.append(raw_line)
-            continue
-
-        m_heading = TURN_HEADING_RE.match(raw_line)
-        if m_heading:
-            flush()
-            cur_role = m_heading.group(1).lower()
-            cur_lines = []
-            continue
-
-        m_colon = TURN_COLON_RE.match(raw_line)
-        if m_colon:
-            flush()
-            cur_role = m_colon.group(1).lower()
-            inline = m_colon.group(2)
-            cur_lines = [inline] if inline.strip() else []
-            continue
-
         if cur_role in ("user", "human"):
             cur_lines.append(raw_line)
-
-    flush()
-
+    if cur_role in ("user", "human") and cur_lines:
+        user_chunks.append("\n".join(cur_lines))
     if not user_chunks:
         return ""
 
     cleaned_lines: List[str] = []
     for chunk in user_chunks:
-        chunk = _strip_nested_pasted_blocks(chunk)
-        chunk = EMBEDDED_TOOL_BLOCK_RE.sub("\n", chunk)
-
-        in_fence = False
-        fence_char = ""
-        fence_len = 0
+        chunk = _strip_nested_tag_blocks(_strip_nested_tag_blocks(chunk, PASTED_TAG_RE), EMBEDDED_TOOL_TAG_RE)
         in_tool_block = False
-        for line in chunk.splitlines():
-            fm = FENCE_RE.match(line)
-            if fm:
-                marker = fm.group(1)
-                if not in_fence:
-                    in_fence = True
-                    fence_char = marker[0]
-                    fence_len = len(marker)
-                    continue
-                if _is_closing_fence(line, fm, fence_char, fence_len):
-                    in_fence = False
-                    fence_char = ""
-                    fence_len = 0
-                    continue
-            if in_fence:
-                continue
+        for _, line in _iter_non_fence_lines(chunk):
             stripped = line.lstrip()
             if not stripped:
                 in_tool_block = False
@@ -1449,146 +832,70 @@ def extract_owner_typed_text(transcript_text: str) -> str:
             if TOOL_LINE_PREFIX_RE.match(line):
                 in_tool_block = True
                 continue
-            if in_tool_block:
-                continue
-            if stripped.startswith(">"):
-                continue
-            cleaned_lines.append(stripped)
-
+            if not in_tool_block and not stripped.startswith(">"):
+                cleaned_lines.append(stripped)
     return "\n".join(cleaned_lines)
 
 
 def _strip_markdown_syntax(line: str) -> str:
     s = line.strip()
-    s = re.sub(r"^\s*(?:[-*+]|\d+[.)])\s+", "", s)
-    s = re.sub(r"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]", lambda m: m.group(2) or m.group(1), s)
-    s = re.sub(r"`([^`]*)`", r"\1", s)
-    s = re.sub(r"\*\*([^*]+)\*\*", r"\1", s)
-    s = re.sub(r"__([^_]+)__", r"\1", s)
+    if s and (s[0] in "-*+" or s[0].isdigit()):
+        s = _MD_LIST_RE.sub("", s)
+    if "[[" in s:
+        s = _MD_WIKI_RE.sub(lambda m: m.group(2) or m.group(1), s)
+    if "`" in s:
+        s = _MD_CODE_RE.sub(r"\1", s)
+    if "**" in s:
+        s = _MD_BOLD_STAR_RE.sub(r"\1", s)
+    if "__" in s:
+        s = _MD_BOLD_UNDER_RE.sub(r"\1", s)
     return s.strip()
 
 
-def tokenize_zh_en(text: str) -> Set[str]:
-    """中英文混合词元化：英文/数字词元 + 中文 2-gram（单字中文保留原字）。"""
-    clean = _strip_markdown_syntax(text).lower()
-    tokens: Set[str] = set()
-    for w in re.findall(r"[a-z0-9][a-z0-9_.\-]{1,}", clean):
-        tokens.add(w)
-    for run in re.findall(r"[\u4e00-\u9fff]+", clean):
+def _tokenize_clean(clean_lower: str) -> Set[str]:
+    tokens: Set[str] = set(_EN_TOK_RE.findall(clean_lower))
+    for run in _ZH_RUN_RE.findall(clean_lower):
         if len(run) == 1:
             tokens.add(run)
         else:
-            for i in range(len(run) - 1):
-                tokens.add(run[i : i + 2])
+            tokens.update(run[i : i + 2] for i in range(len(run) - 1))
     return tokens
 
 
-def _jaccard(a: Set[str], b: Set[str]) -> float:
-    if not a or not b:
-        return 0.0
-    inter = len(a & b)
-    if inter == 0:
-        return 0.0
-    return inter / len(a | b)
+def tokenize_zh_en(text: str) -> Set[str]:
+    return _tokenize_clean(_strip_markdown_syntax(text).lower())
 
 
 def _extract_claim_lines(body: str) -> List[Tuple[str, Set[str]]]:
-    """从笔记正文提取核心结论/要点断言行，过滤代码围栏、标题、引用和过短噪声行。"""
-    claims: List[Tuple[str, Set[str]]] = []
-    seen: Set[str] = set()
+    claims, seen = [], set()
     for _, raw in _iter_non_fence_lines(body):
         s = raw.strip()
-        if not s:
-            continue
-        if s.startswith(("#", ">", "|")):
-            continue
-        if s.upper().startswith("MOVED TO"):
-            continue
-        if not HAS_CONTENT_CHAR_RE.search(s):
+        if not s or s[0] in "#>|" or s.upper().startswith("MOVED TO") or not HAS_CONTENT_CHAR_RE.search(s):
             continue
         plain = _strip_markdown_syntax(s)
-        non_ws = re.sub(r"\s+", "", plain)
-        if len(non_ws) < 10:
+        if plain in seen or len(_WS_RE.sub("", plain)) < 10:
             continue
-        toks = tokenize_zh_en(plain)
-        if len(toks) < 4:
-            continue
-        if plain in seen:
-            continue
-        seen.add(plain)
-        claims.append((plain, toks))
+        toks = _tokenize_clean(plain.lower())
+        if len(toks) >= 4:
+            seen.add(plain)
+            claims.append((plain, toks))
     return claims
 
 
-def _note_attr(note: Any, attr: str, default: Any = "") -> Any:
-    if isinstance(note, dict):
-        return note.get(attr, default)
-    return getattr(note, attr, default)
-
-
 def _note_field(note: Any, name: str) -> str:
-    fields = _note_attr(note, "fields", {}) or {}
-    meta = _note_attr(note, "meta", {}) or {}
-    return _get_field(fields, meta, name)
-
-
-def _contains_filename(text: str, name: str) -> bool:
-    start = 0
-    while True:
-        idx = text.find(name, start)
-        if idx < 0:
-            return False
-        before = text[idx - 1] if idx > 0 else ""
-        after = text[idx + len(name)] if idx + len(name) < len(text) else ""
-        if (not before or before not in FILENAME_CHARS) and (
-            not after or after not in FILENAME_CHARS
-        ):
-            return True
-        start = idx + 1
-
-
-def _resolve_transcript_files(
-    source_doc: str, transcript_names: Sequence[str]
-) -> List[str]:
-    if not source_doc or _is_empty_value(source_doc) or not transcript_names:
-        return []
-    v = _clean_scalar(source_doc)
-    if v.startswith("[") and v.endswith("]") and "[[" not in v:
-        v = v[1:-1]
-    items = [_clean_scalar(p).strip("`'\"") for p in re.split(r"[,\n]", v) if _clean_scalar(p)]
-    names = sorted(transcript_names, key=len, reverse=True)
-    matched: List[str] = []
-    for text in items:
-        if not text:
-            continue
-        hits = [n for n in names if _contains_filename(text, n)]
-        if hits:
-            for h in hits:
-                if h not in matched:
-                    matched.append(h)
-            continue
-        tail = text.replace("\\", "/").split("/")[-1].strip().strip("`'\"")
-        stem_hits = [n for n in names if n == tail or n.startswith(tail + ".")]
-        for h in stem_hits:
-            if h not in matched:
-                matched.append(h)
-    return matched
+    g = note.get if isinstance(note, dict) else lambda k, d="": getattr(note, k, d)
+    return _get_field(g("fields", {}) or {}, g("meta", {}) or {}, name)
 
 
 def _note_identifiers(note: Any) -> Set[str]:
     ids: Set[str] = set()
-    rel = str(_note_attr(note, "rel", ""))
+    rel = str(note.get("rel", "") if isinstance(note, dict) else getattr(note, "rel", ""))
     if rel:
-        rel_no_ext = rel[:-3] if rel.endswith(".md") else rel
-        ids.add(rel_no_ext.lower())
-        ids.add(Path(rel).stem.lower())
-    name = _normalize_slug(_note_field(note, "name"))
-    if name:
+        ids.update(((rel[:-3] if rel.endswith(".md") else rel).lower(), Path(rel).stem.lower()))
+    if (name := _normalize_slug(_note_field(note, "name"))):
         ids.add(name.lower())
-    perm = _normalize_slug(_note_field(note, "permalink"))
-    if perm:
-        ids.add(perm.lower())
-        ids.add(perm.rsplit("/", 1)[-1].lower())
+    if (perm := _normalize_slug(_note_field(note, "permalink"))):
+        ids.update((perm.lower(), perm.rsplit("/", 1)[-1].lower()))
     return ids
 
 
@@ -1600,151 +907,116 @@ def find_zombie_readd_hits(
     jaccard_threshold: float = 0.80,
     owner_coverage_threshold: float = 0.50,
 ) -> List[Tuple[str, str, float, str]]:
-    """反僵尸复生检测：比对活笔记与已废弃笔记/近30天打捞移除行的核心断言。
-
-    若相似度 >= jaccard_threshold 且活笔记对应 source_document 的用户纯手输文本覆盖率
-    < owner_coverage_threshold，则判为命中，返回 [(rel, matched_old_source, sim, snippet)]。
-    """
-    superseded_rels = {str(_note_attr(n, "rel", "")) for n in superseded_notes}
-
-    # 1) 收集旧断言库：(source_label, old_note_ids_or_None, claim_text, tokens)
-    old_claims: List[Tuple[str, Optional[Set[str]], str, Set[str]]] = []
+    """反僵尸复生检测：鸽巢原理前缀倒排索引 + 长度比剪枝，与全扫描结果精确一致。"""
+    get_attr = lambda n, k: n.get(k, "") if isinstance(n, dict) else getattr(n, k, "")
+    superseded_rels = {str(get_attr(n, "rel")) for n in superseded_notes}
+    old_claims: List[Tuple[str, Optional[Set[str]], Set[str], int]] = []
 
     for old_note in superseded_notes:
-        old_rel = str(_note_attr(old_note, "rel", ""))
-        old_body = str(_note_attr(old_note, "body", ""))
-        old_ids = _note_identifiers(old_note)
-        for text, toks in _extract_claim_lines(old_body):
-            old_claims.append((old_rel, old_ids, text, toks))
+        old_rel, old_ids = str(get_attr(old_note, "rel")), _note_identifiers(old_note)
+        old_claims.extend((old_rel, old_ids, toks, len(toks)) for _, toks in _extract_claim_lines(str(get_attr(old_note, "body"))))
 
-    now_dt = _now_utc()
-    cutoff = now_dt - datetime.timedelta(days=SALVAGE_RECENT_DAYS)
+    cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=SALVAGE_RECENT_DAYS)
     for item in salvage_candidates or []:
-        if not isinstance(item, dict):
+        if not isinstance(item, dict) or item.get("state") == "restored":
             continue
-        if item.get("state") == "restored":
+        if (dt := _parse_iso(item.get("removed_at"))) is not None and dt < cutoff:
             continue
-        removed_dt = _parse_iso(item.get("removed_at"))
-        if removed_dt is not None and removed_dt < cutoff:
-            continue
-        line = str(item.get("line", "")).strip()
-        if not line:
-            continue
-        plain = _strip_markdown_syntax(line)
-        if len(re.sub(r"\s+", "", plain)) < 10:
-            continue
-        toks = tokenize_zh_en(plain)
-        if len(toks) < 4:
-            continue
-        h = str(item.get("hash", ""))[:12]
-        orig_rel = str(item.get("rel", ""))
-        label = f"salvage:{h} ({orig_rel})" if h else f"salvage ({orig_rel})"
-        old_claims.append((label, None, plain, toks))
+        plain = _strip_markdown_syntax(str(item.get("line", "")).strip())
+        if len(_WS_RE.sub("", plain)) >= 10 and len(toks := tokenize_zh_en(plain)) >= 4:
+            h, orig_rel = str(item.get("hash", ""))[:12], str(item.get("rel", ""))
+            old_claims.append((f"salvage:{h} ({orig_rel})" if h else f"salvage ({orig_rel})", None, toks, len(toks)))
 
     if not old_claims:
         return []
 
+    tok_df: Counter = Counter()
+    for _, _, toks, _ in old_claims:
+        tok_df.update(toks)
+    inv_index: Dict[str, List[int]] = {}
+    t = jaccard_threshold
+    for idx, (_, _, toks, m) in enumerate(old_claims):
+        prefix_len = m if t <= 0.0 else min(m, max(1, m - math.ceil(t * m - 1e-12) + 1))
+        for tok in sorted(toks, key=lambda tk: (tok_df[tk], tk))[:prefix_len]:
+            inv_index.setdefault(tok, []).append(idx)
+
     t_dir = Path(transcript_dir) if transcript_dir is not None else None
     try:
-        transcript_names = (
-            sorted(p.name for p in t_dir.iterdir() if p.is_file())
-            if t_dir is not None and t_dir.is_dir()
-            else []
-        )
+        t_names = sorted(p.name for p in t_dir.iterdir() if p.is_file()) if t_dir and t_dir.is_dir() else []
     except OSError:
-        transcript_names = []
+        t_names = []
+    t_names_set = set(t_names)
+    owner_cache: Dict[str, Set[str]] = {}
 
-    owner_tokens_cache: Dict[str, Set[str]] = {}
-
-    def get_owner_tokens_for_note(note: Any) -> Set[str]:
-        if t_dir is None or not transcript_names:
-            return set()
+    def owner_tokens(note: Any) -> Set[str]:
         src_doc = _note_field(note, "source_document")
-        matched_docs = _resolve_transcript_files(src_doc, transcript_names)
+        if t_dir is None or not t_names or not src_doc or _is_empty_value(src_doc):
+            return set()
+        docs = [src_doc] if src_doc in t_names_set else resolve_source_documents(src_doc, t_names)[0]
         combined: Set[str] = set()
-        for doc_name in matched_docs:
-            if doc_name not in owner_tokens_cache:
-                try:
-                    raw = (t_dir / doc_name).read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    owner_tokens_cache[doc_name] = set()
-                else:
-                    owner_text = extract_owner_typed_text(raw)
-                    owner_tokens_cache[doc_name] = tokenize_zh_en(owner_text)
-            combined.update(owner_tokens_cache[doc_name])
+        for doc in docs:
+            if doc not in owner_cache:
+                raw = _read_transcript_text(t_dir / doc)
+                owner_cache[doc] = tokenize_zh_en(extract_owner_typed_text(raw)) if raw else set()
+            combined.update(owner_cache[doc])
         return combined
 
+    inv_get = inv_index.get
     hits: List[Tuple[str, str, float, str]] = []
-
     for note in living_notes:
-        rel = str(_note_attr(note, "rel", ""))
-        if rel in superseded_rels:
+        rel = str(get_attr(note, "rel"))
+        if rel in superseded_rels or not (claims := _extract_claim_lines(str(get_attr(note, "body")))):
             continue
-        body = str(_note_attr(note, "body", ""))
         note_supersedes = {s.lower() for s in _extract_refs(_note_field(note, "supersedes"))}
-        claims = _extract_claim_lines(body)
-        if not claims:
-            continue
-
         owner_toks: Optional[Set[str]] = None
-        seen_hit_keys: Set[Tuple[str, str]] = set()
-
+        seen_hits: Set[Tuple[str, str]] = set()
         for claim_text, claim_toks in claims:
-            best_sim = 0.0
-            best_source: Optional[str] = None
-            for old_src, old_ids, _old_text, old_toks in old_claims:
-                # 排除自身声明了 supersedes 指向该旧笔记（正在合法替换它）
-                if old_ids is not None and note_supersedes and (note_supersedes & old_ids):
+            cands: Set[int] = set()
+            cands_update = cands.update
+            for tok in claim_toks:
+                if (postings := inv_get(tok)) is not None:
+                    cands_update(postings)
+            if not cands:
+                continue
+            len_a = len(claim_toks)
+            min_len = math.ceil(t * len_a - 1e-12) if t > 0.0 else 0
+            max_len = int(len_a / t + 1e-12) if t > 0.0 else 10**9
+            best_sim, best_idx, best_source = 0.0, 10**9, None
+            for idx in cands:
+                old_src, old_ids, old_toks, old_len = old_claims[idx]
+                if not (min_len <= old_len <= max_len) or (old_ids and note_supersedes and (note_supersedes & old_ids)):
                     continue
-                sim = _jaccard(claim_toks, old_toks)
-                if sim >= jaccard_threshold and sim > best_sim:
-                    best_sim = sim
-                    best_source = old_src
-
+                inter = len(claim_toks & old_toks)
+                if inter and (sim := inter / (len_a + old_len - inter)) >= t and (sim > best_sim or (sim == best_sim and idx < best_idx)):
+                    best_sim, best_idx, best_source = sim, idx, old_src
             if best_source is None:
                 continue
-
             if owner_toks is None:
-                owner_toks = get_owner_tokens_for_note(note)
-
-            coverage = (
-                len(claim_toks & owner_toks) / len(claim_toks)
-                if claim_toks and owner_toks
-                else 0.0
-            )
-            if coverage >= owner_coverage_threshold:
+                owner_toks = owner_tokens(note)
+            if owner_toks and (len(claim_toks & owner_toks) / len_a) >= owner_coverage_threshold:
                 continue
-
             snippet = claim_text if len(claim_text) <= 120 else claim_text[:117] + "..."
-            hit_key = (best_source, snippet)
-            if hit_key in seen_hit_keys:
-                continue
-            seen_hit_keys.add(hit_key)
-            hits.append((rel, best_source, round(best_sim, 3), snippet))
-
+            if (best_source, snippet) not in seen_hits:
+                seen_hits.add((best_source, snippet))
+                hits.append((rel, best_source, round(best_sim, 3), snippet))
     return hits
 
 
 def detect_transient_status_lines(note_type: str, body: str) -> List[Tuple[int, str]]:
-    """检测笔记正文中单行同时命中 >= 2 项瞬态进度特征的噪声行。
-
-    military-rule / decision 类型直接豁免返回 []。
-    """
-    if (note_type or "").strip().lower() in TRANSIENT_EXEMPT_TYPES:
+    """检测正文中单行同时命中 >= 2 项瞬态进度特征的噪声行（military-rule/decision 豁免）。"""
+    if (note_type or "").strip().lower() in TRANSIENT_EXEMPT_TYPES or not body or not _TRANSIENT_NON_HEX_RE.search(body):
         return []
-
     hits: List[Tuple[int, str]] = []
     for line_no, raw_line in _iter_non_fence_lines(body):
         s = raw_line.strip()
-        if not s:
+        if not s or not _TRANSIENT_NON_HEX_RE.search(s):
             continue
-        matched_kinds = 0
+        matched = 0
         for _kind, pat in TRANSIENT_PATTERNS:
             if pat.search(s):
-                matched_kinds += 1
-                if matched_kinds >= 2:
-                    snippet = s if len(s) <= 120 else s[:117] + "..."
-                    hits.append((line_no, snippet))
+                matched += 1
+                if matched >= 2:
+                    hits.append((line_no, s if len(s) <= 120 else s[:117] + "..."))
                     break
     return hits
 
@@ -1753,193 +1025,93 @@ def detect_transient_status_lines(note_type: str, body: str) -> List[Tuple[int, 
 # CLI
 # ---------------------------------------------------------------------------
 
-def _default_kb_dir() -> Path:
-    from dream_config import resolve_kb_dir  # 与其余工具同一回退顺序（含旧版 Alma 路径）
-
-    return resolve_kb_dir()
-
-
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="知识库治理闸门（快照 / 差异熔断 / 回滚 / 误杀打捞）。"
-    )
-    parser.add_argument(
-        "--kb-dir",
-        default=None,
-        help="知识库根目录（默认读取 $KB_DIR 或 ~/knowledge）",
-    )
+    parser = argparse.ArgumentParser(description="知识库治理闸门（快照 / 差异熔断 / 回滚 / 误杀打捞）。")
+    parser.add_argument("--kb-dir", default=None, help="知识库根目录（默认读取 $KB_DIR 或 ~/knowledge）")
     sub = parser.add_subparsers(dest="cmd", required=True)
-
     p_snap = sub.add_parser("snapshot", help="保存当前知识库完整快照与 manifest")
-    p_snap.add_argument("--kb-dir", default=argparse.SUPPRESS)
-    p_snap.add_argument("--run-id", required=True, help="运行 ID")
-
+    p_snap.add_argument("--run-id", required=True)
     p_diff = sub.add_parser("check-diff", help="对比当前知识库与指定快照并执行治理规则")
-    p_diff.add_argument("--kb-dir", default=argparse.SUPPRESS)
-    p_diff.add_argument("--run-id", required=True, help="运行 ID")
-    p_diff.add_argument(
-        "--max-shrink-ratio",
-        type=float,
-        default=0.25,
-        help="允许的最大正文净缩减比例（默认 0.25）",
-    )
-    p_diff.add_argument(
-        "--apply-salvage",
-        action="store_true",
-        help="将移除的决策/规则信号行写入 .dream/salvage.json",
-    )
-    p_diff.add_argument(
-        "--allow-locked",
-        action="store_true",
-        help="显式豁免 Rule 1（锁定/军规保护）",
-    )
-    p_diff.add_argument(
-        "--allow-shrink",
-        action="store_true",
-        help="显式豁免 Rule 2（25%% 缩减/删除熔断）",
-    )
-
+    p_diff.add_argument("--run-id", required=True)
+    p_diff.add_argument("--max-shrink-ratio", type=float, default=0.25)
+    for flag in ("--apply-salvage", "--allow-locked", "--allow-shrink"):
+        p_diff.add_argument(flag, action="store_true")
     p_undo = sub.add_parser("undo", help="回滚到指定（或最新未回滚）快照")
-    p_undo.add_argument("--kb-dir", default=argparse.SUPPRESS)
-    p_undo.add_argument(
-        "run_id_pos",
-        nargs="?",
-        default=None,
-        metavar="run_id",
-        help="指定回滚的 run_id（位置参数，等价于 --run-id；默认最新未 undone）",
-    )
-    p_undo.add_argument(
-        "--run-id",
-        dest="run_id_opt",
-        default=None,
-        help="指定回滚的 run_id（默认最新未 undone）",
-    )
-    p_undo.add_argument(
-        "--force",
-        action="store_true",
-        help="忽略人工修改冲突或已 undone 状态强制覆盖",
-    )
-
+    p_undo.add_argument("run_id_pos", nargs="?", default=None, metavar="run_id")
+    p_undo.add_argument("--run-id", dest="run_id_opt", default=None)
+    p_undo.add_argument("--force", action="store_true")
     p_hist = sub.add_parser("history", help="查看最近运行历史")
-    p_hist.add_argument("--kb-dir", default=argparse.SUPPRESS)
-    p_hist.add_argument("--limit", type=int, default=20, help="最多显示条数（默认 20）")
-
+    p_hist.add_argument("--limit", type=int, default=20)
     p_salv = sub.add_parser("salvage", help="管理误杀打捞条目（list / dismiss / restore）")
-    p_salv.add_argument("--kb-dir", default=argparse.SUPPRESS)
-    p_salv.add_argument(
-        "action",
-        nargs="?",
-        default="list",
-        choices=("list", "dismiss", "restore"),
-        help="动作：list（默认）/ dismiss / restore",
-    )
-    p_salv.add_argument("target_hash", nargs="?", default=None, help="条目 hash 或唯一前缀")
-
-    p_stale = sub.add_parser(
-        "stale-active",
-        help="列出被外力中断的运行留下的未回滚快照 run_id（每行一个，供 always_on 自动收尾）",
-    )
-    p_stale.add_argument("--kb-dir", default=argparse.SUPPRESS)
-
+    p_salv.add_argument("action", nargs="?", default="list", choices=("list", "dismiss", "restore"))
+    p_salv.add_argument("target_hash", nargs="?", default=None)
+    p_stale = sub.add_parser("stale-active", help="列出被外力中断的运行留下的未回滚快照 run_id")
+    for sp in (p_snap, p_diff, p_undo, p_hist, p_salv, p_stale):
+        sp.add_argument("--kb-dir", default=argparse.SUPPRESS)
     return parser
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = _build_parser()
-    args = parser.parse_args(argv)
-    kb_dir = Path(args.kb_dir).expanduser().resolve() if args.kb_dir else _default_kb_dir().resolve()
+    from dream_config import resolve_kb_dir
 
+    args = _build_parser().parse_args(argv)
+    kb_dir = Path(args.kb_dir).expanduser().resolve() if args.kb_dir else resolve_kb_dir().resolve()
     try:
         if args.cmd == "stale-active":
             for rid in find_stale_active_runs(kb_dir):
                 print(rid)
             return 0
-
         if args.cmd == "snapshot":
-            manifest = run_snapshot(kb_dir, args.run_id)
-            print(f"snapshot: run_id={manifest['run_id']} files={manifest['file_count']}")
+            m = run_snapshot(kb_dir, args.run_id)
+            print(f"snapshot: run_id={m['run_id']} files={m['file_count']}")
             return 0
-
         if args.cmd == "check-diff":
             res = run_check_diff(
-                kb_dir,
-                run_id=args.run_id,
-                max_shrink_ratio=args.max_shrink_ratio,
-                apply_salvage=bool(args.apply_salvage),
-                allow_locked=bool(args.allow_locked),
-                allow_shrink=bool(args.allow_shrink),
+                kb_dir, args.run_id, max_shrink_ratio=args.max_shrink_ratio,
+                apply_salvage=bool(args.apply_salvage), allow_locked=bool(args.allow_locked), allow_shrink=bool(args.allow_shrink),
             )
             print(
-                f"check-diff: run_id={res['run_id']} "
-                f"added={len(res['added'])} modified={len(res['modified'])} "
-                f"deleted={len(res['deleted'])} violations={len(res['violations'])} "
-                f"salvaged={res['salvaged_count']}"
+                f"check-diff: run_id={res['run_id']} added={len(res['added'])} modified={len(res['modified'])} "
+                f"deleted={len(res['deleted'])} violations={len(res['violations'])} salvaged={res['salvaged_count']}"
             )
-            if res["violations"]:
-                for v in res["violations"]:
-                    print(f"  [VIOLATION] {v}")
-                return 1
-            return 0
-
+            for v in res["violations"]:
+                print(f"  [VIOLATION] {v}")
+            return 1 if res["violations"] else 0
         if args.cmd == "undo":
-            if (
-                args.run_id_pos is not None
-                and args.run_id_opt is not None
-                and args.run_id_pos != args.run_id_opt
-            ):
-                print(
-                    f"错误: undo 的位置参数 run_id ({args.run_id_pos!r}) "
-                    f"与 --run-id ({args.run_id_opt!r}) 不一致",
-                    file=sys.stderr,
-                )
+            if args.run_id_pos is not None and args.run_id_opt is not None and args.run_id_pos != args.run_id_opt:
+                print(f"错误: undo 的位置参数 run_id ({args.run_id_pos!r}) 与 --run-id ({args.run_id_opt!r}) 不一致", file=sys.stderr)
                 return 2
-            target_run_id = args.run_id_opt if args.run_id_opt is not None else args.run_id_pos
-            res = run_undo(kb_dir, run_id=target_run_id, force=bool(args.force))
+            res = run_undo(kb_dir, run_id=args.run_id_opt if args.run_id_opt is not None else args.run_id_pos, force=bool(args.force))
             if not res["ok"]:
                 print(f"undo: run_id={res['run_id']} aborted ({len(res['conflicts'])} conflict(s))")
                 for c in res["conflicts"]:
                     print(f"  [CONFLICT] {c}")
                 return 1
-            print(
-                f"undo: run_id={res['run_id']} restored={res['restored']} deleted={res['deleted']}"
-            )
+            print(f"undo: run_id={res['run_id']} restored={res['restored']} deleted={res['deleted']}")
             return 0
-
         if args.cmd == "history":
             print(format_history(kb_dir, limit=args.limit))
             return 0
-
         if args.cmd == "salvage":
             if args.action == "list":
                 items = run_salvage_list(kb_dir)
-                if not items:
-                    print("salvage: 0 candidate(s)")
-                    return 0
                 print(f"salvage: {len(items)} candidate(s)")
                 for it in items:
                     print(f"  {it['hash'][:12]}  {it['rel']}  {it['line']}")
                 return 0
-
             if not args.target_hash:
                 print(f"错误: salvage {args.action} 需要提供 hash 前缀", file=sys.stderr)
                 return 2
-
             if args.action == "dismiss":
-                entry = run_salvage_dismiss(kb_dir, args.target_hash)
-                print(f"salvage dismissed: {entry['hash'][:12]} ({entry['rel']})")
-                return 0
-
-            if args.action == "restore":
-                entry = run_salvage_restore(kb_dir, args.target_hash)
-                print(
-                    f"salvage restored: {entry['hash'][:12]} -> {entry['restored_to']}"
-                )
-                return 0
-
+                e = run_salvage_dismiss(kb_dir, args.target_hash)
+                print(f"salvage dismissed: {e['hash'][:12]} ({e['rel']})")
+            else:
+                e = run_salvage_restore(kb_dir, args.target_hash)
+                print(f"salvage restored: {e['hash'][:12]} -> {e['restored_to']}")
+            return 0
     except (FileNotFoundError, KeyError, ValueError, RuntimeError) as exc:
         print(f"错误: {exc}", file=sys.stderr)
         return 1
-
     return 2
 
 

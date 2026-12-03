@@ -156,6 +156,7 @@ class DreamBrainMCPUnitTestCase(unittest.TestCase):
         self.server = dream_brain_mcp.DreamBrainMCPServer(self.kb)
 
     def tearDown(self) -> None:
+        self.server.close()
         self.tmp.cleanup()
 
     def test_protocol_handshake_ping_tools_list_and_errors(self) -> None:
@@ -998,6 +999,118 @@ Trailing paragraph, no proposal.
         self.assertIn("sim_open=", text)
         after = sorted((p, p.stat().st_mtime_ns) for p in self.kb.rglob("*") if p.is_file())
         self.assertEqual(before, after)
+
+    # ------------------------------------------------------------------
+    # Phase 5 Regressions: C2, M6, Warm Cache Invalidation
+    # ------------------------------------------------------------------
+
+    def test_c2_rejects_case_variant_dream_and_hidden_dirs_and_files(self) -> None:
+        (self.kb / ".dream" / "history").mkdir(parents=True, exist_ok=True)
+        (self.kb / ".dream" / "history" / "x.md").write_text("SECRET_HISTORY_CONTENT\n", encoding="utf-8")
+        (self.kb / ".hidden").mkdir(parents=True, exist_ok=True)
+        (self.kb / ".hidden" / "leak.md").write_text("SECRET_HIDDEN_DIR_CONTENT\n", encoding="utf-8")
+        (self.kb / "projects" / "chat-app" / ".secret.md").write_text("SECRET_DOT_LEAF_CONTENT\n", encoding="utf-8")
+        link_hidden = self.kb / "lessons" / "link-to-hidden.md"
+        link_hidden.symlink_to(self.kb / ".hidden" / "leak.md")
+
+        for idx, bad in enumerate((
+            ".DREAM/history/x.md",
+            ".Dream/hidden.md",
+            ".hidden/leak.md",
+            "projects/chat-app/.secret.md",
+            "lessons/link-to-hidden.md",
+            "link-to-hidden",
+        ), start=400):
+            resp = self.server.handle_message({
+                "jsonrpc": "2.0", "id": idx, "method": "tools/call",
+                "params": {"name": "brain_read", "arguments": {"slug": bad}},
+            })
+            self.assertTrue(resp["result"]["isError"], f"Expected C2 block for {bad!r}, got {resp}")
+            txt = resp["result"]["content"][0]["text"]
+            self.assertNotIn("SECRET_HISTORY_CONTENT", txt)
+            self.assertNotIn("SECRET_HIDDEN_DIR_CONTENT", txt)
+            self.assertNotIn("SECRET_DOT_LEAF_CONTENT", txt)
+
+    def test_m6_archived_military_rule_not_binding_boundary_match_and_symlink_blocked(self) -> None:
+        # 1. Archived & superseded military-rule notes must NOT be elevated to trust: binding-rule
+        (self.kb / "lessons" / "archived-military-rule.md").write_text(
+            "---\nname: archived-military-rule\ndescription: Archived old rule\n"
+            "metadata:\n  type: military-rule\n  status: archived\n  valid_from: 2026-01-01\n---\nOld rule.\n",
+            encoding="utf-8",
+        )
+        (self.kb / "lessons" / "superseded-military-rule.md").write_text(
+            "---\nname: superseded-military-rule\ndescription: Superseded old rule\n"
+            "metadata:\n  type: military-rule\n  status: superseded\n  valid_from: 2026-01-01\n---\nOld rule.\n",
+            encoding="utf-8",
+        )
+        dream_brain.build_brain_graph(self.kb)
+        for idx, slug in enumerate(("archived-military-rule", "superseded-military-rule"), start=420):
+            r = self.server.handle_message({
+                "jsonrpc": "2.0", "id": idx, "method": "tools/call",
+                "params": {"name": "brain_read", "arguments": {"slug": slug}},
+            })
+            self.assertFalse(r["result"]["isError"])
+            header = r["result"]["content"][0]["text"].splitlines()[0]
+            self.assertIn("trust: historical-reference", header)
+            self.assertNotIn("trust: binding-rule", header)
+
+        # 2. Substring false positives blocked: projects/app must NOT match /Users/alice/happy,
+        #    projects/ai must NOT match /Users/alice/maintenance
+        (self.kb / "projects" / "app").mkdir(parents=True, exist_ok=True)
+        (self.kb / "projects" / "ai").mkdir(parents=True, exist_ok=True)
+        for idx, cwd in enumerate(("/Users/alice/happy", "/Users/alice/maintenance"), start=430):
+            b = self._parse_brief(self._call_brief(idx, {"cwd": cwd}))
+            self.assertFalse(b["matched"], f"Substring false match for {cwd}: {b}")
+            self.assertEqual(b["project"], "通用")
+            self.assertEqual(b["branch"], "lessons")
+
+        # 3. Symlink escape inside projects/chat-app/ must be blocked from _iter_project_md_files & brain_brief
+        outside_md = Path(self.tmp.name) / "outside-brief-secret.md"
+        outside_md.write_text("# Outside Secret\n", encoding="utf-8")
+        (self.kb / "projects" / "chat-app" / "escape-brief.md").symlink_to(outside_md)
+        b_chat = self._parse_brief(self._call_brief(440, {"cwd": "/Users/alice/chat-app", "limit": 10}))
+        must_slugs = [m["slug"] for m in b_chat["must_read"]]
+        recent_paths = [c["path"] for c in b_chat["recent_changes"]]
+        self.assertNotIn("escape-brief", must_slugs)
+        self.assertFalse(any("escape-brief" in p for p in recent_paths))
+
+    def test_warm_cache_reuses_conn_and_invalidates_on_db_rebuild(self) -> None:
+        dream_brain.build_brain_graph(self.kb)
+        # 1. Warm calls reuse the same RO SQLite connection & cached lite graph
+        r1 = self.server.handle_message({
+            "jsonrpc": "2.0", "id": 500, "method": "tools/call",
+            "params": {"name": "brain_stats", "arguments": {}},
+        })
+        self.assertFalse(r1["result"]["isError"])
+        conn1 = self.server._ro_conn
+        graph1 = self.server._cached_graph
+        self.assertIsNotNone(conn1)
+        self.assertIsNotNone(graph1)
+
+        r2 = self.server.handle_message({
+            "jsonrpc": "2.0", "id": 501, "method": "tools/call",
+            "params": {"name": "brain_recall", "arguments": {"query": "mesh child AP wireless backhaul disconnect"}},
+        })
+        self.assertFalse(r2["result"]["isError"])
+        self.assertIs(self.server._ro_conn, conn1)
+        self.assertIs(self.server._cached_graph, graph1)
+
+        # 2. Add a brand-new note and rebuild brain.db -> cache invalidates automatically!
+        (self.kb / "lessons" / "zephyr-cache-invalidation.md").write_text(
+            "---\nname: zephyr-cache-invalidation\ndescription: Unique zephyr cache invalidation sentinel note\n"
+            "metadata:\n  type: baseline\n  source_document: s9.txt\n  source_quote: zephyr\n"
+            "  valid_from: 2026-12-03\n  confidence: high\n---\nZephyr cache invalidation verified.\n",
+            encoding="utf-8",
+        )
+        dream_brain.build_brain_graph(self.kb)
+        r3 = self.server.handle_message({
+            "jsonrpc": "2.0", "id": 502, "method": "tools/call",
+            "params": {"name": "brain_recall", "arguments": {"query": "zephyr cache invalidation sentinel"}},
+        })
+        self.assertFalse(r3["result"]["isError"])
+        self.assertIn("[[zephyr-cache-invalidation]]", r3["result"]["content"][0]["text"])
+        self.assertIsNot(self.server._ro_conn, conn1)
+        self.server.close()
 
 
 class DreamBrainMCPSubprocessE2ETestCase(unittest.TestCase):

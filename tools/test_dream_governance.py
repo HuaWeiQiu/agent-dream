@@ -1167,6 +1167,188 @@ class DreamGovernanceTestCase(unittest.TestCase):
         )
         self.assertIn("REAL_OWNER_RULE_IN_TURN_1", gov.extract_owner_typed_text(preamble_paste))
 
+    # ------------------------------------------------------------------
+    # 9. Wave-1 回归测试：C3 / H1 / H2 / M11 / CAS blob + 旧版快照兼容
+    # ------------------------------------------------------------------
+    def test_c3_completed_manual_run_not_flagged_as_stale_active(self):
+        self.write_rel("projects/demo-app/note-a.md", _make_note("note-a", "原始内容 A。" * 6))
+        status_path = self.kb / ".dream" / "last-auto-run.json"
+        status_path.parent.mkdir(parents=True, exist_ok=True)
+        status_path.write_text(
+            json.dumps({"timestamp": "2026-01-01T00:00:00+00:00", "status": "success"}),
+            encoding="utf-8",
+        )
+
+        # 1) 手工 snapshot 刚创建时 state=in_progress -> stale-active 会识别
+        self.assertEqual(self.run_cli("snapshot", "--run-id", "manual-ok")[0], 0)
+        idx = json.loads(gov._history_index_path(self.kb).read_text(encoding="utf-8"))
+        self.assertEqual(idx["runs"][-1]["state"], "in_progress")
+        self.assertIsInstance(idx["runs"][-1]["owner_pid"], int)
+        self.assertEqual(gov.find_stale_active_runs(self.kb), ["manual-ok"])
+
+        # 2) 手工 check-diff 通过后 state=committed -> 即使晚于 last-auto-run.json 也不得判为 stale
+        self.write_rel("projects/demo-app/note-a.md", _make_note("note-a", "手工更新后的正文内容 A。" * 6))
+        self.assertEqual(self.run_cli("check-diff", "--run-id", "manual-ok")[0], 0)
+        idx2 = json.loads(gov._history_index_path(self.kb).read_text(encoding="utf-8"))
+        self.assertEqual(idx2["runs"][-1]["state"], "committed")
+        self.assertEqual(gov.find_stale_active_runs(self.kb), [])
+
+        # 3) check-diff 违规（未提交）仍停留在 in_progress -> 应被识别为 stale
+        self.write_rel("lessons/rule.md", _make_note("rule", "军规保护正文内容。" * 5, note_type="military-rule"))
+        self.assertEqual(self.run_cli("snapshot", "--run-id", "failed-run")[0], 0)
+        (self.kb / "lessons" / "rule.md").unlink()
+        self.assertEqual(self.run_cli("check-diff", "--run-id", "failed-run")[0], 1)
+        self.assertEqual(gov.find_stale_active_runs(self.kb), ["failed-run"])
+
+        # 4) 兼容旧版 index.json（无 state 字段但已有 checked_at 且无 violations）-> 不误报 stale
+        gov._atomic_write_json(
+            gov._history_index_path(self.kb),
+            {
+                "version": 1,
+                "runs": [
+                    {
+                        "run_id": "manual-ok",
+                        "created_at": "2026-06-01T00:00:00+00:00",
+                        "undone": False,
+                        "checked_at": "2026-06-01T00:01:00+00:00",
+                        "violations": [],
+                    }
+                ],
+            },
+        )
+        self.assertEqual(gov.find_stale_active_runs(self.kb), [])
+
+    def test_h1_nested_tool_result_stripped_without_leaking_outer_text(self):
+        tr = (
+            "[claude-1] user [trust=owner]\n"
+            "检查嵌套工具输出：\n"
+            "<tool_result>\n"
+            "outer before <tool_result>inner</tool_result> LEAKED_OUTER_TOOL_RESULT\n"
+            "</tool_result>\n"
+            "REAL_OWNER_AFTER_NESTED_TOOL\n"
+            "<tool_result>\n"
+            "mixed <command-stdout>cmd</command-stdout> LEAKED_MIXED_TOOL_BLOCK\n"
+            "</tool_result>\n"
+            "REAL_OWNER_AFTER_MIXED_TOOL\n"
+        )
+        owner = gov.extract_owner_typed_text(tr)
+        self.assertNotIn("LEAKED_OUTER_TOOL_RESULT", owner)
+        self.assertNotIn("LEAKED_MIXED_TOOL_BLOCK", owner)
+        self.assertIn("REAL_OWNER_AFTER_NESTED_TOOL", owner)
+        self.assertIn("REAL_OWNER_AFTER_MIXED_TOOL", owner)
+
+    def test_h2_rule1_blocks_lock_downgrade_and_short_19_to_10_shrink(self):
+        # 1) 剥离 type: military-rule（正文不变）-> Rule 1 必须拦截；--allow-locked 放行
+        body = "军规：严禁跳过发布前健康检查与回滚演练。" * 3
+        self.write_rel("lessons/m-rule.md", _make_note("m-rule", body, note_type="military-rule"))
+        self.assertEqual(self.run_cli("snapshot", "--run-id", "run-h2-downgrade")[0], 0)
+        self.write_rel("lessons/m-rule.md", _make_note("m-rule", body, note_type="lesson"))
+        rc, out, _ = self.run_cli("check-diff", "--run-id", "run-h2-downgrade")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("Rule 1 / locked", out)
+        self.assertIn("禁止降级或解除锁定", out)
+        self.assertEqual(self.run_cli("check-diff", "--run-id", "run-h2-downgrade", "--allow-locked")[0], 0)
+
+        # 2) 剥离 locked: true -> Rule 1 必须拦截
+        self.write_rel(
+            "projects/demo-app/explicit-lock.md",
+            _make_note("explicit-lock", body, note_type="decision", extra_fm="locked: true"),
+        )
+        self.assertEqual(self.run_cli("snapshot", "--run-id", "run-h2-unlock")[0], 0)
+        self.write_rel(
+            "projects/demo-app/explicit-lock.md",
+            _make_note("explicit-lock", body, note_type="decision"),
+        )
+        rc_u, out_u, _ = self.run_cli("check-diff", "--run-id", "run-h2-unlock")
+        self.assertEqual(rc_u, 1, out_u)
+        self.assertIn("Rule 1 / locked", out_u)
+
+        # 3) 19 字符短锁定笔记缩减到 10 字符（47% > 25%）-> Rule 1 必须拦截
+        short19 = "一二三四五六七八九十一二三四五六七八九"
+        short10 = "一二三四五六七八九十"
+        self.assertEqual(gov._count_body_chars(short19), 19)
+        self.assertEqual(gov._count_body_chars(short10), 10)
+        self.write_rel("lessons/s19.md", _make_note("s19", short19, note_type="military-rule"))
+        self.assertEqual(self.run_cli("snapshot", "--run-id", "run-h2-19")[0], 0)
+        self.write_rel("lessons/s19.md", _make_note("s19", short10, note_type="military-rule"))
+        rc_19, out_19, _ = self.run_cli("check-diff", "--run-id", "run-h2-19")
+        self.assertEqual(rc_19, 1, out_19)
+        self.assertIn("Rule 1 / locked", out_19)
+
+    def test_m11_gzip_transcript_owner_override_in_zombie_check(self):
+        import gzip
+
+        tdir = self.kb / ".dream" / "transcripts"
+        claim = "旧架构必须禁用增量缓存策略，因为弱网重连会触发队列乱序与重复消费。"
+        with gzip.open(tdir / "2026-12-01-owner.txt.gz", "wt", encoding="utf-8") as fh:
+            fh.write(f"[demo-1] user [trust=owner]\n我决定恢复：{claim}\n")
+        with gzip.open(tdir / "2026-12-01-pasted.txt.gz", "wt", encoding="utf-8") as fh:
+            fh.write(f"[demo-1] user [trust=owner]\n<pasted_content>\n{claim}\n</pasted_content>\n")
+
+        old_note = {"rel": "projects/demo-app/old.md", "body": f"- {claim}\n", "fields": {"name": "old", "status": "superseded"}, "meta": {}}
+        ok_note = {"rel": "projects/demo-app/ok.md", "body": f"- {claim}\n", "fields": {"name": "ok"}, "meta": {"source-document": "2026-12-01-owner.txt.gz"}}
+        bad_note = {"rel": "projects/demo-app/bad.md", "body": f"- {claim}\n", "fields": {"name": "bad"}, "meta": {"source-document": "2026-12-01-pasted.txt.gz"}}
+
+        hits = gov.find_zombie_readd_hits([ok_note, bad_note], [old_note], tdir)
+        self.assertEqual([h[0] for h in hits], ["projects/demo-app/bad.md"])
+
+    def test_cas_blob_snapshot_dedup_and_legacy_undo_compatibility(self):
+        orig = _make_note("cas-note", "CAS 去重快照测试正文内容。" * 5)
+        self.write_rel("projects/demo-app/cas-note.md", orig)
+
+        # 1) 两次 CAS 快照复用同一 blob，且不生成 runs/<id>/files 冗余拷贝
+        self.assertEqual(self.run_cli("snapshot", "--run-id", "cas-1")[0], 0)
+        self.assertEqual(self.run_cli("snapshot", "--run-id", "cas-2")[0], 0)
+        blobs = list((self.kb / ".dream" / "history" / "blobs").iterdir())
+        self.assertEqual(len(blobs), 2)  # _index.md + cas-note.md
+        self.assertFalse((self.kb / ".dream" / "history" / "runs" / "cas-1" / "files").exists())
+        m2 = json.loads((self.kb / ".dream" / "history" / "runs" / "cas-2" / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(m2["storage"], "cas")
+
+        # 修改后 check-diff + undo 完整恢复
+        self.write_rel("projects/demo-app/cas-note.md", _make_note("cas-note", "修改后的正文内容。" * 6))
+        self.assertEqual(self.run_cli("check-diff", "--run-id", "cas-2")[0], 0)
+        rc_u, out_u, _ = self.run_cli("undo", "--run-id", "cas-2")
+        self.assertEqual(rc_u, 0, out_u)
+        self.assertEqual((self.kb / "projects" / "demo-app" / "cas-note.md").read_text(encoding="utf-8"), orig)
+
+        # 2) 构造旧版 runs/<id>/files/<rel> 快照（无 blobs/ 对应文件）-> check-diff 与 undo 必须 100% 兼容
+        legacy_orig = _make_note("legacy-note", "- 禁止删除旧版快照兼容路径。\n" + "旧版快照原始内容。" * 4)
+        self.write_rel("projects/demo-app/legacy-note.md", legacy_orig)
+        legacy_dir = self.kb / ".dream" / "history" / "runs" / "legacy-1"
+        legacy_file = legacy_dir / "files" / "projects" / "demo-app" / "legacy-note.md"
+        legacy_file.parent.mkdir(parents=True, exist_ok=True)
+        legacy_file.write_text(legacy_orig, encoding="utf-8")
+        legacy_sha = gov._sha256_bytes(legacy_orig.encode("utf-8"))
+        (legacy_dir / "manifest.json").write_text(
+            json.dumps({
+                "version": 1,
+                "run_id": "legacy-1",
+                "created_at": "2026-06-01T00:00:00+00:00",
+                "file_count": 1,
+                "files": {
+                    "projects/demo-app/legacy-note.md": {
+                        "sha256": legacy_sha,
+                        "size": len(legacy_orig.encode("utf-8")),
+                        "type": "lesson",
+                        "locked": False,
+                        "is_stub": False,
+                        "body_chars": gov._count_body_chars(gov.split_frontmatter(legacy_orig)[1]),
+                        "snapshot_rel": "files/projects/demo-app/legacy-note.md",
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        # 修改文件，跑 check-diff --apply-salvage + undo
+        self.write_rel("projects/demo-app/legacy-note.md", _make_note("legacy-note", "旧版快照修改后的正文内容。" * 4))
+        rc_ld, out_ld, _ = self.run_cli("check-diff", "--run-id", "legacy-1", "--apply-salvage")
+        self.assertEqual(rc_ld, 0, out_ld)
+        self.assertIn("salvaged=1", out_ld)
+        rc_lu, out_lu, _ = self.run_cli("undo", "--run-id", "legacy-1")
+        self.assertEqual(rc_lu, 0, out_lu)
+        self.assertEqual((self.kb / "projects" / "demo-app" / "legacy-note.md").read_text(encoding="utf-8"), legacy_orig)
+
 
 if __name__ == "__main__":
     unittest.main()

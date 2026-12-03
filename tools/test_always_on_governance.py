@@ -8,12 +8,15 @@ placed in front of PATH so real LLMs and host user data are never touched.
 
 from __future__ import annotations
 
+import contextlib
 import datetime
+import io
 import json
 import os
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import textwrap
 import time
@@ -21,6 +24,9 @@ import unittest
 from pathlib import Path
 
 TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+import dream_run  # noqa: E402
 REPO_DIR = TOOLS_DIR.parent
 ALWAYS_ON_SH = TOOLS_DIR / "dream_always_on.sh"
 DREAM_GATE_SH = TOOLS_DIR / "dream_gate.sh"
@@ -142,16 +148,43 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
         )
 
     def _install_mock_claude(self, mode: str) -> None:
-        """Install a mock claude CLI in self.mock_bin.
-
-        Modes:
-          - 'fail': log invocation and exit 1
-          - 'ok': log invocation and exit 0 without destructive edits
-          - 'shrink_rules': Analyzer exits 0; Organizer overwrites rules.md
-            deleting the military-rule section and shrinking >70%
-          - 'validation_fail': Analyzer exits 0; Organizer overwrites rules.md
-            removing military-rule content and introducing a broken wikilink
-        """
+        """Install a mock claude CLI in self.mock_bin (fast /bin/sh for ok/fail/probe_fail_model)."""
+        if mode in ("ok", "fail", "probe_fail_model"):
+            sh_script = textwrap.dedent(
+                f"""\
+                #!/bin/sh
+                prompt=$(cat)
+                log_file={str(self.call_log)!r}
+                case "$prompt" in
+                  *AGENT_DREAM_PREFLIGHT_PROBE*)
+                    model=""
+                    while [ $# -gt 0 ]; do
+                      if [ "$1" = "--model" ] && [ $# -ge 2 ]; then model="$2"; shift 2; continue; fi
+                      shift
+                    done
+                    printf 'probe:%s\\n' "${{model:-<default>}}" >> "$log_file"
+                    if [ {mode!r} = "probe_fail_model" ] && [ -n "$model" ] && [ "$model" = "${{PROBE_FAIL_MODEL:-}}" ]; then
+                      printf 'mock claude simulated 503 for %s\\n' "$model" >&2
+                      exit 1
+                    fi
+                    printf 'OK\\n'
+                    exit 0
+                    ;;
+                esac
+                case "$prompt" in
+                  *现在开始整理共享记忆目录*) role="organizer" ;;
+                  *) role="analyzer" ;;
+                esac
+                printf '%s\\n' "$role" >> "$log_file"
+                if [ {mode!r} = "fail" ]; then
+                  printf 'mock claude simulated failure\\n' >&2
+                  exit 1
+                fi
+                exit 0
+                """
+            )
+            make_executable(self.mock_bin / "claude", sh_script)
+            return
         script = textwrap.dedent(
             f"""\
             #!/usr/bin/env python3
@@ -231,15 +264,23 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
         args: list[str] | None = None,
         extra_env: dict | None = None,
         script: Path = ALWAYS_ON_SH,
+        via_shell: bool = False,
     ) -> subprocess.CompletedProcess:
-        cmd = ["/bin/bash", str(script), *(args or [])]
-        return subprocess.run(
-            cmd,
-            env=self._base_env(extra_env),
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        env = self._base_env(extra_env)
+        if via_shell or script != ALWAYS_ON_SH:
+            cmd = ["/bin/bash", str(script), *(args or [])]
+            return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=30)
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        saved = dict(os.environ)
+        os.environ.clear()
+        os.environ.update(env)
+        try:
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                rc = dream_run.main(list(args or []))
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+        return subprocess.CompletedProcess(["dream_run.py", *(args or [])], rc, out_buf.getvalue(), err_buf.getvalue())
 
     def _read_status(self) -> dict:
         status_path = self.kb_dir / ".dream" / "last-auto-run.json"
@@ -433,7 +474,7 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
         fake_tools = fake_repo / "tools"
         fake_tools.mkdir(parents=True)
         os.symlink(REPO_DIR / "prompts", fake_repo / "prompts")
-        for fname in ("validate.py", "export_sessions.py", "dream_config.py", "dream_sim.py", "dream_yaml.py", "dream_env.sh", "dream_ledger.py", "dream_run.py", "dream_http_chat.py"):
+        for fname in ("validate.py", "export_sessions.py", "dream_io.py", "dream_config.py", "dream_sim.py", "dream_yaml.py", "dream_env.sh", "dream_ledger.py", "dream_run.py", "dream_http_chat.py"):
             os.symlink(TOOLS_DIR / fname, fake_tools / fname)
         shutil.copy2(ALWAYS_ON_SH, fake_tools / "dream_always_on.sh")
         shutil.copy2(DREAM_GATE_SH, fake_tools / "dream_gate.sh")
@@ -588,7 +629,7 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
     )
     def test_real_governance_blocks_shrink_and_military_rule_deletion(self):
         self._install_mock_claude("shrink_rules")
-        r = self._run_always_on(extra_env={"MAX_CONSECUTIVE_FAILURES": "5"})
+        r = self._run_always_on(extra_env={"MAX_CONSECUTIVE_FAILURES": "5"}, via_shell=True)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
 
         # Must trigger Rule 1 military-rule lock violation
@@ -686,11 +727,11 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
         self.assertEqual(rv.returncode, 0, rv.stdout + rv.stderr)
 
     # ------------------------------------------------------------------
-    # 8. S1: ANALYZER_CONCURRENCY=2 with all pending files missing on disk
+    # 8. S1 + H9: ANALYZER_CONCURRENCY=2 with missing/invalid pending files prunes cleanly
     # ------------------------------------------------------------------
     def test_concurrent_analyzer_all_missing_pending_files_no_unbound_variable(self):
         self._install_mock_claude("ok")
-        missing_pending = ["2026-12-02-missing-1.txt", "2026-12-02-missing-2.txt"]
+        missing_pending = ["2026-12-02-missing-1.txt", "../escape.txt", "2026-12-02-missing-2.txt"]
         (self.kb_dir / ".dream" / "pending.json").write_text(
             json.dumps(missing_pending, indent=2) + "\n", encoding="utf-8"
         )
@@ -702,18 +743,18 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
             }
         )
         combined = r.stdout + r.stderr
-        self.assertNotEqual(r.returncode, 0, combined)
+        self.assertEqual(r.returncode, 0, combined)
         self.assertNotIn("unbound variable", combined.lower(), combined)
-        # model preflight ran (claude CLI present) but no analyzer/organizer call
-        # must happen when every pending file is missing on disk
+        # H9: pruned before burning preflight/analyzer tokens and without tripping breaker
+        self.assertEqual(self._probe_call_count(), 0)
         self.assertEqual(self._analyzer_org_call_count(), 0)
 
         st = self._read_status()
-        self.assertEqual(st["status"], "analyzer_failed")
-        self.assertEqual(st["consecutive_failures"], 1)
+        self.assertEqual(st["status"], "idle_empty_export")
+        self.assertEqual(st["consecutive_failures"], 0)
 
         pending_after = json.loads((self.kb_dir / ".dream" / "pending.json").read_text(encoding="utf-8"))
-        self.assertEqual(pending_after, missing_pending)
+        self.assertEqual(pending_after, [])
 
     # ------------------------------------------------------------------
     # Model preflight: a dead organizer model must abort BEFORE spending
@@ -831,7 +872,7 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
 
         srv = HTTPServer(("127.0.0.1", 0), H)
         port = srv.server_address[1]
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         t.start()
         try:
             self._install_mock_claude("ok")
@@ -885,7 +926,7 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
 
         srv = HTTPServer(("127.0.0.1", 0), H)
         port = srv.server_address[1]
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         t.start()
         try:
             self._install_mock_claude("ok")
@@ -968,7 +1009,7 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
 
         srv = HTTPServer(("127.0.0.1", 0), H)
         port = srv.server_address[1]
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         t.start()
         try:
             self._install_mock_claude("fail")  # 若误调 claude 会直接失败
@@ -1034,10 +1075,13 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
         rules_path = self.kb_dir / "projects" / "demo" / "rules.md"
         original_rules = rules_path.read_text(encoding="utf-8")
 
-        # 2) simulate an interrupted run: take a snapshot NEWER than status, then
-        #    mutate the KB like a half-finished analyzer would, without writing status
-        time.sleep(1.1)  # status/created_at have 1s resolution: cross a second boundary first
-        run_id = datetime.datetime.now().strftime("%Y-%m-%d-%H%M%S")
+        # 2) simulate an interrupted run: backdate last-auto-run.json by 5s instead of sleeping,
+        #    take a snapshot NEWER than status, then mutate the KB like a half-finished analyzer
+        status_path = self.kb_dir / ".dream" / "last-auto-run.json"
+        st_prev = json.loads(status_path.read_text(encoding="utf-8"))
+        st_prev["timestamp"] = (datetime.datetime.now().astimezone() - datetime.timedelta(seconds=5)).isoformat(timespec="seconds")
+        status_path.write_text(json.dumps(st_prev, indent=2) + "\n", encoding="utf-8")
+        run_id = datetime.datetime.now().strftime("%Y-%m-%d-%H%M%S") + "-interrupted"
         gov = REAL_GOVERNANCE_PY
         snap = subprocess.run(
             ["python3", str(gov), "--kb-dir", str(self.kb_dir), "snapshot", "--run-id", run_id],

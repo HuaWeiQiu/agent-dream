@@ -3,10 +3,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
+import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -82,7 +87,8 @@ class DreamRunHelpersTestCase(unittest.TestCase):
             self.assertTrue(orch.lock_owned)
             # 存活 PID 锁应被第二个实例跳过
             orch2 = dream_run.DreamOrchestrator(cfg=cfg)
-            self.assertFalse(orch2.acquire_lock())
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertFalse(orch2.acquire_lock())
             self.assertFalse(orch2.lock_owned)
             orch.release_lock()
             self.assertFalse(cfg.lock_dir.exists())
@@ -135,7 +141,8 @@ class DreamRunHelpersTestCase(unittest.TestCase):
 
             # 刚创建的空锁目录（尚未写 pid 文件）不得被误当僵尸锁抢占
             cfg.lock_dir.mkdir()
-            self.assertFalse(orch.acquire_lock())
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertFalse(orch.acquire_lock())
             self.assertTrue(cfg.lock_dir.is_dir())
             cfg.lock_dir.rmdir()
 
@@ -190,6 +197,159 @@ class DreamRunHelpersTestCase(unittest.TestCase):
                         os.environ.pop(k, None)
                     else:
                         os.environ[k] = v
+
+    def _make_cfg(self, kb: Path, extra: dict | None = None) -> dream_run.RunConfig:
+        keys = {"KB_DIR", *(extra or {}).keys()}
+        saved = {k: os.environ.get(k) for k in keys}
+        try:
+            os.environ["KB_DIR"] = str(kb)
+            for k, v in (extra or {}).items():
+                os.environ[k] = v
+            return dream_run.RunConfig.from_env()
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_h3_stage_timeout_kills_process_group_and_kimi_uses_stdin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = Path(tmp)
+            (kb / ".dream").mkdir()
+            cfg = self._make_cfg(kb, {"ANALYZER_TIMEOUT_SEC": "1", "ORGANIZER_TIMEOUT_SEC": "1"})
+            orch = dream_run.DreamOrchestrator(cfg=cfg)
+            orch.runner_analyzer = "kimi"
+            cmd, cwd, _env, stdin_text, tmo, err = orch._build_runner_cmd("analyzer", "m1", "1.0", "secret-prompt")
+            self.assertIsNone(err)
+            self.assertIsNotNone(cmd)
+            self.assertNotIn("-p", cmd or [])
+            self.assertNotIn("secret-prompt", cmd or [])
+            self.assertEqual(stdin_text, "secret-prompt")
+            self.assertEqual(tmo, 1.0)
+            self.assertEqual(cwd, kb)
+
+            # Streaming timeout kills hung child cleanly and returns rc=124
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                rc, _out, err_s = orch._run_proc(
+                    [sys.executable, "-c", "import time; time.sleep(10)"], timeout=0.25, stream_to_log=True
+                )
+            self.assertEqual(rc, 124)
+            self.assertIn("timed out", err_s)
+
+    def test_h4_same_project_hint_analyzers_are_serialized(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kb = root / "kb"
+            tr = kb / ".dream" / "transcripts"
+            tr.mkdir(parents=True)
+            (tr / "a1.txt").write_text("PROJECT_HINT: alpha\nbody 1\n", encoding="utf-8")
+            (tr / "a2.txt").write_text("PROJECT_HINT: alpha\nbody 2\n", encoding="utf-8")
+            (tr / "b1.txt").write_text("PROJECT_HINT: beta\nbody 3\n", encoding="utf-8")
+
+            events: list[tuple[str, str]] = []
+            active_alpha = {"n": 0, "max": 0}
+            import threading, time
+
+            lock = threading.Lock()
+            cfg = self._make_cfg(kb, {"ANALYZER_CONCURRENCY": "3"})
+            orch = dream_run.DreamOrchestrator(cfg=cfg)
+
+            def fake_run_llm(role, model, budget, prompt_text, *, job_idx=0, stream_to_log=True):
+                is_alpha = ("a1.txt" in prompt_text) or ("a2.txt" in prompt_text)
+                if is_alpha:
+                    with lock:
+                        active_alpha["n"] += 1
+                        active_alpha["max"] = max(active_alpha["max"], active_alpha["n"])
+                        events.append(("start", "alpha"))
+                time.sleep(0.08)
+                if is_alpha:
+                    with lock:
+                        active_alpha["n"] -= 1
+                        events.append(("end", "alpha"))
+                return 0, "ok\n"
+
+            orch.run_llm_prompt = fake_run_llm  # type: ignore[assignment]
+            with contextlib.redirect_stdout(io.StringIO()):
+                ok, fail = orch._stage_analyze(["a1.txt", "a2.txt", "b1.txt"])
+            self.assertEqual(ok, ["a1.txt", "a2.txt", "b1.txt"])
+            self.assertEqual(fail, [])
+            self.assertEqual(active_alpha["max"], 1, f"same PROJECT_HINT overlapped: {events}")
+
+    def test_h9_sanitize_pending_rejects_traversal_and_prunes_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = Path(tmp)
+            tr = kb / ".dream" / "transcripts"
+            tr.mkdir(parents=True)
+            (tr / "good.txt").write_text("ok\n", encoding="utf-8")
+            (kb / ".dream" / "outside.txt").write_text("secret\n", encoding="utf-8")
+            (kb / ".dream" / "pending.json").write_text(
+                json.dumps(["../outside.txt", "/etc/passwd", ".hidden.txt", "missing.txt", "good.txt", "good.txt"]),
+                encoding="utf-8",
+            )
+            cfg = self._make_cfg(kb)
+            orch = dream_run.DreamOrchestrator(cfg=cfg)
+            with contextlib.redirect_stdout(io.StringIO()):
+                kept = orch._sanitize_pending(prune_disk=True)
+            self.assertEqual(kept, ["good.txt"])
+            self.assertEqual(json.loads((kb / ".dream" / "pending.json").read_text(encoding="utf-8")), ["good.txt"])
+
+    def test_m7_uppercase_md_tracked_and_mark_done_failure_writes_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = Path(tmp)
+            (kb / "projects" / "demo").mkdir(parents=True)
+            (kb / ".dream" / "transcripts").mkdir(parents=True)
+            base = dream_run._snapshot_md_fingerprints(kb)
+            upper = kb / "projects" / "demo" / "README.MD"
+            upper.write_text("# Upper\n", encoding="utf-8")
+            self.assertIn(upper, dream_run._diff_touched_md(kb, base))
+
+            # mark-done failure must write mark_done_failed status so dashboard does not stay green
+            (kb / ".dream" / "transcripts" / "t1.txt").write_text("PROJECT_HINT: demo\nhello\n", encoding="utf-8")
+            (kb / ".dream" / "pending.json").write_text('["t1.txt"]\n', encoding="utf-8")
+            (kb / "_index.md").write_text("# Index\n", encoding="utf-8")
+            cfg = self._make_cfg(kb, {"DREAM_PREFLIGHT_MODELS": "0", "DREAM_NOTIFY": "0"})
+            orch = dream_run.DreamOrchestrator(cfg=cfg)
+            orch.runner_analyzer = orch.runner_organizer = "claude"
+            orch.run_llm_prompt = lambda *a, **kw: (0, "ok\n")  # type: ignore[assignment]
+            orch._stage_validate = lambda touched: []  # type: ignore[assignment]
+            orch._run_mark_done = lambda ok, has_fail: 1  # type: ignore[assignment]
+            orch._run_py_tool = lambda name, args, **kw: (0, "", "")  # type: ignore[assignment]
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                try:
+                    rc = orch._execute_locked(1, 0, 0)
+                finally:
+                    orch.cleanup_resources()
+            self.assertEqual(rc, 1)
+            st = json.loads(cfg.status_file.read_text(encoding="utf-8"))
+            self.assertEqual(st["status"], "mark_done_failed")
+
+    def test_c3_abnormal_exit_rolls_back_snapshot_before_releasing_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = Path(tmp)
+            (kb / ".dream").mkdir(parents=True)
+            cfg = self._make_cfg(kb, {"DREAM_RUNNER": "http", "ANALYZER_MODEL": "m", "ORGANIZER_MODEL": "m"})
+            (kb / ".dream" / "pending.json").write_text('["t1.txt"]\n', encoding="utf-8")
+            orch = dream_run.DreamOrchestrator(cfg=cfg)
+            rolled = {"called": False, "lock_held_during_rollback": False}
+
+            def fake_exec(_pc, _ns, _nt):
+                orch.snapshot_taken = True
+                raise SystemExit(143)
+
+            def fake_rb():
+                rolled["called"] = True
+                rolled["lock_held_during_rollback"] = cfg.lock_dir.is_dir()
+                orch.snapshot_taken = False
+
+            orch._execute_locked = fake_exec  # type: ignore[assignment]
+            orch.rollback_snapshot_if_taken = fake_rb  # type: ignore[assignment]
+            with self.assertRaises(SystemExit):
+                orch.run()
+            self.assertTrue(rolled["called"])
+            self.assertTrue(rolled["lock_held_during_rollback"])
+            self.assertFalse(cfg.lock_dir.exists())
 
 
 if __name__ == "__main__":

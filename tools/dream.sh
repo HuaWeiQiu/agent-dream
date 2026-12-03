@@ -1,92 +1,59 @@
 #!/usr/bin/env bash
-# dream.sh — 手动按 thread-id 导出单条 Alma 对话为原始 transcript（便捷辅助脚本）。
-# 日常自动/增量/预算/脱敏导出请使用 `export_sessions.py --sources alma` 或 `dream_gate.sh export`。
-# 导出结果不落在仓库里:默认写到知识库的 .dream/transcripts/,可用 KB_DIR 覆盖。
-# 注意:默认不推进 state.json 窗口(防止后续蒸馏/校验失败导致漏算),
-# 请在蒸馏 + validate.py 全过后执行 `dream_gate.sh mark-done`,或显式传 `--advance`。
+# dream.sh — 手动按 thread-id 导出单条 Alma 对话为脱敏 transcript。
+# 用法: dream.sh [--advance] <thread-id> [thread-id...]
 set -euo pipefail
 
 ADVANCE=0
 TIDS=()
+TID_RE='^[A-Za-z0-9._-]+$'
 for arg in "$@"; do
   if [ "$arg" = "--advance" ]; then
     ADVANCE=1
   else
+    if ! [[ "$arg" =~ $TID_RE ]] || [[ "$arg" == *".."* ]]; then
+      echo "ERROR: invalid thread-id: $arg" >&2
+      exit 2
+    fi
     TIDS+=("$arg")
   fi
 done
+[ "${#TIDS[@]}" -gt 0 ] || { echo "用法: $0 [--advance] <thread-id> [thread-id...]" >&2; exit 2; }
 
-if [ "${#TIDS[@]}" -eq 0 ]; then
-  echo "用法: $0 [--advance] <thread-id> [thread-id...]" >&2
-  exit 2
-fi
-
-KB="$(python3 "$(cd "$(dirname "$0")" && pwd)/dream_config.py" --kb-dir)"
-
-STAGE="$KB/.dream/transcripts"
-STATE="$KB/.dream/state.json"
-MAX_PAGES="${MAX_PAGES:-200}"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+KB="$(python3 "$SCRIPT_DIR/dream_config.py" --kb-dir)"
+STAGE="$KB/.dream/transcripts" STATE="$KB/.dream/state.json" MAX_PAGES="${MAX_PAGES:-200}"
 mkdir -p "$STAGE"
 DATE=$(date +%Y-%m-%d)
 
 for TID in "${TIDS[@]}"; do
-  OUT="$STAGE/${DATE}-${TID}.txt"
-  TMP="${OUT}.tmp.$$"
+  OUT="$STAGE/${DATE}-${TID}.txt" TMP="$STAGE/${DATE}-${TID}.txt.tmp.$$"
   : > "$TMP"
-  OFFSET=0
-  PAGES=0
-  FAILED=0
+  OFFSET=0 PAGES=0 FAILED=0
   while :; do
     PAGES=$((PAGES + 1))
-    if [ "$PAGES" -gt "$MAX_PAGES" ]; then
-      echo "WARN: $TID 达到最大分页上限 MAX_PAGES=$MAX_PAGES，中止翻页" >&2
-      break
-    fi
+    [ "$PAGES" -le "$MAX_PAGES" ] || { echo "WARN: $TID 达到最大分页上限 MAX_PAGES=$MAX_PAGES，中止翻页" >&2; break; }
     if ! PAGE=$(alma thread messages "$TID" 30 --full --offset "$OFFSET" 2>&1); then
       echo "ERROR: 导出 $TID (offset=$OFFSET) 失败: $PAGE" >&2
-      FAILED=1
-      break
+      FAILED=1; break
     fi
     printf '%s\n\n' "$PAGE" >> "$TMP"
     TOTAL=$(printf '%s\n' "$PAGE" | grep -o 'total=[0-9]*' | head -1 | cut -d= -f2 || true)
     OFFSET=$((OFFSET + 30))
-    if [ -n "$TOTAL" ] && [ "$OFFSET" -ge "$TOTAL" ]; then
-      break
-    fi
-    if grep -q "END OF MESSAGE PAGES" <<< "$PAGE"; then
-      break
-    fi
-    if [ -z "$TOTAL" ] && [ -z "$(printf '%s' "$PAGE" | tr -d '[:space:]')" ]; then
-      break
-    fi
+    { [ -n "$TOTAL" ] && [ "$OFFSET" -ge "$TOTAL" ]; } && break
+    grep -q "END OF MESSAGE PAGES" <<< "$PAGE" && break
+    { [ -z "$TOTAL" ] && [ -z "$(printf '%s' "$PAGE" | tr -d '[:space:]')" ]; } && break
   done
   if [ "$FAILED" -eq 0 ] && [ -s "$TMP" ]; then
-    mv "$TMP" "$OUT"
+    python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from dream_io import atomic_write_text, redact_secrets; s, d = Path(sys.argv[2]), Path(sys.argv[3]); atomic_write_text(d, redact_secrets(s.read_text(encoding="utf-8", errors="replace"))); s.unlink()' "$SCRIPT_DIR" "$TMP" "$OUT"
     echo "exported: $OUT ($(wc -c < "$OUT" | tr -d ' ') bytes)"
   else
     rm -f "$TMP"
-    if [ "$FAILED" -eq 0 ]; then
-      echo "EMPTY: $TID"
-    fi
+    [ "$FAILED" -eq 0 ] && echo "EMPTY: $TID"
   fi
 done
 
 if [ "$ADVANCE" -eq 1 ]; then
-  python3 - "$STATE" << 'PY'
-import datetime, json, os, sys
-p = sys.argv[1]
-try:
-    with open(p, encoding="utf-8") as f:
-        s = json.load(f)
-except Exception:
-    s = {}
-s["last_run"] = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
-tmp = f"{p}.tmp.{os.getpid()}"
-with open(tmp, "w", encoding="utf-8") as f:
-    json.dump(s, f, ensure_ascii=False, indent=1)
-os.replace(tmp, p)
-print("next window starts at:", s["last_run"])
-PY
+  python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); from dream_io import load_json, now_iso, save_json; s = load_json(sys.argv[2], {}); s = s if isinstance(s, dict) else {}; s["last_run"] = now_iso(); save_json(sys.argv[2], s, indent=1); print("next window starts at:", s["last_run"])' "$SCRIPT_DIR" "$STATE"
 else
   echo "window unchanged (KB_DIR=$KB); run dream_gate.sh mark-done after distillation & validate.py pass"
 fi

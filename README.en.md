@@ -60,8 +60,9 @@ tools/
   install_launchd.sh           macOS launchd daily wakeup installer/uninstaller/status helper
   export_sessions.py           Multi-source delta exporter (Alma / Claude / Codex / Antigravity / Kimi / DSH / ZCode / Cursor) with [trust=...] headers & `--gc-transcripts` retention
   dream.sh                     Manual single-thread Alma export helper (automated incremental/redacted export runs via export_sessions.py)
-  dream_yaml.py                Shared frontmatter parser for validate.py & dream_governance.py (single source of truth; both modules only re-export)
-  dream_config.py              Single source for export/wakeup defaults and KB_DIR fallback order (Python import; Bash via --kb-dir / --shell)
+  dream_yaml.py                Shared frontmatter & KB-note primitives for validate.py & dream_governance.py (single source of truth; re-exported)
+  dream_io.py                  Zero-sibling shared foundation (atomic IO, fcntl.flock, Py3.9 ISO time, safe SQLite URI, fast-guarded secret redaction, boundary project matching)
+  dream_config.py              Single source for export/wakeup defaults, KB_DIR fallback order & always-on.env parsing (Python import; Bash via --kb-dir / --shell)
   dream_env.sh                 Shared env loader: command-line vars > always-on.env > defaults (plain assignments in the env file cannot clobber explicit values)
   dream_ledger.py              Always-On status & structured run ledger (atomic last-auto-run.json with persistent last_success, runs.jsonl append, usage aggregation)
   dream_sim.py                 Single implementation of SIM ledger parsing and the "open proposal" rule (shared by always_on / brain_brief / dashboard)

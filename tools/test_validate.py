@@ -634,6 +634,203 @@ metadata:
         self.assertIn("[FAIL]", proc.stdout)
         self.assertIn("zombie-cache.md", proc.stdout)
 
+    def test_c5_credential_gate_catches_new_patterns_and_url_tokens(self):
+        # 动态拼接测试凭据避免源码触发静态密钥扫描
+        samples = [
+            ("sk-proj", "sk-proj-" + "abc_def1234567890_TAIL999"),
+            ("gho", "gho_" + "A1B2C3D4E5F6G7H8I9J0K1L2"),
+            ("google", "AIza" + "SyDaBcDeFgHiJkLmNoPqRsTuVwXyZ01234"),
+            ("aws-sts", "ASIA" + "IOSFODNN7EXAMPLE"),
+            ("db-uri", "postgres://admin:" + "s3cr3tPass@db.example.com:5432/app"),
+            ("basic", "Authorization: Basic " + "dXNlcjpwYXNzMTIzNA=="),
+            ("x-api-key", "X-API-Key: " + "secret_key_value_987654"),
+            ("url-jwt", "https://example.com/s?token=" + "eyJhbGciOiJIUzI1NiJ9." + "eyJzdWIiOiIxMjM0NTY3ODkwIn0." + "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV"),
+            ("url-b64", "https://example.com/s?token=" + "AbCd1234EfGh5678IjKl9012MnOp3456QrSt7890"),
+        ]
+        for label, payload in samples:
+            p = self.write_note(
+                "good-note",
+                "---\nname: good-note\ndescription: c5\nmetadata:\n"
+                "  source_document: 2026-11-27-demo.txt\n"
+                '  source_quote: "engine.group-wire 包的是 send_batch"\n'
+                "  valid_from: 2026-11-27\n  confidence: high\n---\n"
+                f"leak: {payload}\n",
+            )
+            hits = validate.scan_credentials(validate.load_note(p, self.root))
+            self.assertTrue(hits, f"C5 missed secret ({label}): {payload}")
+
+        # 正常 URL 路径段仍放行（非 query 参数）
+        clean_p = self.write_note(
+            "good-note",
+            "---\nname: good-note\ndescription: clean url\nmetadata:\n"
+            "  source_document: 2026-11-27-demo.txt\n"
+            '  source_quote: "engine.group-wire 包的是 send_batch"\n'
+            "  valid_from: 2026-11-27\n  confidence: high\n---\n"
+            "see https://example.com/repos/OrgName/SomeLongRepoNameWithDigits1234567890\n",
+        )
+        self.assertEqual(validate.scan_credentials(validate.load_note(clean_p, self.root)), [])
+
+    def test_c5_bare_tuomin_word_never_bypasses_quote_or_credential_checks(self):
+        # 1) 仅含裸 "脱敏" 的编造 source_quote 不得绕过原文核验
+        self.write_note(
+            "good-note",
+            "---\nname: good-note\ndescription: tuomin bypass\nmetadata:\n"
+            "  source_document: 2026-11-27-demo.txt\n"
+            '  source_quote: "这是一句含脱敏字样的编造引文"\n'
+            "  valid_from: 2026-11-27\n  confidence: high\n---\n正文。\n",
+        )
+        rc, out = self.run_cli("--check", "--mode", "deep")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("source_quote 未在源 transcript", out)
+
+        # 2) source_quote 中同时含裸 "脱敏" 与真实 sk- 密钥 -> 不得绕过凭证扫描
+        fake_sk = "sk-proj-" + "abc_def1234567890_LEAK"
+        p = self.write_note(
+            "good-note",
+            "---\nname: good-note\ndescription: tuomin cred\nmetadata:\n"
+            "  source_document: 2026-11-27-demo.txt\n"
+            f'  source_quote: "需要脱敏处理 {fake_sk}"\n'
+            "  valid_from: 2026-11-27\n  confidence: high\n---\n正文。\n",
+        )
+        self.assertTrue(validate.scan_credentials(validate.load_note(p, self.root)))
+
+        # 3) 显式 [REDACTED:...] 标记仍合法跳过
+        p_ok = self.write_note(
+            "good-note",
+            "---\nname: good-note\ndescription: explicit redacted\nmetadata:\n"
+            "  source_document: 2026-11-27-demo.txt\n"
+            '  source_quote: "token=[REDACTED:SK_KEY]"\n'
+            "  valid_from: 2026-11-27\n  confidence: high\n---\n正文。\n",
+        )
+        rc_ok, out_ok = self.run_cli("--check", "--mode", "deep")
+        self.assertEqual(rc_ok, 0, out_ok)
+        self.assertEqual(validate.scan_credentials(validate.load_note(p_ok, self.root)), [])
+
+    def test_h7_wikilink_traversal_rejected_and_subdir_index_validated(self):
+        # 1) 越界链接 [[../../outside-secret]] 不得解析到库外文件
+        with tempfile.TemporaryDirectory() as outer:
+            outer_root = Path(outer)
+            kb = outer_root / "kb"
+            (kb / "projects").mkdir(parents=True)
+            (kb / ".dream" / "transcripts").mkdir(parents=True)
+            (kb / ".dream" / "transcripts" / "2026-11-27-demo.txt").write_text(
+                "engine.group-wire 包的是 send_batch\n", encoding="utf-8"
+            )
+            (outer_root / "outside-secret.md").write_text("TOP SECRET\n", encoding="utf-8")
+            (kb / "_index.md").write_text("# Index\n- [[note-a]]\n", encoding="utf-8")
+            note_a = kb / "projects" / "note-a.md"
+            note_a.write_text(
+                "---\nname: note-a\ndescription: h7\nmetadata:\n"
+                "  source_document: 2026-11-27-demo.txt\n"
+                '  source_quote: "engine.group-wire 包的是 send_batch"\n'
+                "  valid_from: 2026-11-27\n  confidence: high\n---\n"
+                "See [[../../outside-secret]]\n",
+                encoding="utf-8",
+            )
+            lib = validate.LibraryIndex(validate.collect_markdown(kb), kb)
+            self.assertIsNone(lib.resolve("../../outside-secret", note_a))
+            self.assertIsNone(lib._existing(outer_root / "outside-secret.md"))
+            rep = validate.validate_batch(kb, mode="deep")
+            self.assertTrue(any(t == "../../outside-secret" for _, t in rep.broken_links))
+
+        # 2) 子目录 projects/app/_index.md 不得被当作根 _index.md 跳过字段与凭证校验
+        sub_dir = self.root / "projects" / "app"
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        fake_sk = "sk-" + "1234567890abcdef123456"
+        (sub_dir / "_index.md").write_text(f"# Missing frontmatter\nsecret={fake_sk}\n", encoding="utf-8")
+        rc, out = self.run_cli("--check", "--mode", "deep", "--file", "projects/app/_index.md")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("缺字段或字段非法", out)
+        self.assertIn("疑似凭证", out)
+
+    def test_m9_inline_backtick_length_not_stripped_and_info_fence_not_closing(self):
+        # 1) 行内反引号包裹的超长文本不得绕过 200 字节上限
+        self.write_note(
+            "good-note",
+            "---\nname: good-note\ndescription: m9\nmetadata:\n"
+            "  source_document: 2026-11-27-demo.txt\n"
+            '  source_quote: "engine.group-wire 包的是 send_batch"\n'
+            "  valid_from: 2026-11-27\n  confidence: high\n---\n"
+            "```python\n[[ignored-1]]\n```python\n[[ignored-2]]\n```\n[[good-note]]\n",
+        )
+        note = validate.load_note(self.root / "projects" / "good-note.md", self.root)
+        self.assertEqual(list(validate.iter_body_links(note)), ["good-note"])
+
+        (self.root / "_index.md").write_text(
+            "# Index\n- [[good-note]] — `" + "x" * 210 + "`\n",
+            encoding="utf-8",
+        )
+        rc, out = self.run_cli("--check", "--mode", "deep", "--strict-layout", "--file", "_index.md")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("超 200 字节", out)
+
+    def test_m11_gzip_transcript_quote_verification(self):
+        import gzip
+
+        gz_path = self.root / ".dream" / "transcripts" / "2026-12-01-archive.txt.gz"
+        with gzip.open(gz_path, "wt", encoding="utf-8") as fh:
+            fh.write("User: 排查重试\nAssistant: 指数退避必须加满抖动避免惊群效应。\n")
+
+        self.write_note(
+            "good-note",
+            "---\nname: good-note\ndescription: m11\nmetadata:\n"
+            "  source_document: 2026-12-01-archive.txt.gz\n"
+            '  source_quote: "指数退避必须加满抖动避免惊群效应"\n'
+            "  valid_from: 2026-12-01\n  confidence: high\n---\n正文。\n",
+        )
+        rc, out = self.run_cli("--check", "--mode", "deep")
+        self.assertEqual(rc, 0, out)
+
+        self.write_note(
+            "good-note",
+            "---\nname: good-note\ndescription: m11 bad\nmetadata:\n"
+            "  source_document: 2026-12-01-archive.txt.gz\n"
+            '  source_quote: "这是一句不在压缩归档里的编造引文"\n'
+            "  valid_from: 2026-12-01\n  confidence: high\n---\n正文。\n",
+        )
+        rc_bad, out_bad = self.run_cli("--check", "--mode", "deep")
+        self.assertEqual(rc_bad, 1, out_bad)
+        self.assertIn("source_quote 未在源 transcript", out_bad)
+
+    def test_batch_files_cli_and_validate_batch_api(self):
+        self.write_note(
+            "good-note",
+            "---\nname: good-note\ndescription: batch ok\nmetadata:\n"
+            "  source_document: 2026-11-27-demo.txt\n"
+            '  source_quote: "engine.group-wire 包的是 send_batch"\n'
+            "  valid_from: 2026-11-27\n  confidence: high\n---\n正文。\n",
+        )
+        self.write_note(
+            "bad-note",
+            "---\nname: bad-note\ndescription: batch bad\nmetadata:\n"
+            "  source_document: 2026-11-27-demo.txt\n"
+            '  source_quote: "engine.group-wire 包的是 send_batch"\n'
+            "  valid_from: 2026-11-27\n  confidence: high\n---\n断链 [[missing-one]]\n",
+        )
+        (self.root / "_index.md").write_text(
+            "# Index\n- [[good-note]] — 正常\n- [[bad-note]] — " + "汉" * 80 + "\n",
+            encoding="utf-8",
+        )
+        rc_ok, out_ok = self.run_cli("--check", "--mode", "deep", "--files", "projects/good-note.md")
+        self.assertEqual(rc_ok, 0, out_ok)
+
+        rc_batch, out_batch = self.run_cli(
+            "--check", "--mode", "deep", "--strict-layout",
+            "--files", "projects/good-note.md", "projects/bad-note.md", "_index.md",
+        )
+        self.assertEqual(rc_batch, 1, out_batch)
+        self.assertIn("批量 3 个文件", out_batch)
+        self.assertIn("missing-one", out_batch)
+        self.assertIn("超 200 字节", out_batch)
+
+        rep = validate.validate_batch(
+            self.root, files=["projects/good-note.md", "projects/bad-note.md"], mode="deep"
+        )
+        self.assertEqual(len(rep.living), 2)
+        self.assertTrue(rep.has_fail())
+        self.assertIn("projects/bad-note.md", rep.fail_files())
+        self.assertNotIn("projects/good-note.md", rep.fail_files())
+
 
 if __name__ == "__main__":
     unittest.main()
