@@ -1,0 +1,402 @@
+#!/usr/bin/env python3
+"""Unit and E2E tests for tools/dream_http_chat.py (sandboxed 5-tool agent + probe)."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from typing import Any, Callable, Dict, List
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import dream_http_chat as dhc  # noqa: E402
+
+
+class _MockOpenAIServer:
+    def __init__(self, handler_fn: Callable[[Dict[str, Any], int], Dict[str, Any]]):
+        self.handler_fn = handler_fn
+        self.requests: List[Dict[str, Any]] = []
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *args: Any) -> None:
+                pass
+
+            def do_POST(self) -> None:  # noqa: N802
+                n = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(n).decode("utf-8"))
+                outer.requests.append(payload)
+                resp = outer.handler_fn(payload, len(outer.requests))
+                status = resp.pop("_status", 200) if isinstance(resp, dict) else 200
+                body = json.dumps(resp).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self._srv = HTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self._srv.server_address[1]}/v1/chat/completions"
+        self._thread = threading.Thread(target=self._srv.serve_forever, daemon=True)
+
+    def __enter__(self) -> "_MockOpenAIServer":
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self._srv.shutdown()
+        self._srv.server_close()
+
+
+class DreamHttpChatSandboxTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.kb = self.root / "kb"
+        (self.kb / "projects" / "demo").mkdir(parents=True)
+        (self.kb / ".dream" / "transcripts").mkdir(parents=True)
+        (self.kb / "_index.md").write_text("# Index\n- [[note-a]] — demo note\n", encoding="utf-8")
+        (self.kb / "projects" / "demo" / "note-a.md").write_text(
+            "---\nname: note-a\ndescription: demo\n---\nalpha line\nbeta line\n",
+            encoding="utf-8",
+        )
+        (self.kb / ".dream" / "transcripts" / "t1.txt").write_text(
+            "User: check cache\nAssistant: cache ttl is 300s\n",
+            encoding="utf-8",
+        )
+        (self.kb / ".dream" / "always-on.env").write_text(
+            'DREAM_HTTP_KEY="super-secret"\n',
+            encoding="utf-8",
+        )
+        self.outside = self.root / "outside.txt"
+        self.outside.write_text("host secret\n", encoding="utf-8")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_sandbox_blocks_traversal_symlink_and_internal_dream_files(self) -> None:
+        kb = self.kb.resolve()
+
+        # Escape via .. and absolute path outside kb
+        self.assertIn("escapes kb_dir", dhc._tool_read_file(kb, {"path": "../outside.txt"}))
+        self.assertIn("escapes kb_dir", dhc._tool_read_file(kb, {"path": str(self.outside)}))
+        self.assertIn("escapes kb_dir", dhc._tool_write_file(kb, {"path": "../pwn.md", "content": "x"}))
+
+        # Escape via symlink inside kb pointing outside
+        link = self.kb / "projects" / "demo" / "evil-link.md"
+        link.symlink_to(self.outside)
+        self.assertIn("escapes kb_dir", dhc._tool_read_file(kb, {"path": "projects/demo/evil-link.md"}))
+        self.assertIn("escapes kb_dir", dhc._tool_write_file(kb, {"path": "projects/demo/evil-link.md", "content": "x"}))
+
+        # .dream/ internal metadata forbidden for both read and write (case-insensitive for macOS APFS)
+        self.assertIn("forbidden", dhc._tool_read_file(kb, {"path": ".dream/always-on.env"}))
+        self.assertIn("forbidden", dhc._tool_write_file(kb, {"path": ".dream/always-on.env", "content": "pwn"}))
+        self.assertIn("forbidden", dhc._tool_grep(kb, {"pattern": "super-secret", "path": ".dream/always-on.env"}))
+        self.assertIn("forbidden", dhc._tool_read_file(kb, {"path": ".DREAM/always-on.env"}))
+        self.assertIn("forbidden", dhc._tool_write_file(kb, {"path": ".DREAM/always-on.env", "content": "pwn"}))
+        self.assertIn("forbidden", dhc._tool_grep(kb, {"pattern": "super-secret", "path": ".Dream/always-on.env"}))
+
+        # Hidden directories/files outside .dream/ (e.g. .git/hooks) must also be forbidden
+        (self.kb / ".git").mkdir()
+        (self.kb / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+        self.assertIn("forbidden", dhc._tool_read_file(kb, {"path": ".git/config"}))
+        self.assertIn("forbidden", dhc._tool_write_file(kb, {"path": ".git/hooks/pre-commit", "content": "pwn"}))
+
+        # .dream/transcripts/ is read-only: read & grep allowed, edit & write forbidden (even uppercase .DREAM/TRANSCRIPTS)
+        tr_read = dhc._tool_read_file(kb, {"path": str(self.kb / ".dream" / "transcripts" / "t1.txt")})
+        self.assertIn("cache ttl is 300s", tr_read)
+        tr_grep = dhc._tool_grep(kb, {"pattern": "300s", "path": ".dream/transcripts/t1.txt"})
+        self.assertIn("t1.txt:2:", tr_grep)
+        self.assertIn("forbidden", dhc._tool_write_file(kb, {"path": ".dream/transcripts/t1.txt", "content": "tampered"}))
+        self.assertIn("forbidden", dhc._tool_write_file(kb, {"path": ".DREAM/TRANSCRIPTS/t1.txt", "content": "tampered"}))
+        self.assertIn(
+            "forbidden",
+            dhc._tool_edit_file(kb, {"path": ".dream/transcripts/t1.txt", "old_string": "300s", "new_string": "0s"}),
+        )
+        # Global grep/glob never leaks .dream/always-on.env or .git/config
+        self.assertEqual(dhc._tool_grep(kb, {"pattern": "super-secret"}), "(no matches)")
+        self.assertNotIn("always-on.env", dhc._tool_glob(kb, {"pattern": "**/*"}))
+        self.assertNotIn(".git/config", dhc._tool_glob(kb, {"pattern": "**/*"}))
+
+    def test_single_huge_line_truncated_and_non_utf8_edit_returns_error(self) -> None:
+        kb = self.kb.resolve()
+        huge = "X" * 80000
+        (self.kb / "projects" / "demo" / "huge.md").write_text(huge + "\nsecond\n", encoding="utf-8")
+        rd = dhc._tool_read_file(kb, {"path": "projects/demo/huge.md", "start_line": 1, "limit": 5})
+        self.assertLessEqual(len(rd), dhc.MAX_TOOL_OUTPUT_CHARS + 128)
+        self.assertIn("line truncated", rd)
+
+        (self.kb / "projects" / "demo" / "bin.dat").write_bytes(b"\xff\xfe\x00\x80")
+        ed = dhc._tool_edit_file(
+            kb, {"path": "projects/demo/bin.dat", "old_string": "a", "new_string": "b"}
+        )
+        self.assertTrue(ed.startswith("ERROR:"), ed)
+
+    def test_malformed_gateway_responses_and_missing_tool_ids_handled_gracefully(self) -> None:
+        # 1) Non-object JSON response ([])
+        with _MockOpenAIServer(lambda payload, step: ["not", "an", "object"]) as srv:  # type: ignore[arg-type]
+            rc, _out, err = dhc.run_agent_loop(
+                url=srv.url, key="", model="m", prompt="hi", kb_dir=self.kb, timeout=15.0, max_turns=3
+            )
+            self.assertEqual(rc, 1)
+            self.assertIn("expected JSON object", err)
+
+        # 2) text: None in content list + missing tool_call ids + non-dict function field
+        seen_second: List[Dict[str, Any]] = []
+
+        def handler(payload: Dict[str, Any], step: int) -> Dict[str, Any]:
+            if step == 1:
+                return {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": [{"type": "text", "text": None}, {"type": "text", "text": "thinking"}],
+                                "tool_calls": [
+                                    {"function": {"name": "glob", "arguments": '{"pattern": "*.md"}'}},
+                                    {"function": "not_a_dict"},
+                                ],
+                            }
+                        }
+                    ]
+                }
+            seen_second.append(payload)
+            return {"choices": [{"message": {"content": "recovered"}}]}
+
+        with _MockOpenAIServer(handler) as srv:
+            rc, out, err = dhc.run_agent_loop(
+                url=srv.url, key="", model="m", prompt="hi", kb_dir=self.kb, timeout=15.0, max_turns=4
+            )
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(out, "recovered")
+            self.assertEqual(len(seen_second), 1)
+            msgs = seen_second[0]["messages"]
+            asst = [m for m in msgs if m.get("role") == "assistant"][0]
+            tool_msgs = [m for m in msgs if m.get("role") == "tool"]
+            # Two unique generated ids matching between assistant.tool_calls and role=tool replies
+            ids_asst = [tc["id"] for tc in asst["tool_calls"]]
+            ids_tool = [m["tool_call_id"] for m in tool_msgs]
+            self.assertEqual(ids_asst, ["call_1_0", "call_1_1"])
+            self.assertEqual(ids_tool, ids_asst)
+            self.assertIn("malformed tool_call.function", tool_msgs[1]["content"])
+
+    def test_key_from_env_var_sends_bearer_header(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        auth_seen: List[str] = []
+
+        class AuthServer(_MockOpenAIServer):
+            pass
+
+        outer_auth = auth_seen
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a: Any) -> None:
+                pass
+
+            def do_POST(self) -> None:  # noqa: N802
+                outer_auth.append(self.headers.get("Authorization", ""))
+                n = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(n)
+                body = json.dumps({"choices": [{"message": {"content": "OK"}}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = HTTPServer(("127.0.0.1", 0), H)
+        url = f"http://127.0.0.1:{srv.server_address[1]}/v1/chat/completions"
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        old_stdin = sys.stdin
+        old_key = os.environ.get("DREAM_HTTP_KEY")
+        buf = io.StringIO()
+        try:
+            os.environ["DREAM_HTTP_KEY"] = "env-secret-token"
+            sys.stdin = io.StringIO("ping")
+            with redirect_stdout(buf):
+                rc = dhc.main(["--url", url, "--model", "m1"])
+        finally:
+            sys.stdin = old_stdin
+            if old_key is None:
+                os.environ.pop("DREAM_HTTP_KEY", None)
+            else:
+                os.environ["DREAM_HTTP_KEY"] = old_key
+            srv.shutdown()
+            srv.server_close()
+        self.assertEqual(rc, 0)
+        self.assertEqual(auth_seen, ["Bearer env-secret-token"])
+
+    def test_file_tools_glob_grep_read_edit_write_happy_path(self) -> None:
+        kb = self.kb.resolve()
+
+        g = dhc._tool_glob(kb, {"pattern": "projects/**/*.md"})
+        self.assertEqual(g, "projects/demo/note-a.md")
+
+        gr = dhc._tool_grep(kb, {"pattern": "beta"})
+        self.assertIn("projects/demo/note-a.md:6: beta line", gr)
+
+        rd = dhc._tool_read_file(kb, {"path": "projects/demo/note-a.md", "start_line": 5, "limit": 2})
+        self.assertIn("lines 5-6 of 6", rd)
+        self.assertIn("5: alpha line", rd)
+
+        ed = dhc._tool_edit_file(
+            kb,
+            {"path": "projects/demo/note-a.md", "old_string": "beta line", "new_string": "gamma line"},
+        )
+        self.assertTrue(ed.startswith("OK:"), ed)
+        self.assertIn("gamma line", (kb / "projects" / "demo" / "note-a.md").read_text(encoding="utf-8"))
+
+        wr = dhc._tool_write_file(kb, {"path": "lessons/new-tip.md", "content": "# New Tip\n"})
+        self.assertTrue(wr.startswith("OK: created"), wr)
+        self.assertEqual((kb / "lessons" / "new-tip.md").read_text(encoding="utf-8"), "# New Tip\n")
+
+    def test_agent_loop_executes_tools_recovers_bad_json_and_writes_disk(self) -> None:
+        def handler(payload: Dict[str, Any], step: int) -> Dict[str, Any]:
+            if step == 1:
+                self.assertIn("tools", payload)
+                return {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "read_file",
+                                            "arguments": json.dumps({"path": ".dream/transcripts/t1.txt"}),
+                                        },
+                                    },
+                                    {
+                                        "id": "call_bad",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "edit_file",
+                                            "arguments": "{not valid json",
+                                        },
+                                    },
+                                ],
+                            }
+                        }
+                    ]
+                }
+            if step == 2:
+                # Verify tool results were sent back, including the JSON error
+                tool_msgs = [m for m in payload["messages"] if m.get("role") == "tool"]
+                self.assertEqual(len(tool_msgs), 2)
+                self.assertIn("cache ttl is 300s", tool_msgs[0]["content"])
+                self.assertIn("invalid JSON", tool_msgs[1]["content"])
+                return {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_2",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "edit_file",
+                                            "arguments": json.dumps(
+                                                {
+                                                    "path": "projects/demo/note-a.md",
+                                                    "old_string": "beta line",
+                                                    "new_string": "cache ttl is 300s",
+                                                }
+                                            ),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                }
+            return {
+                "choices": [
+                    {"message": {"role": "assistant", "content": '{"summary": "updated note-a"}'}}
+                ]
+            }
+
+        with _MockOpenAIServer(handler) as srv:
+            rc, out, err = dhc.run_agent_loop(
+                url=srv.url,
+                key="",
+                model="test-model",
+                prompt="read transcript and update note-a",
+                kb_dir=self.kb,
+                timeout=30.0,
+                max_turns=8,
+            )
+            self.assertEqual(rc, 0, err)
+            self.assertIn("updated note-a", out)
+            self.assertEqual(len(srv.requests), 3)
+            self.assertIn("cache ttl is 300s", (self.kb / "projects" / "demo" / "note-a.md").read_text(encoding="utf-8"))
+
+    def test_agent_loop_fails_when_max_turns_exceeded(self) -> None:
+        def handler(payload: Dict[str, Any], step: int) -> Dict[str, Any]:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": f"c_{step}",
+                                    "type": "function",
+                                    "function": {"name": "glob", "arguments": '{"pattern": "*.md"}'},
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
+
+        with _MockOpenAIServer(handler) as srv:
+            rc, _out, err = dhc.run_agent_loop(
+                url=srv.url,
+                key="",
+                model="test-model",
+                prompt="loop forever",
+                kb_dir=self.kb,
+                timeout=30.0,
+                max_turns=2,
+            )
+            self.assertEqual(rc, 1)
+            self.assertIn("exceeded max_turns", err)
+            self.assertEqual(len(srv.requests), 2)
+
+    def test_probe_tools_attaches_schema_and_succeeds(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        def handler(payload: Dict[str, Any], step: int) -> Dict[str, Any]:
+            self.assertIn("tools", payload)
+            return {"choices": [{"message": {"content": "OK"}}]}
+
+        with _MockOpenAIServer(handler) as srv:
+            old_stdin = sys.stdin
+            buf = io.StringIO()
+            try:
+                sys.stdin = io.StringIO("AGENT_DREAM_PREFLIGHT_PROBE: reply OK")
+                with redirect_stdout(buf):
+                    rc = dhc.main(["--url", srv.url, "--model", "m1", "--probe-tools"])
+            finally:
+                sys.stdin = old_stdin
+            self.assertEqual(rc, 0)
+            self.assertEqual(buf.getvalue().strip(), "OK")
+
+
+if __name__ == "__main__":
+    unittest.main()

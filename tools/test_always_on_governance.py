@@ -759,23 +759,23 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
         self.assertEqual(self._analyzer_org_call_count(), 2)
         self.assertEqual(self._read_status()["status"], "success")
 
-    def test_analyzer_http_runner_is_rejected_before_any_token(self):
-        # analyzer=http 必须在 dry-run 之前被拒：它要读 transcript 写笔记，http 没有文件工具
+    def test_analyzer_http_runner_requires_model_before_any_token(self):
+        # analyzer=http 缺 ANALYZER_MODEL 必须在 dry-run 之前被拒，且不污染 status
         self._install_mock_claude("ok")
-        r = self._run_always_on(extra_env={"ANALYZER_RUNNER": "http"})
+        r = self._run_always_on(extra_env={"ANALYZER_RUNNER": "http", "ANALYZER_MODEL": ""})
         combined = r.stdout + r.stderr
         self.assertEqual(r.returncode, 1, combined)
-        self.assertIn("http runner is organizer-only", combined)
+        self.assertIn("ANALYZER_RUNNER=http requires ANALYZER_MODEL", combined)
         self.assertEqual(self._probe_call_count(), 0)
-        # 配置错误不写 status：不该把 last-auto-run 污染成失败、也不该计入熔断
         self.assertFalse((self.kb_dir / ".dream" / "last-auto-run.json").exists())
 
-    def test_organizer_http_runner_uses_http_probe_and_http_call(self):
-        # organizer=http：探针和真跑都走 http_chat，不打 claude；analyzer 仍走 claude
+    def test_organizer_http_runner_uses_http_probe_and_sandboxed_tool_loop(self):
+        # organizer=http：探针带 tools schema，真跑通过 tool_calls 实际落盘改文件；analyzer 仍走 claude
         import threading
         from http.server import BaseHTTPRequestHandler, HTTPServer
 
         hits: list[str] = []
+        org_called = {"n": 0}
 
         class H(BaseHTTPRequestHandler):
             def log_message(self, *a):
@@ -783,11 +783,46 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
 
             def do_POST(self):  # noqa: N802
                 n = int(self.headers.get("Content-Length", "0"))
-                body = self.rfile.read(n).decode("utf-8", errors="replace")
+                payload = json.loads(self.rfile.read(n).decode("utf-8", errors="replace"))
+                body = json.dumps(payload, ensure_ascii=False)
                 is_probe = "AGENT_DREAM_PREFLIGHT_PROBE" in body
-                hits.append("probe" if is_probe else "call")
-                resp = {"choices": [{"message": {"content": "OK" if is_probe else "organized"}}]}
-                out = __import__("json").dumps(resp).encode("utf-8")
+                if is_probe:
+                    hits.append("probe_tools" if "tools" in payload else "probe_no_tools")
+                    resp = {"choices": [{"message": {"content": "OK"}}]}
+                else:
+                    org_called["n"] += 1
+                    hits.append(f"call_{org_called['n']}")
+                    if org_called["n"] == 1:
+                        # 第 1 轮调用沙箱 edit_file，实际给 rules.md 增补一行（避免触发缩减拦截）
+                        resp = {
+                            "choices": [
+                                {
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": "",
+                                        "tool_calls": [
+                                            {
+                                                "id": "tc_org_1",
+                                                "type": "function",
+                                                "function": {
+                                                    "name": "edit_file",
+                                                    "arguments": json.dumps(
+                                                        {
+                                                            "path": "projects/demo/rules.md",
+                                                            "old_string": "## Latency Tuning Details",
+                                                            "new_string": "## Latency Tuning Details\n- Verified via sandboxed HTTP organizer tool loop.",
+                                                        }
+                                                    ),
+                                                },
+                                            }
+                                        ],
+                                    }
+                                }
+                            ]
+                        }
+                    else:
+                        resp = {"choices": [{"message": {"content": '{"index_entries": 1, "changes": ["updated rules"]}'}}]}
+                out = json.dumps(resp).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(out)))
@@ -809,13 +844,155 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
             )
         finally:
             srv.shutdown()
+            srv.server_close()
         combined = r.stdout + r.stderr
         self.assertEqual(r.returncode, 0, combined)
         self.assertIn("organizer=http/auto/glm-5.3", combined)
-        # claude 只被 analyzer 用（probe:1 + analyzer:1），organizer 两次都打到 http server
-        self.assertEqual(self._probe_lines(), ["probe:<default>"], combined)  # 只探 analyzer;organizer 走 http 不记这里
+        self.assertEqual(self._probe_lines(), ["probe:<default>"], combined)
         self.assertEqual([ln for ln in self.call_log.read_text(encoding="utf-8").splitlines() if ln == "organizer"], [])
-        self.assertEqual(hits, ["probe", "call"])
+        self.assertEqual(hits, ["probe_tools", "call_1", "call_2"])
+        self.assertIn(
+            "Verified via sandboxed HTTP organizer tool loop.",
+            (self.kb_dir / "projects" / "demo" / "rules.md").read_text(encoding="utf-8"),
+        )
+        self.assertEqual(self._read_status()["status"], "success")
+
+    def test_preflight_dedup_key_includes_runner_not_only_model(self):
+        # analyzer=claude/shared 与 organizer=http/shared 模型名相同但 runner 不同，两者都必须探测
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        http_probes: list[str] = []
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):  # noqa: N802
+                n = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(n).decode("utf-8", errors="replace")
+                if "AGENT_DREAM_PREFLIGHT_PROBE" in body:
+                    http_probes.append("probe")
+                    resp = {"choices": [{"message": {"content": "OK"}}]}
+                else:
+                    resp = {"choices": [{"message": {"content": "done"}}]}
+                out = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        srv = HTTPServer(("127.0.0.1", 0), H)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            self._install_mock_claude("ok")
+            r = self._run_always_on(
+                extra_env={
+                    "ANALYZER_RUNNER": "claude",
+                    "ORGANIZER_RUNNER": "http",
+                    "ANALYZER_MODEL": "shared-model",
+                    "ORGANIZER_MODEL": "shared-model",
+                    "DREAM_HTTP_URL": f"http://127.0.0.1:{port}/v1/chat/completions",
+                }
+            )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self._probe_lines(), ["probe:shared-model"])
+        self.assertEqual(http_probes, ["probe"])
+
+    def test_both_analyzer_and_organizer_on_http_runner_end_to_end(self):
+        # analyzer=http + organizer=http 全程不依赖 claude，通过沙箱工具循环完成读/改/落盘
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        stage_calls = {"probe": 0, "analyzer": 0, "organizer": 0}
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):  # noqa: N802
+                n = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(n).decode("utf-8", errors="replace"))
+                msgs = payload.get("messages") or []
+                first_user = next((m.get("content", "") for m in msgs if m.get("role") == "user"), "")
+                has_tool_reply = any(m.get("role") == "tool" for m in msgs)
+                if "AGENT_DREAM_PREFLIGHT_PROBE" in first_user:
+                    stage_calls["probe"] += 1
+                    resp = {"choices": [{"message": {"content": "OK"}}]}
+                elif "现在开始整理共享记忆目录" in first_user:
+                    stage_calls["organizer"] += 1
+                    resp = {"choices": [{"message": {"content": '{"index_entries": 1, "changes": []}'}}]}
+                else:
+                    stage_calls["analyzer"] += 1
+                    if not has_tool_reply:
+                        resp = {
+                            "choices": [
+                                {
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": "",
+                                        "tool_calls": [
+                                            {
+                                                "id": "tc_a1",
+                                                "type": "function",
+                                                "function": {
+                                                    "name": "edit_file",
+                                                    "arguments": json.dumps(
+                                                        {
+                                                            "path": "projects/demo/rules.md",
+                                                            "old_string": "## Latency Tuning Details",
+                                                            "new_string": "## Latency Tuning Details\n- Added by full-HTTP analyzer.",
+                                                        }
+                                                    ),
+                                                },
+                                            }
+                                        ],
+                                    }
+                                }
+                            ]
+                        }
+                    else:
+                        resp = {"choices": [{"message": {"content": '{"summary": "analyzed via http"}'}}]}
+                out = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        srv = HTTPServer(("127.0.0.1", 0), H)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            self._install_mock_claude("fail")  # 若误调 claude 会直接失败
+            r = self._run_always_on(
+                extra_env={
+                    "ANALYZER_RUNNER": "http",
+                    "ORGANIZER_RUNNER": "http",
+                    "ANALYZER_MODEL": "fast-http",
+                    "ORGANIZER_MODEL": "strong-http",
+                    "DREAM_HTTP_URL": f"http://127.0.0.1:{port}/v1/chat/completions",
+                }
+            )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self._claude_call_count(), 0)
+        self.assertEqual(stage_calls["probe"], 2)
+        self.assertEqual(stage_calls["analyzer"], 2)
+        self.assertEqual(stage_calls["organizer"], 1)
+        self.assertIn(
+            "Added by full-HTTP analyzer.",
+            (self.kb_dir / "projects" / "demo" / "rules.md").read_text(encoding="utf-8"),
+        )
         self.assertEqual(self._read_status()["status"], "success")
 
     def test_model_preflight_can_be_disabled(self):

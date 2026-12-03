@@ -103,11 +103,12 @@ if [ ! -f "$KB_DIR/.dream/always-on.env" ]; then
 # 使用 := 赋值，允许命令行环境变量临时覆盖（如 MIN_IDLE_MINUTES=0）。
 
 : "${DREAM_RUNNER:=auto}"
-# 按角色选 runner（可选）：analyzer=claude|codex|kimi；organizer 还可 =http（打 magpie）。不设则用 DREAM_RUNNER。
+# 按角色选 runner（可选）：analyzer 与 organizer 均支持 claude|codex|kimi|http（沙箱 5 文件工具循环）。不设则用 DREAM_RUNNER。
 : "${ANALYZER_RUNNER:=${DREAM_RUNNER}}"
 : "${ORGANIZER_RUNNER:=${DREAM_RUNNER}}"
 : "${DREAM_HTTP_URL:=http://127.0.0.1:3425/v1/chat/completions}"
 : "${DREAM_HTTP_KEY:=}"
+: "${DREAM_HTTP_MAX_TURNS:=36}"
 : "${ANALYZER_MODEL:=}"
 : "${ORGANIZER_MODEL:=}"
 : "${ANALYZER_MAX_BUDGET_USD:=10.00}"

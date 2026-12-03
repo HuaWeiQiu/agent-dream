@@ -41,7 +41,6 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
-from dream_yaml import _line_indent, _starts_unclosed_quote  # 共享解析器唯一真源
 
 # ---------------------------------------------------------------------------
 # 常量
@@ -52,6 +51,7 @@ from dream_yaml import _line_indent, _starts_unclosed_quote  # 共享解析器�
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
+from dream_yaml import _line_indent, _starts_unclosed_quote  # noqa: E402
 try:
     import dream_governance
 except ImportError:

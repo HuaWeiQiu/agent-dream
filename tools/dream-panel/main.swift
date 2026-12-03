@@ -36,8 +36,13 @@ func freePort() -> UInt16 {
 
 let port = freePort()
 let proc = Process()
-proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-proc.arguments = [script.path, "--serve", String(port), "--no-browser"]
+proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+proc.arguments = ["python3", script.path, "--serve", String(port), "--no-browser"]
+var env = ProcessInfo.processInfo.environment
+let preferredPath = "/opt/homebrew/bin:/usr/local/bin"
+let fallbackPath = "/usr/bin:/bin"
+env["PATH"] = env["PATH"].map { "\(preferredPath):\($0):\(fallbackPath)" } ?? "\(preferredPath):\(fallbackPath)"
+proc.environment = env
 proc.standardOutput = FileHandle.nullDevice
 proc.standardError = FileHandle.nullDevice
 try? proc.run()

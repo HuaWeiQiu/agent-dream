@@ -278,7 +278,7 @@ def _parse_sim_proposals(kb_root: Path) -> List[Dict[str, str]]:
 
 
 def _iter_project_md_files(kb_root: Path, branch: str) -> List[Path]:
-    """List markdown files under a tree branch (e.g. 'projects/kt-signal' or 'lessons').
+    """List markdown files under a tree branch (e.g. 'projects/my-app' or 'lessons').
 
     Walks the live filesystem instead of the graph cache so freshly added (not yet
     indexed) notes are included. Hidden directories and .dream/ are excluded.

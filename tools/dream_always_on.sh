@@ -42,16 +42,17 @@ if [ -f "$ENV_FILE" ]; then
 fi
 
 # 默认参数（均可在 always-on.env 或环境变量覆盖）
-DREAM_RUNNER="${DREAM_RUNNER:-auto}"                           # auto | claude | codex（旧全局值，作为两角色的默认）
-# 按角色选 runner：analyzer 必须是能读写文件的 CLI；organizer 额外允许 http（纯文本任务）。
+DREAM_RUNNER="${DREAM_RUNNER:-auto}"                           # auto | claude | codex | kimi | http（旧全局值，作为两角色的默认）
+# 按角色选 runner：analyzer 与 organizer 均支持 claude / codex / kimi / http（沙箱化文件工具循环）。
 # 未设置时回落到 DREAM_RUNNER，老配置无感。
-ANALYZER_RUNNER="${ANALYZER_RUNNER:-${DREAM_RUNNER}}"          # auto | claude | codex | kimi
+ANALYZER_RUNNER="${ANALYZER_RUNNER:-${DREAM_RUNNER}}"          # auto | claude | codex | kimi | http
 ORGANIZER_RUNNER="${ORGANIZER_RUNNER:-${DREAM_RUNNER}}"        # auto | claude | codex | kimi | http
-ANALYZER_MODEL="${ANALYZER_MODEL:-}"                           # 留空=使用 CLI 默认模型
-ORGANIZER_MODEL="${ORGANIZER_MODEL:-}"                         # 留空=使用 CLI 默认模型
-# http runner（organizer 专用）：打 OpenAI 兼容端点，本机 magpie 默认地址；key 可空
+ANALYZER_MODEL="${ANALYZER_MODEL:-}"                           # 留空=使用 CLI 默认模型；http 必填
+ORGANIZER_MODEL="${ORGANIZER_MODEL:-}"                         # 留空=使用 CLI 默认模型；http 必填
+# http runner：直连 OpenAI 兼容网关（沙箱化 5 文件工具循环）；key 可空
 DREAM_HTTP_URL="${DREAM_HTTP_URL:-http://127.0.0.1:3425/v1/chat/completions}"
 DREAM_HTTP_KEY="${DREAM_HTTP_KEY:-}"
+DREAM_HTTP_MAX_TURNS="${DREAM_HTTP_MAX_TURNS:-36}"
 ANALYZER_MAX_BUDGET_USD="${ANALYZER_MAX_BUDGET_USD:-10.00}"
 ORGANIZER_MAX_BUDGET_USD="${ORGANIZER_MAX_BUDGET_USD:-10.00}"
 ANALYZER_CONCURRENCY="${ANALYZER_CONCURRENCY:-2}"
@@ -227,7 +228,9 @@ if [ "$MODE" = "status" ]; then
   echo "REPO_DIR: $REPO_DIR"
   echo "ENV_FILE: $ENV_FILE ($( [ -f "$ENV_FILE" ] && echo present || echo default ))"
   echo "ANALYZER: ${ANALYZER_RUNNER:-auto}/${ANALYZER_MODEL:-<default>}   ORGANIZER: ${ORGANIZER_RUNNER:-auto}/${ORGANIZER_MODEL:-<default>}"
-  [ "${ORGANIZER_RUNNER:-}" = "http" ] && echo "HTTP:     $DREAM_HTTP_URL (key=$([ -n "$DREAM_HTTP_KEY" ] && echo set || echo none))"
+  if [ "${ANALYZER_RUNNER:-}" = "http" ] || [ "${ORGANIZER_RUNNER:-}" = "http" ]; then
+    echo "HTTP:     $DREAM_HTTP_URL (key=$([ -n "$DREAM_HTTP_KEY" ] && echo set || echo none), max_turns=${DREAM_HTTP_MAX_TURNS:-36})"
+  fi
   echo "PREFLIGHT: $( [ "${DREAM_PREFLIGHT_MODELS:-1}" = "1" ] && echo "on (timeout=${DREAM_PREFLIGHT_TIMEOUT_SEC:-90}s budget=\$${DREAM_PREFLIGHT_BUDGET_USD:-0.50})" || echo "off" )"
   echo "LOCK:     $( [ -d "$LOCK_DIR" ] && echo "ACTIVE (pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || echo ?))" || echo "free" )"
   python3 - "$STATUS_FILE" "$MAX_CONSECUTIVE_FAILURES" << 'PY'
@@ -307,7 +310,7 @@ release_lock() {
 }
 
 # resolve_runner <role>：把角色的 runner 配置解析成可执行名。
-#   http 是虚拟 runner（不检查 PATH，只在 organizer 角色合法，由调用方校验）
+#   http 是虚拟 runner（不检查 PATH，通过 tools/dream_http_chat.py 沙箱文件工具循环执行）
 #   auto 按 claude > codex > kimi 顺序找第一个存在的 CLI
 # 输出 runner 名；找不到输出空串（调用方按 error_no_runner 处理）
 resolve_runner() {
@@ -448,7 +451,7 @@ RUNNER_ORGANIZER="$(resolve_runner organizer || true)"
 
 # 配置校验全部在 dry-run 之前：dry-run 也要能看见配置错误，不能假装能跑
 if [ -z "$RUNNER_ANALYZER" ]; then
-  echo "ERROR: analyzer runner not found (ANALYZER_RUNNER=$ANALYZER_RUNNER; need claude/codex/kimi in PATH)" >&2
+  echo "ERROR: analyzer runner not found (ANALYZER_RUNNER=$ANALYZER_RUNNER; need claude/codex/kimi/http)" >&2
   if [ "$ANALYZER_RUNNER" = "auto" ]; then
     write_status "error_no_runner" "no headless runner (claude/codex/kimi) in PATH"  # 环境问题，计入熔断
   fi
@@ -458,14 +461,13 @@ if [ -z "$RUNNER_ORGANIZER" ]; then
   echo "ERROR: organizer runner not found (ORGANIZER_RUNNER=$ORGANIZER_RUNNER; need claude/codex/kimi/http)" >&2
   exit 1  # 配置错误不写 status：不是运行失败，不该计入熔断
 fi
-# analyzer 配 http 直接拒：它要读 transcript 写笔记，http 没有文件工具
-if [ "$RUNNER_ANALYZER" = "http" ]; then
-  echo "ERROR: http runner is organizer-only (analyzer needs file Read/Write tools)" >&2
+# http runner 必须显式指定模型 id（没有 CLI 默认值可回落）
+if [ "$RUNNER_ANALYZER" = "http" ] && [ -z "$ANALYZER_MODEL" ]; then
+  echo "ERROR: ANALYZER_RUNNER=http requires ANALYZER_MODEL (e.g. glm-5.3-flash)" >&2
   exit 1  # 配置错误不写 status：不是运行失败，不该计入熔断
 fi
-# organizer=http 必须有模型 id（没有 CLI 默认值可回落）
 if [ "$RUNNER_ORGANIZER" = "http" ] && [ -z "$ORGANIZER_MODEL" ]; then
-  echo "ERROR: ORGANIZER_RUNNER=http requires ORGANIZER_MODEL (e.g. auto/glm-5.3)" >&2
+  echo "ERROR: ORGANIZER_RUNNER=http requires ORGANIZER_MODEL (e.g. glm-5.3)" >&2
   exit 1  # 配置错误不写 status：不是运行失败，不该计入熔断
 fi
 
@@ -500,14 +502,19 @@ runner_for_role() {
   esac
 }
 
-# http_chat <model> <prompt> <timeout_sec>：打 OpenAI 兼容端点（magpie），stdout 只输出正文。
-# 用法：out=$(http_chat "$model" "$prompt" 600)。非零退出=HTTP 错误或超时。key 可空。
-# 实现在 tools/dream_http_chat.py（python 标准库，3.9+），这里只做包装。
+# http_chat <model> <prompt> <timeout_sec> [extra_args...]：打 OpenAI 兼容端点。
+# 探针传 --probe-tools；真跑传 --kb-dir "$KB_DIR" --max-turns "$DREAM_HTTP_MAX_TURNS" 启用沙箱文件工具循环。
+# 密钥通过环境变量 DREAM_HTTP_KEY 传入，不暴露在 ps 命令行参数里。
 http_chat() {
   local model="$1" prompt_text="$2" tmo="${3:-600}"
-  [ -n "$model" ] || { echo "http runner requires ORGANIZER_MODEL" >&2; return 2; }
-  printf '%s' "$prompt_text" | python3 "$SCRIPT_DIR/dream_http_chat.py" \
-    --url "$DREAM_HTTP_URL" --key "$DREAM_HTTP_KEY" --model "$model" --timeout "$tmo"
+  if [ "$#" -ge 3 ]; then
+    shift 3
+  else
+    shift "$#"
+  fi
+  [ -n "$model" ] || { echo "http runner requires model" >&2; return 2; }
+  printf '%s' "$prompt_text" | DREAM_HTTP_KEY="$DREAM_HTTP_KEY" python3 "$SCRIPT_DIR/dream_http_chat.py" \
+    --url "$DREAM_HTTP_URL" --model "$model" --timeout "$tmo" "$@"
 }
 
 # ---- 1a. 模型可用性预检：在导出/快照/烧 analyzer token 之前，先用同一 runner+model 发最小请求 ----
@@ -547,8 +554,8 @@ probe_model() {
     out=$(cd "$KB_DIR" && run_with_timeout "$DREAM_PREFLIGHT_TIMEOUT_SEC" "${cmd[@]}" 2>&1)
     rc=$?
   elif [ "$runner" = "http" ]; then
-    # http 探针：直接打端点，30 秒内回任何正文即算通
-    out=$(http_chat "$model" "$PREFLIGHT_PROBE_MARKER: reply with exactly OK and nothing else." 30 2>&1)
+    # http 探针：附带 --probe-tools 验证端点/模型接受 tools schema，遵循 DREAM_PREFLIGHT_TIMEOUT_SEC
+    out=$(http_chat "$model" "$PREFLIGHT_PROBE_MARKER: reply with exactly OK and nothing else." "${DREAM_PREFLIGHT_TIMEOUT_SEC:-90}" --probe-tools 2>&1)
     rc=$?
   else
     echo "ERROR: unsupported runner '$runner' for role $role" >&2
@@ -565,12 +572,14 @@ probe_model() {
 preflight_models() {
   [ "${DREAM_PREFLIGHT_MODELS:-1}" = "1" ] || { echo "model preflight disabled (DREAM_PREFLIGHT_MODELS=0)"; return 0; }
   echo "--- Model Preflight ---"
-  local probe_list=() seen="" spec role model
-  # analyzer 与 organizer 同模型时只探一次；去重键用 model（空=default 用 <default>）
+  local probe_list=() seen="" spec role model rname key
+  # analyzer 与 organizer 仅在 runner 与 model 完全相同时去重只探一次；
+  # 避免不同 runner（如 claude + codex/kimi/http）同名/同默认模型被误跳过
   for spec in "analyzer:$ANALYZER_MODEL" "organizer:$ORGANIZER_MODEL"; do
     role="${spec%%:*}"
     model="${spec#*:}"
-    local key="${model:-<default>}"
+    rname="$(runner_for_role "$role")"
+    key="${rname}|${model:-<default>}"
     case ",$seen," in *",$key,"*) continue ;; esac
     seen="$seen,$key"
     probe_list+=("$role|$model")
@@ -696,9 +705,7 @@ run_llm_prompt() {
     printf '%s' "$prompt_text" | "${cmd[@]}"
   elif [ "$runner" = "kimi" ]; then
     # Kimi Code 非交互：-m 别名(-p 之前) -p "<prompt>" -y 自动批准；cwd 决定工作区。
-    # 注意：-m 的值必须是 ~/.kimi-code/config.toml 的 [models."..."] 键（如 magpie/auto/glm-5.3-flash），
-    # 不是 magpie 的 raw id。留空用 kimi 默认模型。本机 2026-12-03 实测 -p 对所有模型返回
-    # "Prompt turn ended with reason: failed"——preflight 会在真跑前拦住，不会烧 analyzer。
+    # 注意：-m 的值必须是 ~/.kimi-code/config.toml 中配置的模型键名，留空用 kimi 默认模型。
     local cmd=(kimi -y --add-dir "$KB_DIR")
     if [ -n "$model" ]; then
       cmd+=(-m "$model")
@@ -706,8 +713,8 @@ run_llm_prompt() {
     cmd+=(-p "$prompt_text")
     (cd "$KB_DIR" && "${cmd[@]}")
   elif [ "$runner" = "http" ]; then
-    # organizer 专用（主流程已拒 analyzer=http）；budget 在 http 模式不生效（magpie 侧有配额）
-    http_chat "$model" "$prompt_text" 900
+    # 沙箱化 5 文件工具 Agent 循环（glob/grep/read_file/edit_file/write_file，严格锁死在 $KB_DIR 内）
+    http_chat "$model" "$prompt_text" 900 --kb-dir "$KB_DIR" --max-turns "${DREAM_HTTP_MAX_TURNS:-36}"
   else
     echo "ERROR: unsupported runner '$runner' for role $role" >&2
     return 1

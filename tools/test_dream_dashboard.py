@@ -49,22 +49,160 @@ class WriteConfigTestCase(unittest.TestCase):
         # 备份存在
         self.assertTrue(Path(r["backup"]).is_file())
 
-    def test_rejects_injection_non_whitelist_and_analyzer_http(self) -> None:
+    def test_rejects_injection_non_whitelist_and_bad_types(self) -> None:
+        before_baks = list(self.env.parent.glob("always-on.env.bak-*"))
         r = dd.write_config(
             self.kb,
             {
-                "ANALYZER_RUNNER": "http",            # analyzer 不能 http
-                "ANALYZER_MODEL": 'x"$(rm -rf /)',   # 注入
-                "KB_DIR": "/tmp",                    # 非白名单
-                "ORGANIZER_RUNNER": " nonsense",     # 非法 runner
+                "ANALYZER_MODEL": 'x"$(rm -rf /)',        # 双引号/$ 注入
+                "ORGANIZER_MODEL": "glm-5.3\nrm -rf /",   # ASCII 换行注入
+                "DREAM_HTTP_URL": "file:///etc/passwd",   # 非 http(s) scheme
+                "DREAM_HTTP_KEY": "a\u2028b",             # Unicode 行分隔符（splitlines 会裂行）
+                "KB_DIR": "/tmp",                         # 非白名单
+                "ORGANIZER_RUNNER": " nonsense",          # 非法 runner
+                "ANALYZER_CONCURRENCY": "٢",              # 非 ASCII 数字
+                "MIN_HOURS": 12,                          # 非字符串
+                "MAX_SESSIONS": "</script><img src=x>",   # HTML/XSS 标签
             },
         )
         self.assertEqual(r["changed"], [])
-        self.assertEqual(sorted(r["skipped"]), ["ANALYZER_MODEL", "ANALYZER_RUNNER", "KB_DIR", "ORGANIZER_RUNNER"])
-        # env 未被改动（没有 changed 也会写回原文——这里只验证没有注入内容）
+        self.assertIsNone(r["backup"])
+        self.assertEqual(
+            sorted(r["skipped"]),
+            [
+                "ANALYZER_CONCURRENCY",
+                "ANALYZER_MODEL",
+                "DREAM_HTTP_KEY",
+                "DREAM_HTTP_URL",
+                "KB_DIR",
+                "MAX_SESSIONS",
+                "MIN_HOURS",
+                "ORGANIZER_MODEL",
+                "ORGANIZER_RUNNER",
+            ],
+        )
+        # 全部被拒时不创建多余备份，且 env 未被污染
+        self.assertEqual(list(self.env.parent.glob("always-on.env.bak-*")), before_baks)
         text = self.env.read_text(encoding="utf-8")
         self.assertNotIn("rm -rf", text)
         self.assertNotIn("KB_DIR", text)
+
+    def test_allows_analyzer_http_runner_and_spaced_model_id(self) -> None:
+        r = dd.write_config(
+            self.kb,
+            {
+                "ANALYZER_RUNNER": "http",
+                "DREAM_RUNNER": "http",
+                "ANALYZER_MODEL": "provider/GLM 5.3",
+                "DREAM_HTTP_URL": "http://127.0.0.1:3425/v1/chat/completions",
+            },
+        )
+        self.assertEqual(
+            sorted(r["changed"]),
+            ["ANALYZER_MODEL", "ANALYZER_RUNNER", "DREAM_HTTP_URL", "DREAM_RUNNER"],
+        )
+        self.assertEqual(r["skipped"], [])
+        text = self.env.read_text(encoding="utf-8")
+        self.assertIn(': "${ANALYZER_RUNNER:=http}"', text)
+        self.assertIn(': "${DREAM_RUNNER:=http}"', text)
+        self.assertIn(': "${ANALYZER_MODEL:=provider/GLM 5.3}"', text)
+
+    def test_post_config_csrf_host_and_content_type_guards(self) -> None:
+        import threading
+        import urllib.error
+        import urllib.request
+        from http.server import HTTPServer
+
+        # 起一个真实 server 在随机空闲端口，验证 Host / Sec-Fetch-Site / Origin / Content-Type 防护
+        srv_holder: list[HTTPServer] = []
+        orig_http_server = __import__("http.server", fromlist=["HTTPServer"]).HTTPServer
+
+        class CapturingServer(orig_http_server):
+            def __init__(self, addr, handler):
+                super().__init__(addr, handler)
+                srv_holder.append(self)
+
+        import http.server as hs
+
+        orig = hs.HTTPServer
+        hs.HTTPServer = CapturingServer
+        t = threading.Thread(target=dd._serve, args=(self.kb, 0, False), daemon=True)
+        try:
+            t.start()
+            import time
+
+            for _ in range(50):
+                if srv_holder:
+                    break
+                time.sleep(0.02)
+            self.assertTrue(srv_holder, "dashboard server did not start")
+            srv = srv_holder[0]
+            port = srv.server_port
+            url = f"http://127.0.0.1:{port}/api/config"
+
+            # 1) 跨站 Origin 必须 403
+            req1 = urllib.request.Request(
+                url,
+                data=b'{"ANALYZER_MODEL":"evil"}',
+                headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as cm1:
+                urllib.request.urlopen(req1, timeout=5)
+            self.assertEqual(cm1.exception.code, 403)
+            cm1.exception.close()
+
+            # 2) text/plain（绕过 CORS 预检的 simple request）必须 415
+            req2 = urllib.request.Request(
+                url,
+                data=b'{"ANALYZER_MODEL":"evil"}',
+                headers={"Content-Type": "text/plain"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as cm2:
+                urllib.request.urlopen(req2, timeout=5)
+            self.assertEqual(cm2.exception.code, 415)
+            cm2.exception.close()
+
+            # 3) Sec-Fetch-Site: cross-site 必须 403
+            req_sfs = urllib.request.Request(
+                url,
+                data=b'{"ANALYZER_MODEL":"evil"}',
+                headers={"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as cm_sfs:
+                urllib.request.urlopen(req_sfs, timeout=5)
+            self.assertEqual(cm_sfs.exception.code, 403)
+            cm_sfs.exception.close()
+
+            # 4) 非法 Host（DNS Rebinding）必须 403
+            req_host = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/status.json",
+                headers={"Host": f"attacker.example:{port}"},
+                method="GET",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as cm_host:
+                urllib.request.urlopen(req_host, timeout=5)
+            self.assertEqual(cm_host.exception.code, 403)
+            cm_host.exception.close()
+
+            # 5) 同源 Origin + application/json 正常 200
+            req3 = urllib.request.Request(
+                url,
+                data=b'{"ANALYZER_CONCURRENCY":"4"}',
+                headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req3, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                data = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(data["changed"], ["ANALYZER_CONCURRENCY"])
+            self.assertIn(': "${ANALYZER_CONCURRENCY:=4}"', self.env.read_text(encoding="utf-8"))
+            srv.shutdown()
+            t.join(timeout=3)
+        finally:
+            hs.HTTPServer = orig
 
     def test_appends_when_key_missing(self) -> None:
         r = dd.write_config(self.kb, {"MIN_HOURS": "24"})

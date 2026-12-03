@@ -196,7 +196,8 @@ def _distill_config(kb: Path) -> Dict[str, Any]:
     env = kb / ".dream" / "always-on.env"
     vals: Dict[str, str] = {}
     if env.is_file():
-        for line in env.read_text(encoding="utf-8", errors="replace").splitlines():
+        for line in env.read_text(encoding="utf-8", errors="replace").split("\n"):
+            line = line.rstrip("\r")
             m = re.match(r'^\s*:\s*"\$\{(\w+):=([^}]*)\}"', line)
             if m:
                 v = m.group(2)
@@ -213,7 +214,8 @@ def _distill_config(kb: Path) -> Dict[str, Any]:
         "default_runner": dr,
         "analyzer": {"runner": ar, "model": g("ANALYZER_MODEL") or "", "explicit": g("ANALYZER_RUNNER") or ""},
         "organizer": {"runner": orr, "model": g("ORGANIZER_MODEL") or "", "explicit": g("ORGANIZER_RUNNER") or ""},
-        "http_url": g("DREAM_HTTP_URL") if orr == "http" else None,
+        "http_url": g("DREAM_HTTP_URL") if (ar == "http" or orr == "http") else None,
+        "raw_http_url": g("DREAM_HTTP_URL") or "",
         "concurrency": g("ANALYZER_CONCURRENCY") or "1",
         "budget_usd": {"analyzer": g("ANALYZER_MAX_BUDGET_USD") or "0", "organizer": g("ORGANIZER_MAX_BUDGET_USD") or "0"},
         "min_hours": g("MIN_HOURS") or "20",
@@ -225,41 +227,70 @@ def _distill_config(kb: Path) -> Dict[str, Any]:
 CONFIG_EDITABLE = {
     "DREAM_RUNNER", "ANALYZER_RUNNER", "ORGANIZER_RUNNER",
     "ANALYZER_MODEL", "ORGANIZER_MODEL",
-    "DREAM_HTTP_URL", "DREAM_HTTP_KEY",
+    "DREAM_HTTP_URL", "DREAM_HTTP_KEY", "DREAM_HTTP_MAX_TURNS",
     "ANALYZER_CONCURRENCY", "ANALYZER_MAX_BUDGET_USD", "ORGANIZER_MAX_BUDGET_USD",
     "MIN_HOURS", "MIN_IDLE_MINUTES", "MAX_SESSIONS", "MAX_EST_TOKENS",
 }
 _VALID_RUNNER = {"auto", "claude", "codex", "kimi", "http"}
+_INT_KEYS = {
+    "ANALYZER_CONCURRENCY", "MIN_HOURS", "MIN_IDLE_MINUTES",
+    "MAX_SESSIONS", "MAX_EST_TOKENS", "DREAM_HTTP_MAX_TURNS",
+}
+_FLOAT_KEYS = {"ANALYZER_MAX_BUDGET_USD", "ORGANIZER_MAX_BUDGET_USD"}
+_FORBIDDEN_ENV_CHARS = set('"$`\\}<>\n\r\t\x00\u0085\u2028\u2029')
 
 
-def write_config(kb: Path, patch: Dict[str, str]) -> Dict[str, Any]:
+def _is_safe_env_value(val: str) -> bool:
+    # 拒绝首尾空白、shell 元字符、HTML 标签符、控制字符（含 C0/C1/DEL）以及非 ASCII 空白/Unicode 行分隔符；
+    # 允许模型 id 中合法的内部普通空格（如 "provider/GLM 5.3"），由双引号赋值包裹安全承载。
+    if val != val.strip():
+        return False
+    for c in val:
+        cp = ord(c)
+        if c in _FORBIDDEN_ENV_CHARS or cp < 32 or (0x7F <= cp <= 0x9F):
+            return False
+        if c.isspace() and c != " ":
+            return False
+    return True
+
+
+def write_config(kb: Path, patch: Dict[str, Any]) -> Dict[str, Any]:
     """把 patch 写回 always-on.env 的 := 默认值。只改 CONFIG_EDITABLE 白名单内的键。
 
     - 行格式固定：`: "${KEY:=value}"`；不存在则追加到文件末尾
-    - 写前备份到 .dream/always-on.env.bak-<ts>（最多留 5 份）
-    - 返回 {"changed": [...], "skipped": [...], "backup": path}
+    - 严防 shell 注入与存储型 XSS：拒绝非字符串、首尾空白、引号/$ /反引号/反斜杠/右花括号/<>/控制字符与 Unicode 行分隔符
+    - 写前备份到 .dream/always-on.env.bak-<ts>（最多留 5 份；无改动时不写盘）
+    - 返回 {"changed": [...], "skipped": [...], "backup": path|None}
     """
     env = kb / ".dream" / "always-on.env"
     if not env.is_file():
         return {"changed": [], "skipped": list(patch), "error": "env file missing"}
-    lines = env.read_text(encoding="utf-8").splitlines()
+    raw_text = env.read_text(encoding="utf-8")
+    lines = [ln.rstrip("\r") for ln in raw_text.split("\n")]
+    if lines and lines[-1] == "":
+        lines.pop()
     changed: List[str] = []
     skipped: List[str] = []
     for key, val in patch.items():
-        if key not in CONFIG_EDITABLE:
+        if key not in CONFIG_EDITABLE or not isinstance(val, str):
             skipped.append(key)
             continue
-        if key.endswith("_RUNNER") and key != "DREAM_RUNNER" and val not in _VALID_RUNNER:
+        if key.endswith("_RUNNER") and val not in _VALID_RUNNER:
             skipped.append(key)
             continue
-        if key == "DREAM_RUNNER" and val not in {"auto", "claude", "codex", "kimi"}:
+        if not _is_safe_env_value(val):
             skipped.append(key)
             continue
-        if key == "ANALYZER_RUNNER" and val == "http":
-            skipped.append(key)  # analyzer 不能 http
+        if key in _INT_KEYS and not re.fullmatch(r"[0-9]+", val):
+            skipped.append(key)
             continue
-        # 值含 " 或 $ 或 ` 的拒掉（防注入到 bash 文件）
-        if any(c in val for c in '"$`\\'):
+        if key in _FLOAT_KEYS and not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", val):
+            skipped.append(key)
+            continue
+        if key == "DREAM_HTTP_URL" and val and not re.fullmatch(r"https?://[^\s]+", val):
+            skipped.append(key)
+            continue
+        if key == "DREAM_HTTP_KEY" and any(c.isspace() for c in val):
             skipped.append(key)
             continue
         # 值可以是普通值，或嵌套一层 ${OTHER}；后者要匹配到外层的 }" 而不是嵌套的 }
@@ -274,6 +305,8 @@ def write_config(kb: Path, patch: Dict[str, str]) -> Dict[str, Any]:
         if not hit:
             lines.append(f': "${{{key}:={val}}}"')
         changed.append(key)
+    if not changed:
+        return {"changed": [], "skipped": skipped, "backup": None}
     ts = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     bak = env.with_name(f"always-on.env.bak-{ts}")
     bak.write_text(env.read_text(encoding="utf-8"), encoding="utf-8")
@@ -284,12 +317,14 @@ def write_config(kb: Path, patch: Dict[str, str]) -> Dict[str, Any]:
             old.unlink()
         except OSError:
             pass
-    env.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    tmp = env.with_name(f".always-on.env.tmp.{os.getpid()}")
+    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.replace(tmp, env)
     return {"changed": changed, "skipped": skipped, "backup": str(bak)}
 
 
-def magpie_models(url: str, timeout: float = 3.0) -> List[str]:
-    """从 magpie /v1/models 拉 id 列表；端点不可达返回空。"""
+def gateway_models(url: str, timeout: float = 3.0) -> List[str]:
+    """从 OpenAI 兼容网关 /v1/models 拉模型 id 列表；端点不可达返回空。"""
     base = url.rsplit("/v1/", 1)[0] if "/v1/" in url else url.rstrip("/")
     try:
         import urllib.request
@@ -313,7 +348,7 @@ def notes_of(kb: Path, project: str, limit: int = 200) -> List[Dict[str, str]]:
     for line in idx.read_text(encoding="utf-8", errors="replace").splitlines():
         if line.startswith("## "):
             title = line[3:].strip()
-            # 形态："项目: kt-signal(描述)" / "跨项目经验(lessons/)" / "meta(SIM 提案账本)"
+            # 形态："项目: my-app(描述)" / "跨项目经验(lessons/)" / "meta(SIM 提案账本)"
             # 规则：先去尾括号，再按 ": " 切取最后一段，去尾 "/"，与 project 比
             core = re.sub(r"[（(].*$", "", title).strip().rstrip("/")
             name = core.split(": ", 1)[1].strip() if ": " in core else core
@@ -595,20 +630,20 @@ tr:hover td{background:var(--panel-2)}
     <div class="card" style="max-width:680px"><div class="hd"><div class="t">蒸馏配置</div><div class="sub">写回 ~/knowledge/.dream/always-on.env,自动备份 5 份</div></div>
       <div class="bd">
         <div class="field"><label>DREAM_RUNNER</label><select id="f_DREAM_RUNNER">
-          <option value="auto">auto（claude &gt; codex &gt; kimi）</option><option value="claude">claude</option><option value="codex">codex</option><option value="kimi">kimi</option></select>
+          <option value="auto">auto（claude &gt; codex &gt; kimi）</option><option value="claude">claude</option><option value="codex">codex</option><option value="kimi">kimi</option><option value="http">http（沙箱工具循环）</option></select>
           <div class="hint">两角色未单独设置时的默认</div></div>
         <h2 style="margin:14px 0 8px">Analyzer</h2>
         <div class="field"><label>runner</label><select id="f_ANALYZER_RUNNER">
-          <option value="">（同默认）</option><option value="claude">claude</option><option value="codex">codex</option><option value="kimi">kimi</option></select>
-          <div class="hint">必须有文件工具,不能 http</div></div>
-        <div class="field"><label>model</label><div style="display:flex;gap:8px"><input id="f_ANALYZER_MODEL" list="modelList" placeholder="留空=CLI 默认"><button class="btn" data-pick="f_ANALYZER_MODEL">拉取</button></div>
-          <div class="hint">claude 用 CLI 模型 id;kimi 用 config.toml 别名</div></div>
+          <option value="">（同默认）</option><option value="claude">claude</option><option value="codex">codex</option><option value="kimi">kimi</option><option value="http">http（沙箱工具循环）</option></select>
+          <div class="hint">http 通过沙箱 5 文件工具直连 OpenAI 兼容网关</div></div>
+        <div class="field"><label>model</label><div style="display:flex;gap:8px"><input id="f_ANALYZER_MODEL" list="modelList" placeholder="留空=CLI 默认;http 必填"><button class="btn" data-pick="f_ANALYZER_MODEL">拉取</button></div>
+          <div class="hint">claude 用 CLI 模型 id;http 用网关模型 id;kimi 用 config.toml 别名</div></div>
         <h2 style="margin:14px 0 8px">Organizer</h2>
         <div class="field"><label>runner</label><select id="f_ORGANIZER_RUNNER">
-          <option value="">（同默认）</option><option value="claude">claude</option><option value="codex">codex</option><option value="kimi">kimi</option><option value="http">http（magpie）</option></select>
-          <div class="hint">http 直接打 OpenAI 兼容端点</div></div>
+          <option value="">（同默认）</option><option value="claude">claude</option><option value="codex">codex</option><option value="kimi">kimi</option><option value="http">http（沙箱工具循环）</option></select>
+          <div class="hint">http 通过沙箱 5 文件工具直连 OpenAI 兼容端点</div></div>
         <div class="field"><label>model</label><div style="display:flex;gap:8px"><input id="f_ORGANIZER_MODEL" list="modelList" placeholder="http 必填"><button class="btn" data-pick="f_ORGANIZER_MODEL">拉取</button></div>
-          <div class="hint">http 用 magpie raw id（如 auto/glm-5.3）</div></div>
+          <div class="hint">http 用网关 raw id（如 auto/glm-5.3）</div></div>
         <datalist id="modelList"></datalist>
         <h2 style="margin:14px 0 8px">预算与节奏</h2>
         <div class="field"><label>并发路数</label><input id="f_ANALYZER_CONCURRENCY" type="number" min="1" max="8"></div>
@@ -735,10 +770,15 @@ setV('f_ORGANIZER_MAX_BUDGET_USD', (C0.budget_usd||{}).organizer); setV('f_MIN_H
 
 let modelCache = null;
 document.querySelectorAll('[data-pick]').forEach(b => b.onclick = async () => {
-  if (!modelCache) { $('cfgStatus').textContent = '拉取模型列表…'; modelCache = await (await fetch('/api/models')).json(); $('modelList').innerHTML = modelCache.map(m=>`<option value="${m}">`).join(''); }
+  if (!modelCache) {
+    $('cfgStatus').textContent = '拉取模型列表…';
+    modelCache = await (await fetch('/api/models')).json();
+    const dl = $('modelList'); dl.textContent = '';
+    for (const m of modelCache) { const opt = document.createElement('option'); opt.value = m; dl.appendChild(opt); }
+  }
   const inp = $(b.dataset.pick); inp.focus();
   if (!inp.value && modelCache.length) inp.value = modelCache[0];
-  $('cfgStatus').textContent = modelCache.length ? modelCache.length+' 个模型,可下拉/手输' : 'magpie 不可达,手输模型 id';
+  $('cfgStatus').textContent = modelCache.length ? modelCache.length+' 个模型,可下拉/手输' : '网关不可达,手输模型 id';
 });
 $('saveCfg').onclick = async () => {
   const g = id => $(id).value.trim();
@@ -771,18 +811,32 @@ def _serve(kb: Optional[Path], port: int, open_browser: bool) -> int:
             self.end_headers()
             self.wfile.write(body)
 
+        def _host_allowed(self) -> bool:
+            actual_port = self.server.server_port
+            host = (self.headers.get("Host") or "").strip().lower()
+            return host in {f"127.0.0.1:{actual_port}", f"localhost:{actual_port}"}
+
         def do_GET(self) -> None:  # noqa: N802
+            if not self._host_allowed():
+                self._send(403, b"forbidden host", "text/plain")
+                return
             path = self.path.split("?", 1)[0]
             if path in ("/", "/index.html"):
-                data = json.dumps(collect(kb), ensure_ascii=False)
+                # 转义 </ 及 Unicode 行分隔符，防止 <script> 内嵌 JSON 逃逸触发 XSS
+                data = (
+                    json.dumps(collect(kb), ensure_ascii=False)
+                    .replace("</", "<\\/")
+                    .replace("\u2028", "\\u2028")
+                    .replace("\u2029", "\\u2029")
+                )
                 html = HTML.replace("__DATA__", data)
                 self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
             elif path == "/api/status.json":
                 self._send(200, json.dumps(collect(kb), ensure_ascii=False, indent=2).encode("utf-8"), "application/json; charset=utf-8")
             elif path == "/api/models":
                 cfg = _distill_config(kb)
-                base_url = cfg.get("http_url") or "http://127.0.0.1:3425/v1/chat/completions"
-                self._send(200, json.dumps(magpie_models(base_url), ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+                base_url = cfg.get("raw_http_url") or cfg.get("http_url") or "http://127.0.0.1:3425/v1/chat/completions"
+                self._send(200, json.dumps(gateway_models(base_url), ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
             elif path == "/api/notes":
                 from urllib.parse import parse_qs, urlparse
 
@@ -793,11 +847,40 @@ def _serve(kb: Optional[Path], port: int, open_browser: bool) -> int:
                 self._send(404, b"not found", "text/plain")
 
         def do_POST(self) -> None:  # noqa: N802
+            if not self._host_allowed():
+                self._send(403, b'{"error":"forbidden host"}', "application/json")
+                return
             path = self.path.split("?", 1)[0]
             if path != "/api/config":
                 self._send(404, b"not found", "text/plain")
                 return
-            n = int(self.headers.get("Content-Length", "0"))
+            # 防跨站 CSRF 与 DNS Rebinding：校验 Host、Sec-Fetch-Site、同源 Origin/Referer 并强制 application/json
+            sec_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_site and sec_site not in {"same-origin", "none"}:
+                self._send(403, b'{"error":"forbidden sec-fetch-site"}', "application/json")
+                return
+            actual_port = self.server.server_port
+            allowed_origins = {f"http://127.0.0.1:{actual_port}", f"http://localhost:{actual_port}"}
+            origin = (self.headers.get("Origin") or "").strip().rstrip("/")
+            if origin and origin not in allowed_origins:
+                self._send(403, b'{"error":"forbidden origin"}', "application/json")
+                return
+            referer = (self.headers.get("Referer") or "").strip()
+            if not origin and referer and not any(referer.startswith(o + "/") or referer == o for o in allowed_origins):
+                self._send(403, b'{"error":"forbidden referer"}', "application/json")
+                return
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                self._send(415, b'{"error":"content-type must be application/json"}', "application/json")
+                return
+            try:
+                n = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send(400, b'{"error":"bad content-length"}', "application/json")
+                return
+            if n < 0 or n > 65536:
+                self._send(413, b'{"error":"payload too large"}', "application/json")
+                return
             try:
                 patch = json.loads(self.rfile.read(n).decode("utf-8"))
             except Exception:
@@ -811,7 +894,7 @@ def _serve(kb: Optional[Path], port: int, open_browser: bool) -> int:
             self._send(200, json.dumps(res, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
 
     srv = HTTPServer(("127.0.0.1", port), H)
-    url = f"http://127.0.0.1:{port}/"
+    url = f"http://127.0.0.1:{srv.server_port}/"
     print(f"agent-dream dashboard → {url}   (Ctrl-C 停)", flush=True)
     if open_browser:
         import webbrowser

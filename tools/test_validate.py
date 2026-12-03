@@ -333,7 +333,7 @@ metadata:
         """
         fm = (
             "---\n"
-            "name: artex-same-auditor-loop\n"
+            "name: sample-same-auditor-loop\n"
             'description: "每修完一批交回同一个审计员"的复用式审计闭环——连续六轮\n'
             "metadata:\n"
             "  type: method\n"
@@ -347,11 +347,11 @@ metadata:
         (self.root / ".dream" / "transcripts" / "2026-11-17-demo.txt.part2of2").write_text(
             "Assistant: 病灶不是某次手滑，是流程本身。\n", encoding="utf-8"
         )
-        self.write_note("artex-same-auditor-loop", fm + "正文。\n")
+        self.write_note("sample-same-auditor-loop", fm + "正文。\n")
         # 严格布局要求新笔记被 _index 收录，否则报断链（与 parser 无关）；
         # 本测试只创建了这一篇笔记，索引不得引用不存在的 good-note。
         (self.root / "_index.md").write_text(
-            "# Index\n- [[artex-same-auditor-loop]] — 审计闭环\n",
+            "# Index\n- [[sample-same-auditor-loop]] — 审计闭环\n",
             encoding="utf-8",
         )
 
