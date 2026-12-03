@@ -126,6 +126,18 @@ def _line_indent(raw: str) -> int:
 
 
 def _starts_unclosed_quote(val: str) -> Optional[str]:
+    """判断值是否以"未闭合的引号字符串"开头，返回引号字符或 None。
+
+    与 dream_governance._starts_unclosed_quote 保持逐字一致（两处为同一解析器的
+    副本；governance 为底层被本模块 import，不能反向引用）。
+
+    关键区分（回归修复）：`key: "foo"bar` 与 `key: 'foo'bar` 是本库手写实践中
+    常见的"裸标量内含引号字符"——引号在其中间已闭合、后面紧跟正文。
+    这种形态不是多行引号字符串，不得进入续行模式；否则后续整段缩进子键
+    （source_quote / valid_from / confidence 等）会被吞成续行，
+    导致合法笔记被硬闸门误杀。
+    真正未闭合的 `key: "foo` 仍返回引号，保留多行引号续行能力。
+    """
     v = val.strip()
     if len(v) < 1 or v[0] not in ('"', "'"):
         return None
@@ -133,7 +145,6 @@ def _starts_unclosed_quote(val: str) -> Optional[str]:
     if len(v) == 1:
         return q
     if q == '"':
-        # Check whether the closing quote is unescaped
         escaped = False
         for i in range(1, len(v)):
             ch = v[i]
@@ -142,20 +153,17 @@ def _starts_unclosed_quote(val: str) -> Optional[str]:
             elif ch == "\\":
                 escaped = True
             elif ch == '"':
-                rest = v[i + 1:].strip()
-                if not rest or rest.startswith("#"):
-                    return None
+                # 真正闭合（后为空/注释）与"闭合后紧跟正文"（裸标量含引号）
+                # 都不是多行引号串；只有扫到末尾仍未闭合才返回引号。
+                return None
         return '"'
-    # Single-quoted YAML: '' escapes a literal single quote
     i = 1
     while i < len(v):
         if v[i] == "'":
             if i + 1 < len(v) and v[i + 1] == "'":
                 i += 2
                 continue
-            rest = v[i + 1:].strip()
-            if not rest or rest.startswith("#"):
-                return None
+            return None  # 同上：闭合或闭合后接正文，均非多行引号串
         i += 1
     return "'"
 

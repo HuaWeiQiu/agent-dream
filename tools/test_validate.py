@@ -324,6 +324,84 @@ metadata:
         self.assertEqual(rc_ok, 0, out_ok)
         self.assertIn("PASS", out_ok)
 
+    def test_quote_inside_plain_scalar_does_not_swallow_following_keys(self):
+        """回归：`key: "foo"bar` / `key: 'foo'bar` 是裸标量内含引号字符，不是多行引号串。
+
+        真实库曾因 parser 把这种形态误判为"未闭合引号"，把后续整段缩进子键
+        （source_quote / valid_from / confidence）吞成续行，导致两篇合法笔记被硬闸门
+        误杀为"缺字段"。本测试锁定：子键必须完整解析，且两个 parser 副本行为一致。
+        """
+        fm = (
+            "---\n"
+            "name: artex-same-auditor-loop\n"
+            'description: "每修完一批交回同一个审计员"的复用式审计闭环——连续六轮\n'
+            "metadata:\n"
+            "  type: method\n"
+            "  source_document: 2026-11-17-demo.txt.part2of2\n"
+            '  source_location: "真正要用,怎么做"段(五步回答)\n'
+            "  source_quote: 病灶不是某次手滑，是流程本身。\n"
+            "  valid_from: 2026-11-16\n"
+            "  confidence: high\n"
+            "---\n"
+        )
+        (self.root / ".dream" / "transcripts" / "2026-11-17-demo.txt.part2of2").write_text(
+            "Assistant: 病灶不是某次手滑，是流程本身。\n", encoding="utf-8"
+        )
+        self.write_note("artex-same-auditor-loop", fm + "正文。\n")
+        # 严格布局要求新笔记被 _index 收录，否则报断链（与 parser 无关）；
+        # 本测试只创建了这一篇笔记，索引不得引用不存在的 good-note。
+        (self.root / "_index.md").write_text(
+            "# Index\n- [[artex-same-auditor-loop]] — 审计闭环\n",
+            encoding="utf-8",
+        )
+
+        for mod in (validate, __import__("dream_governance")):
+            fm_text, _ = mod.split_frontmatter(fm)
+            _, meta = mod.parse_frontmatter(fm_text)
+            self.assertEqual(meta.get("source-quote"), "病灶不是某次手滑，是流程本身。", mod.__name__)
+            self.assertEqual(meta.get("valid-from"), "2026-11-16", mod.__name__)
+            self.assertEqual(meta.get("confidence"), "high", mod.__name__)
+            self.assertEqual(meta.get("source-document"), "2026-11-17-demo.txt.part2of2", mod.__name__)
+            # 单引号变体同样不得进入续行模式
+            self.assertIsNone(mod._starts_unclosed_quote("'foo'bar"), mod.__name__)
+            self.assertIsNone(mod._starts_unclosed_quote('"foo"bar'), mod.__name__)
+            # 真正未闭合仍须保留多行引号续行能力（防止修过头）
+            self.assertEqual(mod._starts_unclosed_quote('"foo'), '"', mod.__name__)
+            self.assertEqual(mod._starts_unclosed_quote("'foo"), "'", mod.__name__)
+            # 真正闭合
+            self.assertIsNone(mod._starts_unclosed_quote('"foo"'), mod.__name__)
+            self.assertIsNone(mod._starts_unclosed_quote("'foo'"), mod.__name__)
+
+        rc, out = self.run_cli("--check", "--mode", "deep")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("PASS", out)
+
+    def test_genuinely_unclosed_quote_still_continues_across_lines(self):
+        """反向保护：真正未闭合的引号仍走续行模式，不被本次回归修复破坏。
+
+        parser 设计：未闭合引号在后续行遇到闭合引号后退出续行模式，之后的
+        子键正常解析。本测试锁定该路径（闭合发生在第二行）。
+        """
+        fm = (
+            "---\n"
+            "name: multi-line-quote\n"
+            'description: "第一行未闭合\n'
+            '  第二行闭合"\n'
+            "metadata:\n"
+            "  type: lesson\n"
+            "  confidence: high\n"
+            "---\n"
+        )
+        fields, meta = validate.parse_frontmatter(fm[4:-4])
+        self.assertIn("第一行未闭合", fields.get("description", ""))
+        self.assertIn("第二行闭合", fields.get("description", ""))
+        # description 不得吞掉 metadata 子键
+        self.assertEqual(meta.get("type"), "lesson")
+        self.assertEqual(meta.get("confidence"), "high")
+        # 直接断言：真正未闭合（扫到末尾无引号）才返回引号字符
+        self.assertEqual(validate._starts_unclosed_quote('"第一行未闭合'), '"')
+        self.assertEqual(__import__("dream_governance")._starts_unclosed_quote('"第一行未闭合'), '"')
+
     def test_m4a_block_scalar_does_not_override_type_and_bom_supported(self):
         (self.root / ".dream" / "transcripts" / "2026-11-27-demo.txt").write_text(
             "User: 排查配置\n"
