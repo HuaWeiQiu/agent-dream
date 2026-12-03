@@ -172,6 +172,9 @@ class RunConfig:
     embed_url: str = "http://127.0.0.1:11434/api/embed"
     embed_api_key: str = ""
     embed_timeout_ms: str = "150"
+    basic_memory_reindex: bool = False
+    transcript_compress_days: int = 30
+    transcript_delete_days: int = 90
 
     @classmethod
     def from_env(
@@ -257,6 +260,9 @@ class RunConfig:
             embed_url=embed_url,
             embed_api_key=child_env["DREAM_EMBED_API_KEY"],
             embed_timeout_ms=child_env["DREAM_EMBED_TIMEOUT_MS"],
+            basic_memory_reindex=g("DREAM_BASIC_MEMORY_REINDEX", "0").strip().lower() in ("1", "true", "on", "yes"),
+            transcript_compress_days=max(0, _safe_int(g("TRANSCRIPT_COMPRESS_DAYS", "30"), 30)),
+            transcript_delete_days=max(0, _safe_int(g("TRANSCRIPT_DELETE_DAYS", "90"), 90)),
         )
 
     @property
@@ -466,6 +472,7 @@ class DreamOrchestrator:
         analyzed_fail: int = 0,
         validated_files: int = 0,
         sim_open: int = 0,
+        recall_eval: Optional[Dict[str, Any]] = None,
     ) -> None:
         dur = max(0, int(time.time() - self.run_start_ts)) if self.run_start_ts else 0
         rec: Dict[str, Any] = {
@@ -486,6 +493,8 @@ class DreamOrchestrator:
         usage = self._collect_usage()
         if usage:
             rec["usage"] = usage
+        if recall_eval:
+            rec["recall_eval"] = recall_eval
         try:
             dream_ledger.append_run(self.cfg.kb_dir, rec)
         except Exception:
@@ -1429,12 +1438,13 @@ class DreamOrchestrator:
             self.log.error(f"ERROR: dream_gate.sh mark-done failed with rc={rc_md}")
             return rc_md
 
-        if shutil.which("basic-memory", path=c.env.get("PATH")):
+        if c.basic_memory_reindex and shutil.which("basic-memory", path=c.env.get("PATH")):
             rc_bm, _, _ = self._run_proc(["basic-memory", "reindex"], stream_to_log=True)
             if rc_bm != 0:
                 self.log.error("WARN: basic-memory reindex returned non-zero")
 
         brain_py = c.script_dir / "dream_brain.py"
+        recall_eval_summary: Optional[Dict[str, Any]] = None
         if brain_py.is_file():
             rc_br, _, _ = self._run_proc(
                 [sys.executable, str(brain_py), "--kb-dir", str(c.kb_dir), "build", "--prune"],
@@ -1442,6 +1452,71 @@ class DreamOrchestrator:
             )
             if rc_br != 0:
                 self.log.error("WARN: dream_brain.py build returned non-zero")
+
+            eval_path = c.dream_dir / "eval" / "recall.jsonl"
+            if eval_path.is_file():
+                rc_ev, ev_out, ev_err = self._run_proc(
+                    [sys.executable, str(brain_py), "--kb-dir", str(c.kb_dir), "eval", "--json"],
+                    stream_to_log=False,
+                )
+                if rc_ev != 0:
+                    self.log.error(f"WARN: dream_brain.py eval returned rc={rc_ev}: {ev_err.strip()[:200]}")
+                elif ev_out.strip():
+                    try:
+                        ev_data = json.loads(ev_out)
+                        if isinstance(ev_data, dict) and int(ev_data.get("cases") or 0) > 0:
+                            recall_eval_summary = {
+                                "cases": int(ev_data["cases"]),
+                                "hit_at_1": float(ev_data.get("hit_at_1", 0.0)),
+                                "hit_at_3": float(ev_data.get("hit_at_3", 0.0)),
+                                "hit_at_5": float(ev_data.get("hit_at_5", 0.0)),
+                                "mrr": float(ev_data.get("mrr", 0.0)),
+                            }
+                            self.log.info(
+                                f"Recall Eval ({recall_eval_summary['cases']} cases): "
+                                f"Hit@1={recall_eval_summary['hit_at_1']:.3f} "
+                                f"Hit@3={recall_eval_summary['hit_at_3']:.3f} "
+                                f"MRR={recall_eval_summary['mrr']:.3f}"
+                            )
+                            # 仅与上一轮成功且未回滚运行的召回指标对比，退步超 0.05 发出非阻塞告警
+                            for prev in dream_ledger.read_runs(c.kb_dir, limit=100):
+                                if prev.get("status") not in dream_ledger.PRODUCTIVE_STATUSES or prev.get("rolled_back"):
+                                    continue
+                                pev = prev.get("recall_eval")
+                                if isinstance(pev, dict) and "mrr" in pev:
+                                    prev_mrr = _safe_float(pev.get("mrr"), 0.0)
+                                    prev_h3 = _safe_float(pev.get("hit_at_3"), 0.0)
+                                    if (prev_mrr - recall_eval_summary["mrr"]) > 0.05 or (
+                                        prev_h3 - recall_eval_summary["hit_at_3"]
+                                    ) > 0.05:
+                                        self.log.error(
+                                            f"[RECALL_EVAL WARN] recall metrics dropped vs {prev.get('run_id', '?')}: "
+                                            f"MRR {prev_mrr:.3f} -> {recall_eval_summary['mrr']:.3f}, "
+                                            f"Hit@3 {prev_h3:.3f} -> {recall_eval_summary['hit_at_3']:.3f}"
+                                        )
+                                    break
+                    except Exception as exc:
+                        self.log.error(f"WARN: dream_brain.py eval produced invalid JSON: {exc}")
+
+        # 未引用且过期的 transcript 分级压缩 / 清理（受引用与 pending 严格保护）
+        exp_py = c.script_dir / "export_sessions.py"
+        if exp_py.is_file() and (c.transcript_compress_days > 0 or c.transcript_delete_days > 0):
+            rc_gc, _, _ = self._run_proc(
+                [
+                    sys.executable,
+                    str(exp_py),
+                    "--kb-dir",
+                    str(c.kb_dir),
+                    "--gc-transcripts",
+                    "--compress-days",
+                    str(c.transcript_compress_days),
+                    "--delete-days",
+                    str(c.transcript_delete_days),
+                ],
+                stream_to_log=True,
+            )
+            if rc_gc != 0:
+                self.log.error("WARN: transcript GC returned non-zero")
 
         # 清理 14 天前日志
         cutoff = time.time() - 14 * 86400
@@ -1465,14 +1540,26 @@ class DreamOrchestrator:
         }
         if usage:
             extra["usage"] = usage
+        if recall_eval_summary:
+            extra["recall_eval"] = recall_eval_summary
 
         if not analyzed_fail:
             final_msg = f"distilled {len(analyzed_ok)} transcript(s), validated {len(touched)} file(s)"
-            self.record_run_ledger("success", final_msg, len(analyzed_ok), 0, len(touched), sim_open_count)
+            self.record_run_ledger(
+                "success", final_msg, len(analyzed_ok), 0, len(touched), sim_open_count, recall_eval=recall_eval_summary
+            )
             self.write_status("success", final_msg, extra)
         else:
             final_msg = f"ok={len(analyzed_ok)} fail={len(analyzed_fail)}, remaining kept in pending.json"
-            self.record_run_ledger("partial_success", final_msg, len(analyzed_ok), len(analyzed_fail), len(touched), sim_open_count)
+            self.record_run_ledger(
+                "partial_success",
+                final_msg,
+                len(analyzed_ok),
+                len(analyzed_fail),
+                len(touched),
+                sim_open_count,
+                recall_eval=recall_eval_summary,
+            )
             self.write_status("partial_success", final_msg, extra)
 
         self.log.info("=== Always-On Dream Complete ===")

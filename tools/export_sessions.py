@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import fnmatch
+import gzip
 import hashlib
 import json
 import os
@@ -32,7 +33,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
@@ -1951,6 +1952,192 @@ def export_sessions(
 
 
 # ---------------------------------------------------------------------------
+# Transcript retention / GC (protect referenced & pending transcripts)
+# ---------------------------------------------------------------------------
+
+def collect_referenced_transcripts(kb_dir: Path, transcript_names: Sequence[str]) -> set:
+    """收集知识库全部 .md 笔记的 source_document 所引用的 transcript 文件名。
+
+    复用 validate.resolve_source_documents（与硬闸门完全同口径），同时兼容 .gz 后缀，
+    确保被引用的原文永不被压缩或删除，以免破坏 validate.py --mode deep 溯源校验。
+    """
+    if not transcript_names:
+        return set()
+    import dream_yaml  # noqa: E402
+    import validate  # noqa: E402
+
+    # 对称映射原名与 .gz/去 .gz 变体，确保无论笔记引用 foo.txt 还是 foo.txt.gz 都能命中保护
+    base_to_actual: Dict[str, List[str]] = {}
+    candidate_names: List[str] = []
+    for name in transcript_names:
+        candidate_names.append(name)
+        base_to_actual.setdefault(name, []).append(name)
+        if name.endswith(".gz"):
+            bare = name[:-3]
+            if bare:
+                candidate_names.append(bare)
+                base_to_actual.setdefault(bare, []).append(name)
+        else:
+            gz_alias = name + ".gz"
+            candidate_names.append(gz_alias)
+            base_to_actual.setdefault(gz_alias, []).append(name)
+    unique_candidates = sorted(set(candidate_names))
+
+    referenced: set = set()
+    src_key = dream_yaml.norm_key("source_document")
+    for root, dirs, files in os.walk(kb_dir):
+        dirs[:] = [d for d in dirs if d not in (".dream", ".git")]
+        for fn in files:
+            if not fn.endswith(".md"):
+                continue
+            p = Path(root) / fn
+            try:
+                text = p.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            fm_text, _ = dream_yaml.split_frontmatter(text)
+            if not fm_text:
+                continue
+            top, meta = dream_yaml.parse_frontmatter(fm_text)
+            # 同时保护顶层字段与 metadata 下字段的并集（避免顶层/metadata 优先级差异误漏）
+            for src_val in (top.get(src_key), meta.get(src_key)):
+                if not src_val or dream_yaml.is_empty_value(str(src_val)):
+                    continue
+                matched, _ = validate.resolve_source_documents(str(src_val), unique_candidates)
+                for m in matched:
+                    for actual in base_to_actual.get(m, (m,)):
+                        referenced.add(actual)
+                        if actual.endswith(".gz"):
+                            referenced.add(actual[:-3])
+                        else:
+                            referenced.add(actual + ".gz")
+    return referenced
+
+
+def gc_transcripts(
+    kb_dir: Path,
+    compress_days: int = 30,
+    delete_days: int = 90,
+    dry_run: bool = False,
+    now: Optional[datetime.datetime] = None,
+) -> Dict[str, Any]:
+    """对 .dream/transcripts/ 执行安全分级保留策略：
+
+    - 被任意笔记 source_document 引用或仍在 pending.json 中的文件：永不压缩、永不删除。
+    - 符号链接跳过，不跟随也不解链。
+    - 未引用且非 pending 的普通 transcript 超过 compress_days 天：原子 gzip 压缩并保留 mtime（已有同名 .gz 时跳过不覆写）。
+    - 未引用且非 pending 的 .gz 归档超过 delete_days 天：删除释放空间（当轮新压出的 .gz 不在同轮删除）。
+    """
+    now_dt = now or datetime.datetime.now().astimezone()
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.astimezone()
+    tr_dir = kb_dir / ".dream" / "transcripts"
+    if not tr_dir.is_dir():
+        return {
+            "dry_run": dry_run,
+            "total_scanned": 0,
+            "protected": 0,
+            "compressed": [],
+            "deleted": [],
+            "bytes_saved": 0,
+            "bytes_freed": 0,
+            "errors": [],
+        }
+
+    entries = [
+        p
+        for p in sorted(tr_dir.iterdir())
+        if not p.is_symlink()
+        and p.is_file()
+        and not p.name.startswith(".")
+        and not p.name.endswith(".md")
+        and ".tmp." not in p.name
+    ]
+    all_names = [p.name for p in entries]
+    protected = collect_referenced_transcripts(kb_dir, all_names)
+    for pf in load_pending(kb_dir):
+        for cand in (pf, Path(pf).name):
+            if not cand:
+                continue
+            protected.add(cand)
+            protected.add(cand + ".gz")
+            if cand.endswith(".gz"):
+                protected.add(cand[:-3])
+
+    compressed: List[str] = []
+    deleted: List[str] = []
+    errors: List[str] = []
+    just_compressed_gz: set = set()
+    protected_cnt = 0
+    bytes_saved = 0
+    bytes_freed = 0
+
+    for p in entries:
+        if p.name in protected:
+            protected_cnt += 1
+            continue
+        if p.name in just_compressed_gz:
+            continue
+        try:
+            st = p.stat()
+        except OSError as exc:
+            errors.append(f"{p.name}: {exc}")
+            continue
+        mt = datetime.datetime.fromtimestamp(st.st_mtime).astimezone()
+        age_days = (now_dt - mt).total_seconds() / 86400.0
+
+        if p.name.endswith(".gz"):
+            if delete_days > 0 and age_days >= delete_days:
+                if not dry_run:
+                    try:
+                        p.unlink()
+                    except OSError as exc:
+                        errors.append(f"delete {p.name}: {exc}")
+                        continue
+                deleted.append(p.name)
+                bytes_freed += st.st_size
+        else:
+            if compress_days > 0 and age_days >= compress_days:
+                gz_path = p.with_name(p.name + ".gz")
+                if gz_path.exists() or gz_path.is_symlink():
+                    errors.append(f"compress collision {p.name}: {gz_path.name} already exists")
+                    continue
+                if dry_run:
+                    compressed.append(p.name)
+                    just_compressed_gz.add(gz_path.name)
+                    continue
+                tmp_gz = p.with_name(f".{p.name}.gz.tmp.{os.getpid()}")
+                try:
+                    with p.open("rb") as src_f, tmp_gz.open("wb") as raw_out:
+                        with gzip.GzipFile(filename="", mode="wb", compresslevel=6, fileobj=raw_out, mtime=st.st_mtime) as dst_f:
+                            shutil.copyfileobj(src_f, dst_f)
+                    os.utime(tmp_gz, (st.st_atime, st.st_mtime))
+                    gz_size = tmp_gz.stat().st_size
+                    os.replace(tmp_gz, gz_path)
+                    p.unlink()
+                    compressed.append(p.name)
+                    just_compressed_gz.add(gz_path.name)
+                    bytes_saved += max(0, st.st_size - gz_size)
+                except OSError as exc:
+                    errors.append(f"compress {p.name}: {exc}")
+                    try:
+                        tmp_gz.unlink()
+                    except OSError:
+                        pass
+
+    return {
+        "dry_run": dry_run,
+        "total_scanned": len(entries),
+        "protected": protected_cnt,
+        "compressed": compressed,
+        "deleted": deleted,
+        "bytes_saved": bytes_saved,
+        "bytes_freed": bytes_freed,
+        "errors": errors,
+    }
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -1978,6 +2165,9 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument("--list-pending", action="store_true", help="列出 .dream/pending.json 中待蒸馏文件")
     parser.add_argument("--add-pending", nargs="+", metavar="FILE", help="把外部导出的文件加入 .dream/pending.json")
     parser.add_argument("--complete", nargs="*", metavar="FILE", help="标记指定文件（或全部）已完成蒸馏；清空时自动推进 last_run")
+    parser.add_argument("--gc-transcripts", action="store_true", help="对未被引用的过期 transcript 执行分级压缩与清理")
+    parser.add_argument("--compress-days", type=int, default=30, help="未引用 transcript 超过多少天执行 gzip 压缩（默认 30，0=不压缩）")
+    parser.add_argument("--delete-days", type=int, default=90, help="未引用 .gz 归档超过多少天删除（默认 90，0=不删除）")
     parser.add_argument("--verbose", action="store_true", help="同时打印被跳过会话的原因")
     return parser.parse_args(argv)
 
@@ -2002,6 +2192,24 @@ def main(argv: Sequence[str]) -> int:
         remaining, advanced = complete_pending(kb_dir, args.complete)
         print(f"remaining pending: {len(remaining)} file(s); window_advanced={advanced}")
         return 0
+
+    if args.gc_transcripts:
+        gc_res = gc_transcripts(
+            kb_dir=kb_dir,
+            compress_days=max(0, args.compress_days),
+            delete_days=max(0, args.delete_days),
+            dry_run=args.dry_run,
+        )
+        if args.json_summary:
+            print(json.dumps(gc_res, ensure_ascii=False))
+        else:
+            mode = "would " if args.dry_run else ""
+            print(
+                f"transcript-gc: scanned={gc_res['total_scanned']} protected={gc_res['protected']} "
+                f"{mode}compressed={len(gc_res['compressed'])} {mode}deleted={len(gc_res['deleted'])} "
+                f"saved={gc_res['bytes_saved']}B freed={gc_res['bytes_freed']}B"
+            )
+        return 0 if not gc_res["errors"] else 1
 
     sources = [s.strip().lower() for s in args.sources.split(",") if s.strip()]
     report = export_sessions(

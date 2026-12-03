@@ -162,6 +162,35 @@ class DreamRunHelpersTestCase(unittest.TestCase):
             self.assertIn("partial-hi", out)
             self.assertIn("timed out", err)
 
+    def test_phase4_config_defaults_and_basic_memory_opt_in(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = Path(tmp)
+            (kb / ".dream").mkdir()
+            saved = {k: os.environ.get(k) for k in ("KB_DIR", "DREAM_BASIC_MEMORY_REINDEX", "TRANSCRIPT_COMPRESS_DAYS", "TRANSCRIPT_DELETE_DAYS")}
+            try:
+                os.environ["KB_DIR"] = str(kb)
+                os.environ.pop("DREAM_BASIC_MEMORY_REINDEX", None)
+                os.environ.pop("TRANSCRIPT_COMPRESS_DAYS", None)
+                os.environ.pop("TRANSCRIPT_DELETE_DAYS", None)
+                cfg = dream_run.RunConfig.from_env()
+                self.assertFalse(cfg.basic_memory_reindex)
+                self.assertEqual(cfg.transcript_compress_days, 30)
+                self.assertEqual(cfg.transcript_delete_days, 90)
+
+                os.environ["DREAM_BASIC_MEMORY_REINDEX"] = "1"
+                os.environ["TRANSCRIPT_COMPRESS_DAYS"] = "14"
+                os.environ["TRANSCRIPT_DELETE_DAYS"] = "60"
+                cfg2 = dream_run.RunConfig.from_env()
+                self.assertTrue(cfg2.basic_memory_reindex)
+                self.assertEqual(cfg2.transcript_compress_days, 14)
+                self.assertEqual(cfg2.transcript_delete_days, 60)
+            finally:
+                for k, v in saved.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()

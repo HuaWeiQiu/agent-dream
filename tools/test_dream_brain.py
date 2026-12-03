@@ -955,6 +955,53 @@ metadata:
         )
         self.assertIsNone(dream_brain.run_claude_hook(self.kb, {"prompt": "你好今天天气不错"}))
 
+    def test_eval_recall_metrics_and_cli_json(self):
+        import io
+        from contextlib import redirect_stdout
+
+        dream_brain.build_brain_graph(self.kb)
+        # 无评测集时温和跳过
+        empty_ev = dream_brain.eval_recall(self.kb)
+        self.assertEqual(empty_ev["cases"], 0)
+        self.assertEqual(empty_ev["skipped"], "no-eval-file")
+
+        eval_dir = self.kb / ".dream" / "eval"
+        eval_dir.mkdir(parents=True, exist_ok=True)
+        eval_file = eval_dir / "recall.jsonl"
+        eval_file.write_text(
+            "# comment line\n"
+            + json.dumps({"query": "晚高峰代理出口拥塞拆瓶颈怎么测", "expected": ["proxy-bottleneck-rule"], "cwd": "/Users/me/chat-app"}, ensure_ascii=False) + "\n"
+            + json.dumps({"query": "办公室 UniFi 子 AP 无线回程掉线", "slug": "unifi-mesh-isolated"}, ensure_ascii=False) + "\n"
+            + json.dumps({"query": "完全无关的量子力学火星发射", "expected": ["nonexistent-slug"]}, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        ev = dream_brain.eval_recall(self.kb)
+        self.assertEqual(ev["cases"], 3)
+        self.assertAlmostEqual(ev["hit_at_1"], 2 / 3, places=3)
+        self.assertAlmostEqual(ev["hit_at_3"], 2 / 3, places=3)
+        self.assertAlmostEqual(ev["mrr"], 2 / 3, places=3)
+        self.assertEqual(len(ev["misses"]), 1)
+        self.assertEqual(ev["misses"][0]["expected"], ["nonexistent-slug"])
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = dream_brain.main(["--kb-dir", str(self.kb), "eval", "--json"])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(buf.getvalue())
+        self.assertEqual(parsed["cases"], 3)
+        self.assertAlmostEqual(parsed["mrr"], ev["mrr"], places=4)
+        self.assertEqual(parsed["misses_count"], 1)
+
+        # 非法 top_k 与 null expected 不崩溃且不被误当成 "None"
+        eval_file.write_text(
+            json.dumps({"query": "晚高峰代理出口拥塞拆瓶颈怎么测", "expected": [None, "proxy-bottleneck-rule"], "top_k": "bad"}, ensure_ascii=False) + "\n"
+            + json.dumps({"query": "无预期", "expected": [None]}, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        ev_edge = dream_brain.eval_recall(self.kb, default_top_k=1)
+        self.assertEqual(ev_edge["cases"], 1)
+        self.assertEqual(ev_edge["misses_count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

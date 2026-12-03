@@ -136,6 +136,11 @@ if [ ! -f "$KB_DIR/.dream/always-on.env" ]; then
 : "${DREAM_EMBED_MODEL:=bge-m3}"
 : "${DREAM_EMBED_URL:=http://127.0.0.1:11434/api/embed}"
 : "${DREAM_EMBED_TIMEOUT_MS:=150}"
+
+# 索引收敛与 transcript 保留策略：主力用 brain.db，basic-memory 降级为可选（1=开启 reindex）
+: "${DREAM_BASIC_MEMORY_REINDEX:=0}"
+: "${TRANSCRIPT_COMPRESS_DAYS:=30}"
+: "${TRANSCRIPT_DELETE_DAYS:=90}"
 EOF
   echo "[init] created $KB_DIR/.dream/always-on.env"
 fi

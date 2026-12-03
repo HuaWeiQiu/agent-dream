@@ -1051,4 +1051,91 @@ class ExportSessionsTestCase(unittest.TestCase):
             else:
                 os.environ["ALMA_BIN"] = old_bin
 
+    def test_gc_transcripts_protects_referenced_and_pending_and_rolls_ages(self):
+        import gzip
+
+        tr = self.kb / ".dream" / "transcripts"
+        tr.mkdir(parents=True, exist_ok=True)
+        now = datetime.datetime(2026, 6, 1, 12, 0, tzinfo=datetime.timezone.utc)
+
+        def _make_tr(name: str, age_days: int, content: bytes) -> Path:
+            p = tr / name
+            p.write_bytes(content)
+            ts = (now - datetime.timedelta(days=age_days)).timestamp()
+            os.utime(p, (ts, ts))
+            return p
+
+        # 1) 被笔记 source_document 引用的老 transcript（120 天）：永不压缩、永不删除
+        ref_p = _make_tr("2026-01-01-claude-ref.txt", 120, b"referenced transcript body " * 20)
+        (self.kb / "projects" / "chat-app" / "ref-note.md").write_text(
+            "---\nname: ref-note\ndescription: refs transcript\nmetadata:\n"
+            "  source_document: 2026-01-01-claude-ref.txt\n"
+            "  source_quote: referenced transcript body\n"
+            "  valid_from: 2026-01-01\n  confidence: high\n---\nbody\n",
+            encoding="utf-8",
+        )
+        # 2) 仍在 pending.json 中的老 transcript（120 天）：永不压缩、永不删除
+        pend_p = _make_tr("2026-01-02-claude-pend.txt", 120, b"pending transcript body " * 20)
+        (self.kb / ".dream" / "pending.json").write_text(json.dumps([pend_p.name]), encoding="utf-8")
+
+        # 3) 未引用且 45 天老的普通 transcript -> 应被 gzip 压缩并保留原 mtime
+        old_plain = _make_tr("2026-04-15-codex-old.txt", 45, b"compressible log line\n" * 100)
+        old_plain_mtime = old_plain.stat().st_mtime
+        # 4) 未引用但仅 10 天新的普通 transcript -> 保留原样
+        fresh_plain = _make_tr("2026-05-22-codex-fresh.txt", 10, b"fresh transcript\n")
+        # 5) 未引用且 100 天老的 .gz -> 应被删除
+        old_gz = _make_tr("2026-02-15-kimi-ancient.txt.gz", 100, gzip.compress(b"ancient gz\n"))
+        # 6) 未引用但 45 天新的 .gz -> 保留
+        mid_gz = _make_tr("2026-04-15-kimi-mid.txt.gz", 45, gzip.compress(b"mid gz\n"))
+
+        # dry-run 不做任何磁盘变更
+        dry = export_sessions.gc_transcripts(self.kb, compress_days=30, delete_days=90, dry_run=True, now=now)
+        self.assertEqual(dry["protected"], 2)
+        self.assertEqual(dry["compressed"], [old_plain.name])
+        self.assertEqual(dry["deleted"], [old_gz.name])
+        self.assertTrue(old_plain.is_file())
+        self.assertTrue(old_gz.is_file())
+
+        # 实跑 GC
+        res = export_sessions.gc_transcripts(self.kb, compress_days=30, delete_days=90, dry_run=False, now=now)
+        self.assertEqual(res["errors"], [])
+        self.assertEqual(res["protected"], 2)
+        self.assertEqual(res["compressed"], [old_plain.name])
+        self.assertEqual(res["deleted"], [old_gz.name])
+        self.assertGreater(res["bytes_saved"], 0)
+        self.assertGreater(res["bytes_freed"], 0)
+        # 被引用和 pending 的文件毫发无损
+        self.assertTrue(ref_p.is_file())
+        self.assertTrue(pend_p.is_file())
+        # 老 plain 已转为 .gz 且内容与 mtime 保持一致
+        self.assertFalse(old_plain.exists())
+        gz_out = tr / (old_plain.name + ".gz")
+        self.assertTrue(gz_out.is_file())
+        self.assertEqual(gzip.decompress(gz_out.read_bytes()), b"compressible log line\n" * 100)
+        self.assertAlmostEqual(gz_out.stat().st_mtime, old_plain_mtime, delta=1.0)
+        # 其余保留/删除符合预期
+        self.assertTrue(fresh_plain.is_file())
+        self.assertFalse(old_gz.exists())
+        self.assertTrue(mid_gz.is_file())
+
+        # 边界：同名 .gz 冲突不得静默覆写；符号链接跳过不跟随/不删；naive now 不崩溃
+        coll_plain = _make_tr("2026-01-10-collide.txt", 120, b"plain newer body")
+        coll_gz = _make_tr("2026-01-10-collide.txt.gz", 50, gzip.compress(b"existing archive"))
+        ext_target = Path(self.tmp.name) / "external.txt"
+        ext_target.write_text("do not touch", encoding="utf-8")
+        sym = tr / "2026-01-01-link.txt"
+        sym.symlink_to(ext_target)
+        res_edge = export_sessions.gc_transcripts(
+            self.kb,
+            compress_days=30,
+            delete_days=90,
+            dry_run=False,
+            now=datetime.datetime(2026, 6, 1, 12, 0),  # naive datetime
+        )
+        self.assertTrue(any("compress collision" in e for e in res_edge["errors"]), res_edge)
+        self.assertTrue(coll_plain.is_file())
+        self.assertEqual(gzip.decompress(coll_gz.read_bytes()), b"existing archive")
+        self.assertTrue(sym.is_symlink())
+        self.assertEqual(ext_target.read_text(encoding="utf-8"), "do not touch")
+
 

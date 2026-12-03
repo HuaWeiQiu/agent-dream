@@ -2202,7 +2202,128 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     sub.add_parser("hook-read", help="Claude Code PostToolUse(Read) 在线赫布强化钩子（读 stdin JSON，无 stdout，严格 fail-open）")
 
     sub.add_parser("stats", help="查看图拓扑统计与热门枢纽节点")
+
+    p_eval = sub.add_parser("eval", help="基于 .dream/eval/recall.jsonl 评测召回质量（Hit@1/3/5 与 MRR）")
+    p_eval.add_argument("--file", default="", help="评测集 JSONL 路径（默认 $KB_DIR/.dream/eval/recall.jsonl）")
+    p_eval.add_argument("--top-k", type=int, default=5, help="每条查询拉取的候选数上限（默认 5）")
+    p_eval.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD, help="丘脑门控阈值（默认与线上一致）")
+    p_eval.add_argument("--alpha", type=float, default=DEFAULT_ALPHA, help="图扩散系数 (0..1)")
+    p_eval.add_argument("--hops", type=int, default=DEFAULT_HOPS, help="扩散跳数（默认 2）")
+    p_eval.add_argument("--json", action="store_true", help="以 JSON 输出评测结果")
     return parser.parse_args(argv)
+
+
+def eval_recall(
+    kb_dir: Path,
+    eval_file: Optional[Path] = None,
+    default_top_k: int = 5,
+    threshold: float = DEFAULT_THRESHOLD,
+    alpha: float = DEFAULT_ALPHA,
+    hops: int = DEFAULT_HOPS,
+) -> Dict[str, Any]:
+    """运行离线召回基准评测（Hit@1 / Hit@3 / Hit@5 / MRR），零外部依赖。
+
+    JSONL 每行格式：
+      {"query": "查询文本", "expected": ["slug-a", "slug-b"], "cwd": "/可选目录", "top_k": 5}
+    亦兼容单字符串 `"expected": "slug-a"` 或 `"slug": "slug-a"`。
+    """
+    ef = eval_file if eval_file is not None else (kb_dir / ".dream" / "eval" / "recall.jsonl")
+    if not ef.is_file():
+        return {"cases": 0, "skipped": "no-eval-file", "eval_file": str(ef)}
+
+    try:
+        raw_text = ef.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return {"cases": 0, "skipped": f"unreadable-eval-file: {exc}", "eval_file": str(ef)}
+
+    cases: List[Dict[str, Any]] = []
+    for raw in raw_text.splitlines():
+        s = raw.strip()
+        if not s or s.startswith("#") or s.startswith("//"):
+            continue
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        query = str(obj.get("query") or "").strip()
+        exp_raw = obj.get("expected") if obj.get("expected") is not None else obj.get("slug")
+        if isinstance(exp_raw, str):
+            expected = [exp_raw.strip()] if exp_raw.strip() else []
+        elif isinstance(exp_raw, list):
+            expected = [str(x).strip() for x in exp_raw if x is not None and str(x).strip()]
+        else:
+            expected = []
+        if not query or not expected:
+            continue
+        tk_raw = obj.get("top_k")
+        tk = default_top_k
+        if tk_raw is not None and not isinstance(tk_raw, bool):
+            try:
+                tk = int(tk_raw)
+            except (TypeError, ValueError):
+                tk = default_top_k
+        cases.append(
+            {
+                "query": query,
+                "expected": expected,
+                "cwd": str(obj.get("cwd") or ""),
+                "top_k": max(1, tk),
+            }
+        )
+
+    if not cases:
+        return {"cases": 0, "skipped": "empty-eval-file", "eval_file": str(ef)}
+
+    hit1 = 0
+    hit3 = 0
+    hit5 = 0
+    misses_count = 0
+    rr_sum = 0.0
+    misses: List[Dict[str, Any]] = []
+
+    for case in cases:
+        res = recall_memories(
+            kb_dir=kb_dir,
+            query=case["query"],
+            cwd=case["cwd"],
+            top_k=case["top_k"],
+            threshold=threshold,
+            alpha=alpha,
+            hops=hops,
+        )
+        got = [str(it.get("slug") or "") for it in (res.get("activated") or [])]
+        exp_set = set(case["expected"])
+        rank = 0
+        for idx, slug in enumerate(got, 1):
+            if slug in exp_set:
+                rank = idx
+                break
+        if rank > 0:
+            rr_sum += 1.0 / rank
+            if rank <= 1:
+                hit1 += 1
+            if rank <= 3:
+                hit3 += 1
+            if rank <= 5:
+                hit5 += 1
+        else:
+            misses_count += 1
+            if len(misses) < 20:
+                misses.append({"query": case["query"], "expected": case["expected"], "got_top3": got[:3]})
+
+    n = len(cases)
+    return {
+        "eval_file": str(ef),
+        "cases": n,
+        "hit_at_1": round(hit1 / n, 4),
+        "hit_at_3": round(hit3 / n, 4),
+        "hit_at_5": round(hit5 / n, 4),
+        "mrr": round(rr_sum / n, 4),
+        "misses_count": misses_count,
+        "misses": misses,
+    }
 
 
 def run_claude_hook(
@@ -2372,6 +2493,31 @@ def main(argv: Sequence[str]) -> int:
         print("Top hub nodes (out-degree):")
         for deg, slug in top_hubs:
             print(f"  - [[{slug}]] (deg={deg})")
+        return 0
+
+    if args.cmd == "eval":
+        ef = Path(args.file).expanduser() if args.file else None
+        ev = eval_recall(
+            kb_dir=kb_dir,
+            eval_file=ef,
+            default_top_k=max(1, args.top_k),
+            threshold=args.threshold,
+            alpha=args.alpha,
+            hops=args.hops,
+        )
+        if args.json:
+            print(json.dumps(ev, ensure_ascii=False, indent=2))
+        else:
+            if ev.get("skipped"):
+                print(f"eval skipped ({ev['skipped']}): {ev.get('eval_file', '')}")
+            else:
+                print(
+                    f"Recall Eval ({ev['cases']} cases): "
+                    f"Hit@1={ev['hit_at_1']:.3f} Hit@3={ev['hit_at_3']:.3f} "
+                    f"Hit@5={ev['hit_at_5']:.3f} MRR={ev['mrr']:.3f}"
+                )
+                for m in ev.get("misses") or []:
+                    print(f"  MISS: {m['query']!r} expected={m['expected']} got={m['got_top3']}")
         return 0
 
     return 2

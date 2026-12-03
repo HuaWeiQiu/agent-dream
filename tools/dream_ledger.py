@@ -146,6 +146,7 @@ def write_status(
             "validated_files",
             "duration_sec",
             "usage",
+            "recall_eval",
             "sim_open",
             "log_file",
         ):
