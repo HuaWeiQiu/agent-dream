@@ -13,12 +13,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest]
-        python: ["3.9", "3.12"]
+        # macOS + 3.9 对应 launchd 实际跑的 /usr/bin/python3；ubuntu-latest 已不提供 3.9，只测 3.12
+        include:
+          - os: macos-latest
+            python: "3.9"
+          - os: macos-latest
+            python: "3.12"
+          - os: ubuntu-latest
+            python: "3.12"
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
       - name: Bash syntax (system bash; macOS ships 3.2)
@@ -34,7 +40,7 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: shellcheck (errors only)
         run: shellcheck -S error tools/*.sh tools/dream-panel/build.sh
       - name: Public-repo hygiene (no local absolute paths committed)

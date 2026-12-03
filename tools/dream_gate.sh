@@ -12,7 +12,7 @@
 # 环境变量:
 #   KB_DIR              知识库根目录(默认 ~/knowledge,兼容回退 ~/Documents/Alma/knowledge)
 #   MIN_HOURS           最小间隔小时数(默认 20)
-#   DREAM_SOURCES       导出源列表(默认 alma,claude,codex,antigravity,kimi,dsh,zcode,cursor)
+#   DREAM_SOURCES       导出源列表(默认见 dream_config.py；alma 需显式追加)
 #   HEARTBEAT_THREAD    要排除的 Alma 心跳线程 ID(可选)
 #   MIN_IDLE_MINUTES    活跃会话冷静期分钟数(默认 30)
 #   MAX_LOOKBACK_DAYS   停跑重启最大回看天数(默认 7)
@@ -102,12 +102,14 @@ export)
   if is_due; then
     EXPORTED_ANY=0
 
-    # 1) Alma threads (若启用且本机装有 alma CLI)
+    # 1) Alma threads（需显式把 alma 加进 DREAM_SOURCES，且本机装有 alma CLI）
+    #    注意：dream.sh 目前整线程导出，不做增量游标 / Token 预算 / REDACT 脱敏 / trust 头标，
+    #    因此 alma 不在 dream_config.py 的默认源列表里，避免夜间无预算地导出未脱敏的长线程。
     if has_source "alma" && command -v alma >/dev/null 2>&1; then
       THREADS=()
-      while IFS= read -r tid; do
-        [ -n "$tid" ] && THREADS+=("$tid")
-      done < <(alma threads --json 2>/dev/null | python3 - "$last_run" "$HEARTBEAT_THREAD" "$MAX_LOOKBACK_DAYS" << 'PY'
+      # 过滤脚本走 -c、线程 JSON 走管道：旧写法 `cmd | python3 - <<'PY'` 里 heredoc 会覆盖管道输入
+      # （shellcheck SC2259），json.load(sys.stdin) 永远读到 EOF，alma 源实际从未导出过任何线程。
+      ALMA_FILTER_PY='
 import datetime, json, sys
 try:
     ts = json.load(sys.stdin)
@@ -120,7 +122,7 @@ if lookback > 0:
     floor = datetime.datetime.now().astimezone() - datetime.timedelta(days=lookback)
     if lr < floor:
         lr = floor
-for t in ts:
+for t in ts if isinstance(ts, list) else []:
     tid = t.get("id", "")
     if not tid or (hb and tid == hb):
         continue
@@ -131,8 +133,10 @@ for t in ts:
         continue
     if u > lr:
         print(tid)
-PY
-      )
+'
+      while IFS= read -r tid; do
+        [ -n "$tid" ] && THREADS+=("$tid")
+      done < <( (alma threads --json 2>/dev/null || true) | python3 -c "$ALMA_FILTER_PY" "$last_run" "$HEARTBEAT_THREAD" "$MAX_LOOKBACK_DAYS")
       if [ "${#THREADS[@]}" -gt 0 ]; then
         echo "EXPORTING [alma]: ${THREADS[*]}"
         ALMA_OUT=$("$SCRIPT_DIR/dream.sh" "${THREADS[@]}")

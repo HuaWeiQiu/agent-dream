@@ -182,5 +182,67 @@ class DreamSimTestCase(unittest.TestCase):
         self.assertEqual(dream_sim.open_sim_proposals(empty), [])
 
 
+class AlmaSourceGateTestCase(unittest.TestCase):
+    """回归：dream_gate.sh 的 alma 源曾因 `cmd | python3 - <<'PY'`（heredoc 覆盖管道）从未导出任何线程。"""
+
+    def test_alma_threads_filtered_and_exported_when_opted_in(self) -> None:
+        import json as _json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kb = root / "kb"
+            (kb / ".dream" / "transcripts").mkdir(parents=True)
+            (kb / ".dream" / "state.json").write_text(
+                _json.dumps({"last_run": "2026-01-01T00:00:00+00:00"}), encoding="utf-8"
+            )
+            (kb / ".dream" / "pending.json").write_text("[]", encoding="utf-8")
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            threads = [
+                {"id": "t-new", "updatedAt": "2099-01-01T00:00:00Z"},
+                {"id": "t-old", "updatedAt": "2025-01-01T00:00:00Z"},
+                {"id": "t-heartbeat", "updatedAt": "2099-01-01T00:00:00Z"},
+            ]
+            fake = bin_dir / "alma"
+            fake.write_text(
+                "#!/usr/bin/env python3\nimport sys, json\n"
+                f"THREADS = {_json.dumps(threads)!r}\n"
+                "a = sys.argv[1:]\n"
+                "if a[:2] == ['threads', '--json']:\n    print(THREADS)\n"
+                "elif a[:2] == ['thread', 'messages']:\n    print('user: hello from ' + a[2] + '\\nEND OF MESSAGE PAGES')\n",
+                encoding="utf-8",
+            )
+            fake.chmod(0o755)
+            env = dict(os.environ)
+            env.update(
+                {
+                    "HOME": str(root),
+                    "KB_DIR": str(kb),
+                    "PATH": f"{bin_dir}:{env.get('PATH', '')}",
+                    "DREAM_SOURCES": "alma",
+                    "MIN_HOURS": "0",
+                    "MAX_LOOKBACK_DAYS": "0",
+                    "HEARTBEAT_THREAD": "t-heartbeat",
+                }
+            )
+            r = subprocess.run(
+                ["/bin/bash", str(TOOLS / "dream_gate.sh"), "export"],
+                env=env, capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("EXPORTING [alma]: t-new", r.stdout, r.stdout + r.stderr)
+            self.assertNotIn("t-old", r.stdout)
+            self.assertNotIn("t-heartbeat", r.stdout.split("EXPORTING [alma]:")[1].splitlines()[0])
+            exported = list((kb / ".dream" / "transcripts").glob("*-t-new.txt"))
+            self.assertEqual(len(exported), 1)
+            self.assertIn("hello from t-new", exported[0].read_text(encoding="utf-8"))
+            pending = _json.loads((kb / ".dream" / "pending.json").read_text(encoding="utf-8"))
+            self.assertEqual(pending, [exported[0].name])
+
+    def test_alma_not_in_default_sources(self) -> None:
+        # dream.sh 尚无增量/预算/脱敏，默认不得纳入夜间导出
+        self.assertNotIn("alma", dream_config.DEFAULTS["DREAM_SOURCES"].split(","))
+
+
 if __name__ == "__main__":
     unittest.main()

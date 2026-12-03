@@ -26,7 +26,8 @@ from typing import Dict, Mapping, Optional
 # 导出切片与唤醒阈值的规范默认值（与 bootstrap.sh 写入的 always-on.env 模板一致）。
 # 预算取保守值：单次蒸馏的 analyzer 上下文可控，超长会话按游标切片跨多次唤醒续吃。
 DEFAULTS: Dict[str, str] = {
-    "DREAM_SOURCES": "alma,claude,codex,antigravity,kimi,dsh,zcode,cursor",
+    # alma 不在默认源里：dream.sh 还不支持增量/预算/脱敏，需要时在 always-on.env 显式追加（见 dream_gate.sh 注释）。
+    "DREAM_SOURCES": "claude,codex,antigravity,kimi,dsh,zcode,cursor",
     "MIN_HOURS": "20",
     "MIN_IDLE_MINUTES": "30",
     "MAX_LOOKBACK_DAYS": "7",
