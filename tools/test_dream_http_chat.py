@@ -620,6 +620,55 @@ class DreamHttpChatSandboxTestCase(unittest.TestCase):
         self.assertEqual([p.name for p in (kb / "projects" / "demo").iterdir() if p.name.startswith(".")], [])
         self.assertTrue((kb / ".dream" / ".edit-locks").is_dir())
 
+    def test_read_only_mode_omits_write_tools_and_blocks_write_dispatch(self) -> None:
+        seen_tools: list = []
+
+        def handler(payload: Dict[str, Any], step: int) -> Dict[str, Any]:
+            seen_tools.append([t["function"]["name"] for t in payload.get("tools", [])])
+            if step == 1:
+                return {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_ro_write",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "write_file",
+                                            "arguments": json.dumps({"path": "projects/demo/forbidden.md", "content": "nope"}),
+                                        },
+                                    },
+                                    {
+                                        "id": "call_ro_read",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "read_file",
+                                            "arguments": json.dumps({"path": ".dream/transcripts/t1.txt"}),
+                                        },
+                                    },
+                                ],
+                            }
+                        }
+                    ]
+                }
+            tool_msgs = [m for m in payload["messages"] if m.get("role") == "tool"]
+            self.assertIn("disabled in read-only mode", tool_msgs[0]["content"])
+            self.assertIn("cache ttl is 300s", tool_msgs[1]["content"])
+            return {"choices": [{"message": {"role": "assistant", "content": '{"version": 1, "patches": []}'}}]}
+
+        with _MockOpenAIServer(handler) as srv:
+            rc, out, err = dhc.run_agent_loop(
+                url=srv.url, key="", model="test-model", prompt="extract only",
+                kb_dir=self.kb, timeout=15.0, max_turns=4, read_only=True,
+            )
+            self.assertEqual(rc, 0, err)
+            self.assertIn('"patches"', out)
+            self.assertEqual(seen_tools[0], ["glob", "grep", "read_file"])
+            self.assertFalse((self.kb / "projects" / "demo" / "forbidden.md").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

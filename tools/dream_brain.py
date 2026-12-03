@@ -27,12 +27,16 @@ from dream_io import (  # noqa: E402
     load_json, load_project_map, now_iso, parse_iso_dt, safe_float, safe_int,
     save_json, sha256_bytes, sqlite_ro_uri,
 )
+import dream_store  # noqa: E402
 from dream_yaml import (  # noqa: E402
     clean_scalar, extract_refs, is_stub_body, norm_key, normalize_slug,
     parse_frontmatter, split_frontmatter, value_items,
 )
 
-INDEX_NAME, SCHEMA_VERSION, SQL_CHUNK = "_index.md", "2", 400
+INDEX_NAME, SCHEMA_VERSION, SQL_CHUNK = "_index.md", "3", 400
+_FTS5_CANDIDATE_LIMIT, _FTS5_MATCH_CHUNK, _BRIDGE_DF_CAP = 128, 64, 24
+_EMPTY_SET: Set[str] = set()
+_FTS5_CAP: Optional[Tuple[bool, bool]] = None
 DB_FILENAME, GRAPH_FILENAME, ACTIVITY_FILENAME = "brain.db", "brain_graph.json", "brain_activity.json"
 SYNONYMS_FILENAME, VECTORS_FILENAME = "synonyms.json", "brain_vectors.json"
 SESSION_ACTIVATIONS_DIRNAME, LAST_AUTO_RUN_FILENAME = "session_activations", "last-auto-run.json"
@@ -77,7 +81,7 @@ KB_REL_MD_RE = re.compile(r"(?<![A-Za-z0-9_\-])((?:projects|lessons|meta)/[A-Za-
 ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _NODE_COLS = "id, slug, rel, tree_branch, description, type, confidence, valid_from, is_stub, moved_to, len_title, len_desc, len_body"
 
-_SCHEMA_V2_DDL = (
+_SCHEMA_V3_BASE_DDL = (
     "CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);"
     "CREATE TABLE nodes (id INTEGER PRIMARY KEY, slug TEXT NOT NULL UNIQUE, rel TEXT NOT NULL,"
     " tree_branch TEXT NOT NULL, description TEXT NOT NULL, type TEXT NOT NULL, confidence TEXT NOT NULL,"
@@ -85,15 +89,92 @@ _SCHEMA_V2_DDL = (
     " len_title INTEGER NOT NULL, len_desc INTEGER NOT NULL, len_body INTEGER NOT NULL,"
     " mtime_ns INTEGER NOT NULL DEFAULT 0, size INTEGER NOT NULL DEFAULT 0,"
     " content_sha256 TEXT NOT NULL DEFAULT '', extra_json TEXT NOT NULL DEFAULT '{}');"
-    "CREATE TABLE df (tid INTEGER PRIMARY KEY, term TEXT NOT NULL UNIQUE, cnt INTEGER NOT NULL);"
-    "CREATE TABLE postings (tid INTEGER NOT NULL, nid INTEGER NOT NULL, tf_title INTEGER NOT NULL,"
-    " tf_desc INTEGER NOT NULL, tf_body INTEGER NOT NULL, PRIMARY KEY (tid, nid)) WITHOUT ROWID;"
     "CREATE TABLE edges (src_id INTEGER NOT NULL, dst_id INTEGER NOT NULL, weight REAL NOT NULL, kind TEXT NOT NULL);"
 )
-_SCHEMA_V2_INDEXES = (
-    "CREATE INDEX idx_postings_nid ON postings(nid, tid, tf_title, tf_desc, tf_body);"
-    "CREATE INDEX idx_edges_src ON edges(src_id, weight DESC, dst_id);"
-)
+_FTS5_TOKENIZER = "unicode61 tokenchars '_-.:/' remove_diacritics 0"
+_SCHEMA_V3_INDEXES = "CREATE INDEX idx_edges_src ON edges(src_id, weight DESC, dst_id);"
+
+
+def _detect_fts5() -> Tuple[bool, bool]:
+    global _FTS5_CAP
+    if _FTS5_CAP is not None:
+        return _FTS5_CAP
+    conn = sqlite3.connect(":memory:")
+    try:
+        try:
+            conn.executescript(
+                f"CREATE VIRTUAL TABLE _p USING fts5(a, content='', contentless_delete=1, tokenize=\"{_FTS5_TOKENIZER}\");"
+                "CREATE VIRTUAL TABLE _pv USING fts5vocab(_p, 'row');"
+                "CREATE VIRTUAL TABLE _pi USING fts5vocab(_p, 'instance');"
+            )
+            _FTS5_CAP = (True, True)
+            return _FTS5_CAP
+        except sqlite3.Error:
+            pass
+        try:
+            conn.executescript(
+                f"CREATE VIRTUAL TABLE _p2 USING fts5(a, tokenize=\"{_FTS5_TOKENIZER}\");"
+                "CREATE VIRTUAL TABLE _pv2 USING fts5vocab(_p2, 'row');"
+                "CREATE VIRTUAL TABLE _pi2 USING fts5vocab(_p2, 'instance');"
+            )
+            _FTS5_CAP = (True, False)
+            return _FTS5_CAP
+        except sqlite3.Error:
+            _FTS5_CAP = (False, False)
+            return _FTS5_CAP
+    finally:
+        conn.close()
+
+
+def _has_fts5() -> bool:
+    return _detect_fts5()[0]
+
+
+def _schema_v3_ddl() -> str:
+    has_fts, has_cl_del = _detect_fts5()
+    if not has_fts:
+        raise RuntimeError("SQLite FTS5 + fts5vocab extension is required for brain.db Schema v3")
+    cl_opt = "content='', contentless_delete=1, " if has_cl_del else ""
+    return (
+        _SCHEMA_V3_BASE_DDL
+        + f"CREATE VIRTUAL TABLE notes_fts USING fts5(title_tok, desc_tok, body_tok, {cl_opt}tokenize=\"{_FTS5_TOKENIZER}\");"
+        + "CREATE VIRTUAL TABLE notes_fts_vocab USING fts5vocab(notes_fts, 'row');"
+        + "CREATE VIRTUAL TABLE notes_fts_inst USING fts5vocab(notes_fts, 'instance');"
+    )
+
+
+def _fts5_tokens_str(counts: Dict[str, int]) -> str:
+    if not counts:
+        return ""
+    return " ".join(tok for tok, cnt in counts.items() for _ in range(int(cnt)) if int(cnt) > 0)
+
+
+def _fts5_quote_term(term: str) -> Optional[str]:
+    s = term.strip()
+    if not s or not any(ch.isalnum() or ch in "_-.:/" for ch in s):
+        return None
+    return '"' + s.replace('"', '""') + '"'
+
+
+def _fts5_match_expr(terms: Sequence[str]) -> str:
+    quoted: List[str] = []
+    seen: Set[str] = set()
+    for t in terms:
+        if (q := _fts5_quote_term(t)) and q not in seen:
+            seen.add(q)
+            quoted.append(q)
+    return " OR ".join(quoted)
+
+
+def _bridge_terms_for_node(tt: Dict[str, int], td: Dict[str, int], tb: Dict[str, int], df_map: Optional[Dict[str, int]] = None) -> str:
+    return " ".join(
+        sorted(
+            t for t in (set(tt) | set(td) | set(tb))
+            if _is_bridge_entity(t, _EMPTY_SET)
+            and (tt.get(t, 0) or td.get(t, 0) or tb.get(t, 0) >= 2)
+            and (df_map is None or df_map.get(t, 0) <= _BRIDGE_DF_CAP)
+        )
+    )
 
 
 # --- Tokenizer, Paths & State ---
@@ -138,20 +219,15 @@ def session_activations_dir(kb_dir: Path) -> Path: return Path(kb_dir) / ".dream
 
 
 def load_activity(kb_dir: Path) -> dict:
-    raw = load_json(activity_path(kb_dir), {})
-    raw = raw if isinstance(raw, dict) else {}
-    for k, typ, default in (("nodes", dict, {}), ("coactivations", dict, {}), ("mined_transcripts", list, [])):
-        if not isinstance(raw.get(k), typ):
-            raw[k] = default
-    return raw
+    return dream_store.load_activity(kb_dir)
 
 
 def save_activity(kb_dir: Path, activity: dict) -> None:
-    save_json(activity_path(kb_dir), activity)
+    dream_store.save_activity(kb_dir, activity)
 
 
 def read_always_on_alert(kb_dir: Path) -> Optional[dict]:
-    data = load_json(Path(kb_dir) / ".dream" / LAST_AUTO_RUN_FILENAME, None)
+    data = dream_store.load_status(kb_dir, readonly=True)
     if not isinstance(data, dict) or data.get("circuit_open") is not True:
         return None
     rf, rs = data.get("consecutive_failures", 0), data.get("status", "unknown")
@@ -442,6 +518,7 @@ def _parse_note_file(path: Path, kb_root: Path, raw_bytes: bytes, st: os.stat_re
         "status": fv("status").lower(), "moved_raw": moved_m.group(1) if moved_m else "",
         "alias_keys": list(dict.fromkeys(na for a in (name_f, title_f, perm.rstrip("/").split("/")[-1] if perm else "") for na in (normalize_slug(a),) if na)),
         "embed_hash": hashlib.sha256(emb_t.encode("utf-8")).hexdigest()[:16] if emb_t else "",
+        "bt": "" if stub else _bridge_terms_for_node(t_title, t_desc, t_body),
     }
     node = {
         "slug": slug, "rel": rel, "tree_branch": tree_branch_of(rel), "description": desc_f or title_f or slug,
@@ -535,7 +612,7 @@ def _build_edges_and_superseded(nodes: Dict[str, dict], extras: Dict[str, dict],
     return dict(adj), superseded, kind_counts, len(pair_edges)
 
 
-# --- SQLite Schema v2: Helpers, Save, Load, Incremental Build ---
+# --- SQLite Schema v3 (FTS5): Helpers, Save, Load, Incremental Build ---
 def _open_ro_db(dbp: Path) -> Optional[sqlite3.Connection]:
     if not dbp.is_file():
         return None
@@ -543,23 +620,37 @@ def _open_ro_db(dbp: Path) -> Optional[sqlite3.Connection]:
     except sqlite3.Error: return None
 
 
-def _query_batched(conn: sqlite3.Connection, sql_tpl: str, params: Sequence[Any], extra: Sequence[Any] = ()) -> Iterable[tuple]:
+def _query_batched_iter(conn: sqlite3.Connection, sql_tpl: str, params: Sequence[Any], extra: Sequence[Any]) -> Iterable[tuple]:
     for i in range(0, len(params), SQL_CHUNK):
         b = list(params[i : i + SQL_CHUNK])
         yield from conn.execute(sql_tpl.format(ph=",".join("?" for _ in b)), b + list(extra))
+
+
+def _query_batched(conn: sqlite3.Connection, sql_tpl: str, params: Sequence[Any], extra: Sequence[Any] = ()) -> Iterable[tuple]:
+    if not params:
+        return ()
+    if len(params) <= SQL_CHUNK:
+        return conn.execute(sql_tpl.format(ph=",".join("?" for _ in params)), list(params) + list(extra))
+    return _query_batched_iter(conn, sql_tpl, params, extra)
 
 
 def _row_to_node(r: tuple) -> dict:
     return {"slug": r[1], "rel": r[2], "tree_branch": r[3], "description": r[4], "type": r[5], "confidence": r[6], "valid_from": r[7], "is_stub": bool(r[8]), "moved_to": r[9], "len_title": int(r[10]), "len_desc": int(r[11]), "len_body": int(r[12])}
 
 
-def _read_v2_meta(conn: sqlite3.Connection) -> Optional[Dict[str, str]]:
+def _read_schema_meta(conn: sqlite3.Connection) -> Optional[Dict[str, str]]:
     try: meta = dict(conn.execute("SELECT k, v FROM meta").fetchall())
     except sqlite3.Error: return None
     return meta if meta.get("schema_version") == SCHEMA_VERSION else None
 
 
-def _node_db_tuple(nid: int, s: str, n: dict, ex: dict) -> tuple:
+def _node_db_tuple(nid: int, s: str, n: dict, ex: dict, df_map: Optional[Dict[str, int]] = None) -> tuple:
+    if not n.get("is_stub"):
+        bt = ex.get("bt")
+        if bt is None:
+            ex = {**ex, "bt": _bridge_terms_for_node(n.get("t_title", {}), n.get("t_desc", {}), n.get("t_body", {}), df_map)}
+        elif df_map is not None and bt:
+            ex = {**ex, "bt": " ".join(t for t in bt.split() if df_map.get(t, 0) <= _BRIDGE_DF_CAP)}
     return (nid, s, n["rel"], n["tree_branch"], n["description"], n.get("type", ""), n.get("confidence", "medium"), n.get("valid_from", ""), 1 if n.get("is_stub") else 0, n.get("moved_to", ""), int(n.get("len_title", 0)), int(n.get("len_desc", 0)), int(n.get("len_body", 0)), int(n.get("mtime_ns", 0)), int(n.get("size", 0)), str(n.get("content_sha256", "")), json.dumps(ex, ensure_ascii=False, separators=(",", ":")))
 
 
@@ -575,6 +666,7 @@ def _meta_rows(graph: dict, activity_sha: str) -> List[Tuple[str, str]]:
 
 
 def save_graph_sqlite(kb_dir: Path, graph: dict, extras: Optional[Dict[str, dict]] = None, activity_sha: str = "") -> Path:
+    ddl = _schema_v3_ddl()
     dst = db_path(kb_dir)
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
@@ -582,20 +674,18 @@ def save_graph_sqlite(kb_dir: Path, graph: dict, extras: Optional[Dict[str, dict
     extras, conn = extras or {}, sqlite3.connect(str(tmp))
     try:
         conn.execute("PRAGMA journal_mode=OFF"); conn.execute("PRAGMA synchronous=OFF")
-        conn.executescript(_SCHEMA_V2_DDL)
+        conn.executescript(ddl)
         conn.executemany("INSERT INTO meta (k, v) VALUES (?, ?)", _meta_rows(graph, activity_sha))
         s2n = {s: i for i, s in enumerate(graph["nodes"], 1)}
-        conn.executemany("INSERT INTO nodes VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [_node_db_tuple(s2n[s], s, n, extras.get(s, {})) for s, n in graph["nodes"].items()])
-        t2i = {t: i for i, t in enumerate(graph["bm25"].get("df", {}), 1)}
-        conn.executemany("INSERT INTO df (tid, term, cnt) VALUES (?, ?, ?)", [(t2i[t], t, int(c)) for t, c in graph["bm25"].get("df", {}).items()])
+        df_map = graph.get("bm25", {}).get("df") or None
+        conn.executemany("INSERT INTO nodes VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [_node_db_tuple(s2n[s], s, n, extras.get(s, {}), df_map) for s, n in graph["nodes"].items()])
         conn.executemany(
-            "INSERT INTO postings (tid, nid, tf_title, tf_desc, tf_body) VALUES (?, ?, ?, ?, ?)",
-            [(t2i[t], s2n[s], int(n.get("t_title", {}).get(t, 0)), int(n.get("t_desc", {}).get(t, 0)), int(n.get("t_body", {}).get(t, 0)))
-             for s, n in graph["nodes"].items() if not n.get("is_stub")
-             for t in (set(n.get("t_title", {})) | set(n.get("t_desc", {})) | set(n.get("t_body", {}))) if t in t2i],
+            "INSERT INTO notes_fts (rowid, title_tok, desc_tok, body_tok) VALUES (?, ?, ?, ?)",
+            [(s2n[s], _fts5_tokens_str(n.get("t_title", {})), _fts5_tokens_str(n.get("t_desc", {})), _fts5_tokens_str(n.get("t_body", {})))
+             for s, n in graph["nodes"].items() if not n.get("is_stub")],
         )
         conn.executemany("INSERT INTO edges (src_id, dst_id, weight, kind) VALUES (?, ?, ?, ?)", [(s2n[src], s2n[e["to"]], float(e["w"]), str(e["kind"])) for src, outs in graph["adj"].items() if src in s2n for e in outs if e["to"] in s2n])
-        conn.executescript(_SCHEMA_V2_INDEXES); conn.commit()
+        conn.executescript(_SCHEMA_V3_INDEXES); conn.commit()
     except Exception:
         conn.close()
         try: tmp.unlink()
@@ -611,7 +701,7 @@ def load_graph_from_sqlite(kb_dir: Path, include_postings: bool = False, conn: O
     if conn is None:
         return None
     try:
-        if (meta := _read_v2_meta(conn)) is None:
+        if (meta := _read_schema_meta(conn)) is None:
             return None
         bm25_meta, nodes, n2s = json.loads(meta.get("bm25_meta", "{}")), {}, {}
         for r in conn.execute(f"SELECT {_NODE_COLS} FROM nodes"):
@@ -624,13 +714,12 @@ def load_graph_from_sqlite(kb_dir: Path, include_postings: bool = False, conn: O
                 adj[n2s[int(si)]].append({"to": n2s[int(di)], "w": float(w), "kind": k})
         df_map: Dict[str, int] = {}
         if include_postings:
-            t2term = {int(tid): term for tid, term, cnt in conn.execute("SELECT tid, term, cnt FROM df") if not df_map.__setitem__(term, int(cnt))}
-            for tid, nid, ft, fd, fb in conn.execute("SELECT tid, nid, tf_title, tf_desc, tf_body FROM postings"):
-                if (s := n2s.get(int(nid))) and (t := t2term.get(int(tid))):
-                    nd = nodes[s]
-                    if ft: nd["t_title"][t] = int(ft)
-                    if fd: nd["t_desc"][t] = int(fd)
-                    if fb: nd["t_body"][t] = int(fb)
+            for term, doc_cnt in conn.execute("SELECT term, doc FROM notes_fts_vocab"):
+                df_map[term] = int(doc_cnt)
+            col_key = {"title_tok": "t_title", "desc_tok": "t_desc", "body_tok": "t_body"}
+            for term, nid, col, cnt in conn.execute("SELECT term, doc, col, COUNT(*) FROM notes_fts_inst GROUP BY term, doc, col"):
+                if (s := n2s.get(int(nid))) and (ck := col_key.get(col)):
+                    nodes[s][ck][term] = int(cnt)
         return {
             "version": 1, "built_at": meta.get("built_at", ""), "build_ms": safe_float(meta.get("build_ms"), 0.0),
             "stats": json.loads(meta.get("stats", "{}")),
@@ -647,30 +736,20 @@ def _apply_sqlite_delta(conn: sqlite3.Connection, removed_nids: List[int], repla
     conn.execute("PRAGMA journal_mode=DELETE"); conn.execute("PRAGMA synchronous=NORMAL")
     with conn:
         old_nids = removed_nids + replaced_nids
-        if old_nids:
-            dec = Counter(int(tid) for (tid,) in _query_batched(conn, "SELECT tid FROM postings WHERE nid IN ({ph})", old_nids))
-            for i in range(0, len(old_nids), SQL_CHUNK):
-                b = old_nids[i : i + SQL_CHUNK]; conn.execute(f"DELETE FROM postings WHERE nid IN ({','.join('?' for _ in b)})", b)
-            if dec: conn.executemany("UPDATE df SET cnt = cnt - ? WHERE tid = ?", [(c, tid) for tid, c in dec.items()])
+        for i in range(0, len(old_nids), SQL_CHUNK):
+            b = old_nids[i : i + SQL_CHUNK]; conn.execute(f"DELETE FROM notes_fts WHERE rowid IN ({','.join('?' for _ in b)})", b)
         for i in range(0, len(removed_nids), SQL_CHUNK):
             b = removed_nids[i : i + SQL_CHUNK]; conn.execute(f"DELETE FROM nodes WHERE id IN ({','.join('?' for _ in b)})", b)
         if parsed_changed:
-            terms = {t for _, n, _ in parsed_changed if not n["is_stub"] for d in (n["t_title"], n["t_desc"], n["t_body"]) for t in d}
-            t2i = {term: int(tid) for tid, term in _query_batched(conn, "SELECT tid, term FROM df WHERE term IN ({ph})", list(terms))}
-            max_tid = safe_int((conn.execute("SELECT MAX(tid) FROM df").fetchone() or (0,))[0], 0)
-            new_df = [(max_tid := max_tid + 1, t, 0) for t in terms if t not in t2i and not t2i.__setitem__(t, max_tid + 1)]
-            if new_df: conn.executemany("INSERT INTO df (tid, term, cnt) VALUES (?, ?, ?)", new_df)
-            conn.executemany("INSERT OR REPLACE INTO nodes VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [_node_db_tuple(nid, n["slug"], n, ex) for nid, n, ex in parsed_changed])
-            inc, posts = Counter(), []
-            for nid, n, _ in parsed_changed:
-                if not n["is_stub"]:
-                    tt, td, tb = n["t_title"], n["t_desc"], n["t_body"]
-                    for t in set(tt) | set(td) | set(tb):
-                        inc[t2i[t]] += 1
-                        posts.append((t2i[t], nid, int(tt.get(t, 0)), int(td.get(t, 0)), int(tb.get(t, 0))))
-            if inc: conn.executemany("UPDATE df SET cnt = cnt + ? WHERE tid = ?", [(c, tid) for tid, c in inc.items()])
-            if posts: conn.executemany("INSERT INTO postings (tid, nid, tf_title, tf_desc, tf_body) VALUES (?, ?, ?, ?, ?)", posts)
-        conn.execute("DELETE FROM df WHERE cnt <= 0")
+            fts_rows = [
+                (nid, _fts5_tokens_str(n["t_title"]), _fts5_tokens_str(n["t_desc"]), _fts5_tokens_str(n["t_body"]))
+                for nid, n, _ in parsed_changed if not n["is_stub"]
+            ]
+            if fts_rows:
+                conn.executemany("INSERT INTO notes_fts (rowid, title_tok, desc_tok, body_tok) VALUES (?, ?, ?, ?)", fts_rows)
+            bt_terms = {t for _, n, ex in parsed_changed if not n["is_stub"] for t in ex.get("bt", "").split()}
+            df_sub = {term: int(dc) for term, dc in _query_batched(conn, "SELECT term, doc FROM notes_fts_vocab WHERE term IN ({ph})", list(bt_terms))} if bt_terms else None
+            conn.executemany("INSERT OR REPLACE INTO nodes VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [_node_db_tuple(nid, n["slug"], n, ex, df_sub) for nid, n, ex in parsed_changed])
         if unchanged_stubs: conn.executemany("UPDATE nodes SET moved_to = ? WHERE id = ?", unchanged_stubs)
         conn.execute("DELETE FROM edges")
         conn.executemany("INSERT INTO edges (src_id, dst_id, weight, kind) VALUES (?, ?, ?, ?)", [(s2n[s], s2n[e["to"]], float(e["w"]), str(e["kind"])) for s, outs in graph["adj"].items() if s in s2n for e in outs if e["to"] in s2n])
@@ -706,13 +785,13 @@ def _assemble_graph(nodes: Dict[str, dict], adj: Dict[str, List[dict]], supersed
     }
 
 
-def _open_existing_v2(dbp: Path) -> Tuple[Optional[sqlite3.Connection], Optional[Dict[str, str]], Dict[str, Tuple[int, dict, dict]], int]:
+def _open_existing_v3(dbp: Path) -> Tuple[Optional[sqlite3.Connection], Optional[Dict[str, str]], Dict[str, Tuple[int, dict, dict]], int]:
     if not dbp.is_file():
         return None, None, {}, 0
     conn: Optional[sqlite3.Connection] = None
     try:
         conn = sqlite3.connect(str(dbp))
-        if (meta := _read_v2_meta(conn)) is None:
+        if (meta := _read_schema_meta(conn)) is None:
             conn.close(); return None, None, {}, 0
         db_map, max_nid = {}, 0
         for r in conn.execute(f"SELECT {_NODE_COLS}, mtime_ns, size, content_sha256, extra_json FROM nodes"):
@@ -729,7 +808,7 @@ def _open_existing_v2(dbp: Path) -> Tuple[Optional[sqlite3.Connection], Optional
 
 
 def build_brain_graph(kb_dir: Path, prune: bool = False, embed: Optional[bool] = None, mine_transcripts: Optional[bool] = None) -> dict:
-    """Build or incrementally update .dream/brain.db (Schema v2) from $KB_DIR markdown notes."""
+    """Build or incrementally update .dream/brain.db (Schema v3 FTS5) from $KB_DIR markdown notes."""
     t0, kb_dir = time.perf_counter(), Path(kb_dir)
     kb_root = kb_dir.expanduser().resolve()
     seen_slugs, slug_paths = set(), []
@@ -754,14 +833,15 @@ def build_brain_graph(kb_dir: Path, prune: bool = False, embed: Optional[bool] =
             except OSError: continue
         mined_now = len(mine_transcript_coactivations(kb_dir, living_slugs).get("mined_files", []))
 
-    activity, act_p = load_activity(kb_dir), activity_path(kb_dir)
-    activity_sha = sha256_bytes(act_p.read_bytes()) if act_p.is_file() else ""
+    activity = load_activity(kb_dir)
+    has_act = bool(activity.get("nodes") or activity.get("coactivations") or activity.get("mined_transcripts") or activity.get("last_pruned"))
+    activity_sha = sha256_bytes(json.dumps(activity, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) if has_act else ""
     embed_cfg = get_embed_config(for_build=True)
     should_embed = embed if embed is not None else (embed_cfg["provider"] != "off")
     dbp = db_path(kb_dir)
 
     with file_lock(dbp.with_name(f".{DB_FILENAME}.lock")):
-        conn, meta, db_by_slug, max_nid = _open_existing_v2(dbp)
+        conn, meta, db_by_slug, max_nid = _open_existing_v3(dbp)
         try:
             verify_sha, unchanged, changed_specs, cur_slugs = len(slug_paths) <= 200, [], [], set()
             if conn is not None:
@@ -862,21 +942,66 @@ def _build_dynamic_hyperedges_sqlite(conn: sqlite3.Connection, seed_nids: List[i
     if not seed_nids or n_docs < 2:
         return {}
     max_df, max_idf = min(8, max(2, int(n_docs * 0.08))), _bm25_idf(2, max(2, n_docs))
-    sql = (
-        "SELECT p1.nid, p2.nid, n2.slug, d.term, d.cnt FROM postings p1 JOIN df d ON d.tid = p1.tid "
-        "JOIN postings p2 ON p2.tid = p1.tid AND p2.nid != p1.nid JOIN nodes n2 ON n2.id = p2.nid AND n2.is_stub = 0 "
-        "WHERE p1.nid IN ({ph}) AND d.cnt BETWEEN 2 AND ? AND (p1.tf_title > 0 OR p1.tf_desc > 0 OR p1.tf_body >= 2) "
-        "AND (p2.tf_title > 0 OR p2.tf_desc > 0 OR p2.tf_body >= 2) ORDER BY d.cnt ASC, d.term ASC"
-    )
-    pair_ents, per_src = defaultdict(list), defaultdict(set)
     try:
-        for si, di, ds, term, df_c in _query_batched(conn, sql, seed_nids, extra=(max_df,)):
-            src = n2s.get(int(si))
-            if not src or not _is_bridge_entity(term, q_terms) or (len(per_src[src]) >= 10 and term not in per_src[src]):
+        seed_cands: Dict[int, Tuple[str, List[str]]] = {}
+        all_cands: Set[str] = set()
+        for nid, ex_raw in _query_batched(conn, "SELECT id, extra_json FROM nodes WHERE id IN ({ph}) AND is_stub = 0", seed_nids):
+            ni = int(nid)
+            src = n2s.get(ni)
+            if not src or not ex_raw:
                 continue
-            per_src[src].add(term); n2s[int(di)] = ds; reached.add(int(di))
-            pair_ents[(src, ds)].append((0.24 + 0.30 * min(1.0, _bm25_idf(int(df_c), n_docs) / max(1e-6, max_idf)), term))
-    except sqlite3.Error:
+            bt = json.loads(ex_raw).get("bt", "")
+            cands = [t for t in bt.split() if t not in q_terms] if bt else []
+            if cands:
+                seed_cands[ni] = (src, cands)
+                all_cands.update(cands)
+        if not all_cands:
+            return {}
+        rare_df = {
+            term: int(doc_cnt)
+            for term, doc_cnt in _query_batched(conn, "SELECT term, doc FROM notes_fts_vocab WHERE term IN ({ph}) AND doc BETWEEN 2 AND ?", list(all_cands), extra=(max_df,))
+        }
+        if not rare_df:
+            return {}
+        seed_terms: Dict[int, Tuple[str, List[Tuple[int, str]]]] = {}
+        needed: Set[str] = set()
+        for ni, (src, cands) in seed_cands.items():
+            picked = sorted((rare_df[t], t) for t in cands if t in rare_df)[:24]
+            if picked:
+                seed_terms[ni] = (src, picked)
+                needed.update(t for _, t in picked)
+        if not needed:
+            return {}
+        t2dst_nids: Dict[str, Set[int]] = defaultdict(set)
+        unknown_nids: Set[int] = set()
+        for term, doc, col, cnt in _query_batched(
+            conn,
+            "SELECT term, doc, col, COUNT(*) FROM notes_fts_inst WHERE term IN ({ph}) GROUP BY term, doc, col",
+            list(needed),
+        ):
+            if col != "body_tok" or int(cnt) >= 2:
+                di = int(doc)
+                t2dst_nids[term].add(di)
+                if di not in n2s:
+                    unknown_nids.add(di)
+        if unknown_nids:
+            for nid, slug in _query_batched(conn, "SELECT id, slug FROM nodes WHERE id IN ({ph}) AND is_stub = 0", list(unknown_nids)):
+                n2s[int(nid)] = slug
+        pair_ents: Dict[Tuple[str, str], List[Tuple[float, str]]] = defaultdict(list)
+        for ni, (src, picked) in seed_terms.items():
+            used = 0
+            for df_c, t in picked:
+                partners = [di for di in t2dst_nids.get(t, ()) if di != ni and di in n2s]
+                if not partners:
+                    continue
+                w = 0.24 + 0.30 * min(1.0, _bm25_idf(df_c, n_docs) / max(1e-6, max_idf))
+                for di in partners:
+                    reached.add(di)
+                    pair_ents[(src, n2s[di])].append((w, t))
+                used += 1
+                if used >= 10:
+                    break
+    except (sqlite3.Error, json.JSONDecodeError, ValueError):
         return {}
     return _finalize_hyperedges(pair_ents)
 
@@ -889,7 +1014,7 @@ def _build_dynamic_hyperedges_memory(nodes: Dict[str, dict], df: Dict[str, int],
     for src in seed_slugs:
         if (nd := nodes.get(src)) and not nd.get("is_stub"):
             tt, td, tb = nd.get("t_title", {}), nd.get("t_desc", {}), nd.get("t_body", {})
-            cands = sorted((int(df[t]), t) for t in (set(tt) | set(td) | set(tb)) if _is_bridge_entity(t, q_terms) and 2 <= int(df.get(t, 0)) <= max_df and (tt.get(t, 0) or td.get(t, 0) or tb.get(t, 0) >= 2))[:10]
+            cands = sorted((int(df[t]), t) for t in (set(tt) | set(td) | set(tb)) if _is_bridge_entity(t, q_terms) and 2 <= int(df.get(t, 0)) <= max_df and (tt.get(t, 0) or td.get(t, 0) or tb.get(t, 0) >= 2))[:24]
             seed_terms[src] = cands; needed.update(t for _, t in cands)
     if not needed:
         return {}
@@ -901,10 +1026,17 @@ def _build_dynamic_hyperedges_memory(nodes: Dict[str, dict], df: Dict[str, int],
                 if tt.get(t, 0) or td.get(t, 0) or tb.get(t, 0) >= 2: t2dsts[t].append(slug)
     pair_ents: Dict[Tuple[str, str], List[Tuple[float, str]]] = defaultdict(list)
     for src, cands in seed_terms.items():
+        used = 0
         for df_c, t in cands:
+            partners = [dst for dst in t2dsts.get(t, ()) if dst != src]
+            if not partners:
+                continue
             w = 0.24 + 0.30 * min(1.0, _bm25_idf(df_c, n_docs) / max(1e-6, max_idf))
-            for dst in t2dsts.get(t, ()):
-                if dst != src: pair_ents[(src, dst)].append((w, t))
+            for dst in partners:
+                pair_ents[(src, dst)].append((w, t))
+            used += 1
+            if used >= 10:
+                break
     return _finalize_hyperedges(pair_ents)
 
 
@@ -1046,21 +1178,45 @@ def _recall_sqlite_seed_first(kb_dir: Path, query: str, q_low: str, unique_q: Li
     own, conn = conn is None, conn if conn is not None else _open_ro_db(db_path(kb_dir))
     if conn is None: return None
     try:
-        if (meta := _read_v2_meta(conn)) is None: return None
+        if (meta := _read_schema_meta(conn)) is None: return None
         bm25_meta, superseded_set = json.loads(meta.get("bm25_meta", "{}")), set(json.loads(meta.get("superseded", "[]")))
         n_docs = max(1, safe_int(bm25_meta.get("n_docs"), 1))
         q_set, cand_terms = set(unique_q), set(unique_q)
         for grp in synonym_groups:
             if any(_term_matches_query(t, query, q_low, q_set) for t in grp):
                 cand_terms.update(_synonym_group_tokens(grp))
-        df_map, t2term, posts_by_nid = {}, {}, {}
-        for tid, term, cnt in _query_batched(conn, "SELECT tid, term, cnt FROM df WHERE term IN ({ph})", list(cand_terms)):
-            if int(cnt) > 0: df_map[term], t2term[int(tid)] = int(cnt), term
-        for tid, nid, ft, fd, fb in _query_batched(conn, "SELECT tid, nid, tf_title, tf_desc, tf_body FROM postings WHERE tid IN ({ph})", list(t2term)):
-            slot, term = posts_by_nid.setdefault(int(nid), ({}, {}, {})), t2term[int(tid)]
-            if ft: slot[0][term] = int(ft)
-            if fd: slot[1][term] = int(fd)
-            if fb: slot[2][term] = int(fb)
+        df_map: Dict[str, int] = {}
+        for term, doc_cnt in _query_batched(conn, "SELECT term, doc FROM notes_fts_vocab WHERE term IN ({ph})", list(cand_terms)):
+            if int(doc_cnt) > 0:
+                df_map[term] = int(doc_cnt)
+        active_terms = sorted(df_map, key=lambda t: (df_map[t], t))
+        if not active_terms and not has_vectors:
+            return [], "bm25"
+
+        cand_nids: Set[int] = set()
+        for i in range(0, len(active_terms), _FTS5_MATCH_CHUNK):
+            expr = _fts5_match_expr(active_terms[i : i + _FTS5_MATCH_CHUNK])
+            if not expr:
+                continue
+            for (rid,) in conn.execute(
+                "SELECT rowid FROM notes_fts WHERE notes_fts MATCH ? ORDER BY bm25(notes_fts, 3.2, 2.0, 1.0) LIMIT ?",
+                (expr, _FTS5_CANDIDATE_LIMIT),
+            ):
+                cand_nids.add(int(rid))
+        if not cand_nids and not has_vectors:
+            return [], "bm25"
+
+        posts_by_nid: Dict[int, Tuple[Dict[str, int], Dict[str, int], Dict[str, int]]] = {}
+        if active_terms and cand_nids:
+            col_idx = {"title_tok": 0, "desc_tok": 1, "body_tok": 2}
+            for term, doc, col, cnt in _query_batched(
+                conn,
+                "SELECT term, doc, col, COUNT(*) FROM notes_fts_inst WHERE term IN ({ph}) GROUP BY term, doc, col",
+                active_terms,
+            ):
+                nid_i = int(doc)
+                if nid_i in cand_nids and (ci := col_idx.get(col)) is not None:
+                    posts_by_nid.setdefault(nid_i, ({}, {}, {}))[ci][term] = int(cnt)
 
         seed_nodes, n2s, s2n = {}, {}, {}
         lite_sql = "SELECT id, slug, tree_branch, is_stub, len_title, len_desc, len_body FROM nodes"
@@ -1156,11 +1312,7 @@ def recall_memories(
 def reinforce_memories(kb_dir: Path, slugs: Sequence[str], now: Optional[datetime.datetime] = None) -> dict:
     now = now or datetime.datetime.now().astimezone()
     ts, clean = now.isoformat(timespec="seconds"), list(dict.fromkeys(normalize_slug(s) for s in slugs if s and s.strip()))
-    with file_lock(Path(kb_dir) / ".dream" / f".{ACTIVITY_FILENAME}.lock"):
-        act = load_activity(kb_dir)
-        pairs = _apply_reinforce(act, clean, ts)
-        save_activity(kb_dir, act)
-    return {"reinforced_nodes": clean, "reinforced_pairs": pairs, "timestamp": ts}
+    return dream_store.reinforce_activity_atomic(kb_dir, clean, ts)
 
 
 def run_claude_read_hook(kb_dir: Path, payload: dict, now: Optional[datetime.datetime] = None) -> Optional[dict]:
@@ -1188,14 +1340,9 @@ def run_claude_read_hook(kb_dir: Path, payload: dict, now: Optional[datetime.dat
                 if p.stat().st_mtime < cutoff: p.unlink()
             except OSError: pass
     sid = str(payload.get("session_id") or "default").strip() or "default"
-    sess_file = sess_dir / ((re.sub(r"[^A-Za-z0-9._-]+", "_", sid).lstrip(".")[:80] or "default") + ".json")
-    with file_lock(sess_file.with_name(f".{sess_file.name}.lock")):
-        sd = load_json(sess_file, {})
-        prev_raw = sd.get("slugs", []) if isinstance(sd, dict) else []
-        prev = [s for s in prev_raw if isinstance(s, str) and s.strip() and s != slug] if isinstance(prev_raw, list) else []
-        res = reinforce_memories(kb_root, [slug] + prev[-MAX_SESSION_COACT_WINDOW:], now=now)
-        save_json(sess_file, {"session_id": sid, "updated_at": ts, "slugs": (prev + [slug])[-20:]})
-    return res
+    seen = dream_store.record_session_read(kb_root, sid, slug, ts, max_age_days=SESSION_MAX_AGE_DAYS, max_window=20)
+    prev = [s for s in seen if s != slug]
+    return reinforce_memories(kb_root, [slug] + prev[-MAX_SESSION_COACT_WINDOW:], now=now)
 
 
 def run_claude_hook(kb_dir: Path, payload: dict, top_k: int = DEFAULT_TOP_K, primary_threshold: float = DEFAULT_HOOK_PRIMARY_THRESHOLD, neighbor_threshold: float = DEFAULT_HOOK_NEIGHBOR_THRESHOLD) -> Optional[dict]:

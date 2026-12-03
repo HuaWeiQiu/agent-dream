@@ -24,6 +24,7 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
 from dream_config import default_int, resolve_kb_dir  # noqa: E402
+import dream_store  # noqa: E402
 from dream_io import (  # noqa: E402
     REDACT_PATTERNS, atomic_write_text as atomic_write, collect_md_files,
     infer_project_and_target, load_json as load_json_file, load_project_map,
@@ -807,28 +808,26 @@ def state_path(kb_dir: Path) -> Path:
     return kb_dir / ".dream" / "state.json"
 
 def load_pending(kb_dir: Path) -> List[str]:
-    raw = load_json_file(pending_path(kb_dir), [])
-    return [str(x) for x in raw if str(x).strip()] if isinstance(raw, list) else []
+    return dream_store.load_pending(kb_dir)
 
 def add_pending(kb_dir: Path, filenames: Sequence[str]) -> List[str]:
     cur = load_pending(kb_dir)
     for fn in filenames:
         if fn and fn not in cur:
             cur.append(fn)
-    save_json_file(pending_path(kb_dir), cur)
+    dream_store.save_pending(kb_dir, cur)
     return cur
 
 def complete_pending(kb_dir: Path, targets: Sequence[str], advance_when_empty: bool = True) -> Tuple[List[str], bool]:
     cur = load_pending(kb_dir)
     done_set = {Path(t).name for t in targets}
     remaining = [] if not targets else [f for f in cur if Path(f).name not in done_set and f not in done_set]
-    save_json_file(pending_path(kb_dir), remaining)
+    dream_store.save_pending(kb_dir, remaining)
     if advance_when_empty and not remaining:
-        sp = state_path(kb_dir)
-        st = load_json_file(sp, {})
+        st = dream_store.load_state(kb_dir)
         st = st if isinstance(st, dict) else {}
         st["last_run"] = now_iso()
-        save_json_file(sp, st)
+        dream_store.save_state(kb_dir, st)
         return remaining, True
     return remaining, False
 
@@ -878,8 +877,8 @@ def export_sessions(
     exclude_ids: Optional[Sequence[str]] = None, now: Optional[datetime.datetime] = None,
 ) -> ExportReport:
     now, roots = now or datetime.datetime.now().astimezone(), roots or default_source_roots()
-    out_dir, sp = kb_dir / ".dream" / "transcripts", state_path(kb_dir)
-    raw_state = load_json_file(sp, {})
+    out_dir = kb_dir / ".dream" / "transcripts"
+    raw_state = dream_store.load_state(kb_dir)
     state: Dict[str, Any] = raw_state if isinstance(raw_state, dict) else {}
     sessions_cursor: Dict[str, Any] = state.get("sessions") if isinstance(state.get("sessions"), dict) else {}
 
@@ -1093,7 +1092,7 @@ def export_sessions(
                         state[k] = v
                     else:
                         state.pop(k, None)
-                save_json_file(sp, state)
+                dream_store.save_state(kb_dir, state)
             if new_pending_files:
                 add_pending(kb_dir, new_pending_files)
     finally:

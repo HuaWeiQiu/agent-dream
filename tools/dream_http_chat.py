@@ -38,6 +38,12 @@ _SYSTEM_PROMPT = (
     "When overwriting an existing file with write_file, pass expected_sha256 from read_file to avoid "
     "clobbering concurrent edits. When all file edits and read-back verifications are complete, reply with your final summary."
 )
+_READ_ONLY_SYSTEM_PROMPT = (
+    "You have 3 read-only sandboxed file tools scoped strictly to the knowledge base directory: "
+    "glob, grep, read_file. File editing and writing tools are disabled in read-only mode. "
+    "Use these read-only tools to inspect transcripts and existing knowledge notes, then reply directly "
+    "with your final structured output (e.g. JSON PatchBatch) without attempting to modify files on disk."
+)
 
 
 def _resolve_sandbox_path(
@@ -368,13 +374,17 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
     _schema("edit_file", "Replace exact text in a kb_dir file (no .dream/ or hidden paths).", {"path": ("string", "Target file."), "old_string": ("string", "Exact text."), "new_string": ("string", "Replacement."), "replace_all": ("boolean", "Default false.")}, ["path", "old_string", "new_string"]),
     _schema("write_file", "Create/overwrite a kb_dir file (no .dream/ or hidden paths).", {"path": ("string", "Target file."), "content": ("string", "UTF-8 text."), "expected_sha256": ("string", "Optional sha256 prefix or 'NEW'.")}, ["path", "content"]),
 ]
+_READ_ONLY_TOOLS = frozenset(("glob", "grep", "read_file"))
+READ_ONLY_TOOL_SCHEMAS: List[Dict[str, Any]] = [t for t in TOOL_SCHEMAS if t["function"]["name"] in _READ_ONLY_TOOLS]
 PROBE_TOOL_SCHEMAS: List[Dict[str, Any]] = [_schema("ping", "No-op probe tool for tool-calling schema check.", {})]
 _TOOL_HANDLERS: Dict[str, Callable[[Path, Dict[str, Any]], str]] = {
     "glob": _tool_glob, "grep": _tool_grep, "read_file": _tool_read_file, "edit_file": _tool_edit_file, "write_file": _tool_write_file,
 }
 
 
-def _dispatch_tool(kb_root: Path, name: str, raw_args: Any) -> str:
+def _dispatch_tool(kb_root: Path, name: str, raw_args: Any, *, read_only: bool = False) -> str:
+    if read_only and name not in _READ_ONLY_TOOLS:
+        return f"ERROR: tool '{name}' is disabled in read-only mode (available: {', '.join(sorted(_READ_ONLY_TOOLS))})"
     if isinstance(raw_args, str):
         try:
             args = json.loads(raw_args) if raw_args.strip() else {}
@@ -462,12 +472,14 @@ def _fold_old_reads(
 
 def run_agent_loop(
     *, url: str, key: str, model: str, prompt: str, kb_dir: Path, timeout: float,
-    max_turns: int, fold_reads: bool = True, usage_out: Optional[Dict[str, Any]] = None,
+    max_turns: int, fold_reads: bool = True, read_only: bool = False, usage_out: Optional[Dict[str, Any]] = None,
 ) -> Tuple[int, str, str]:
     kb_root = kb_dir.expanduser().resolve()
     if not kb_root.is_dir():
         return 2, "", f"kb_dir does not exist: {kb_root}"
-    messages: List[Dict[str, Any]] = [{"role": "system", "content": _SYSTEM_PROMPT}, {"role": "user", "content": prompt}]
+    sys_prompt = _READ_ONLY_SYSTEM_PROMPT if read_only else _SYSTEM_PROMPT
+    active_schemas = READ_ONLY_TOOL_SCHEMAS if read_only else TOOL_SCHEMAS
+    messages: List[Dict[str, Any]] = [{"role": "system", "content": sys_prompt}, {"role": "user", "content": prompt}]
     tool_meta: Dict[int, Tuple[int, str]] = {}
     usage: Dict[str, Any] = {"turns": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "folded_reads": 0}
 
@@ -486,7 +498,7 @@ def run_agent_loop(
         usage["folded_reads"] = max(usage["folded_reads"], folded_now)
         if sum((len(m["content"]) if isinstance(m.get("content"), str) else 0) + (len(json.dumps(m["tool_calls"], ensure_ascii=False)) if isinstance(m.get("tool_calls"), list) else 0) for m in req_msgs) > MAX_CONTEXT_CHARS:
             return _finish(1, "", f"http agent exceeded context size cap ({MAX_CONTEXT_CHARS} chars) at turn {turn}")
-        data, msg, err = _post_and_parse(url, key, {"model": model, "messages": req_msgs, "tools": TOOL_SCHEMAS, "tool_choice": "auto", "stream": False}, timeout=min(per_req_cap, rem))
+        data, msg, err = _post_and_parse(url, key, {"model": model, "messages": req_msgs, "tools": active_schemas, "tool_choice": "auto", "stream": False}, timeout=min(per_req_cap, rem))
         if data is not None:
             _accumulate_usage(usage, data)
         if err or msg is None:
@@ -515,7 +527,7 @@ def run_agent_loop(
         messages.append({"role": "assistant", "content": text, "tool_calls": normalized})
         for tc_id, fn_name, fn_args, early_err in dispatches:
             tool_meta[len(messages)] = (turn, fn_name)
-            messages.append({"role": "tool", "tool_call_id": tc_id, "content": early_err or _dispatch_tool(kb_root, fn_name, fn_args)})
+            messages.append({"role": "tool", "tool_call_id": tc_id, "content": early_err or _dispatch_tool(kb_root, fn_name, fn_args, read_only=read_only)})
     return _finish(1, "", f"http agent exceeded max_turns ({max_turns}) without finishing")
 
 
@@ -525,7 +537,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         ("--url", {"required": True}), ("--key", {"default": ""}), ("--model", {"required": True}),
         ("--timeout", {"type": float, "default": 600.0}), ("--kb-dir", {"default": ""}),
         ("--max-turns", {"type": int, "default": 32}), ("--probe-tools", {"action": "store_true"}),
-        ("--no-fold-reads", {"action": "store_true"}), ("--usage-file", {"default": ""}),
+        ("--no-fold-reads", {"action": "store_true"}), ("--read-only", {"action": "store_true"}),
+        ("--usage-file", {"default": ""}),
     ):
         ap.add_argument(flag, **kw)
     a = ap.parse_args(argv)
@@ -541,7 +554,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         usage_stats: Dict[str, Any] = {}
         rc, out, err = run_agent_loop(
             url=a.url, key=api_key, model=a.model, prompt=prompt, kb_dir=Path(a.kb_dir),
-            timeout=a.timeout, max_turns=max(1, a.max_turns), fold_reads=not a.no_fold_reads, usage_out=usage_stats,
+            timeout=a.timeout, max_turns=max(1, a.max_turns), fold_reads=not a.no_fold_reads,
+            read_only=a.read_only, usage_out=usage_stats,
         )
         if a.usage_file:
             try:

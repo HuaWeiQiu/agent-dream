@@ -20,6 +20,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from dream_config import parse_env_file, resolve_kb_dir  # noqa: E402
 from dream_io import atomic_write_text, load_json, now_iso, parse_iso_dt, pid_alive  # noqa: E402
+import dream_store  # noqa: E402
 
 _CSP_HEADER = (
     "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
@@ -102,13 +103,12 @@ def _sim_open(root: Path) -> Dict[str, Any]:
 
 
 def _run_history(kb: Path, limit: int = 10) -> List[Dict[str, Any]]:
-    idx = load_json(kb / ".dream" / "history" / "index.json", {})
+    idx = dream_store.load_history_index(kb, readonly=True)
     runs = idx.get("runs", []) if isinstance(idx, dict) else []
     ledger_by_id: Dict[str, Dict[str, Any]] = {}
     ledger_list: List[Dict[str, Any]] = []
     try:
-        from dream_ledger import read_runs
-        ledger_list = read_runs(kb, limit=max(limit * 2, 20))
+        ledger_list = dream_store.read_runs(kb, limit=max(limit * 2, 20), readonly=True)
         for lr in ledger_list:
             rid = lr.get("run_id")
             if isinstance(rid, str) and rid and rid not in ledger_by_id:
@@ -221,7 +221,7 @@ def _lock_held(kb: Path) -> bool:
 
 
 def _last_productive(kb: Path, last: Optional[Dict[str, Any]] = None, runs: Optional[List[Dict[str, Any]]] = None) -> Optional[Dict[str, Any]]:
-    cur = (load_json(kb / ".dream" / "last-auto-run.json", {}) if last is None else last) or {}
+    cur = (dream_store.load_status(kb, readonly=True) if last is None else last) or {}
     if (cur.get("analyzed_ok") or 0) > 0:
         return None
     hist = _run_history(kb, limit=20) if runs is None else runs
@@ -349,10 +349,9 @@ def notes_of(kb: Path, project: str, limit: int = 200) -> List[Dict[str, str]]:
 
 def collect(kb_dir: Optional[Path] = None, *, _cache_launchd: bool = False) -> Dict[str, Any]:
     kb = Path(kb_dir).expanduser() if kb_dir else resolve_kb_dir()
-    dream = kb / ".dream"
-    last = load_json(dream / "last-auto-run.json", {}) or {}
-    pending = load_json(dream / "pending.json", []) or []
-    state = load_json(dream / "state.json", {}) or {}
+    last = dream_store.load_status(kb, readonly=True) or {}
+    pending = dream_store.load_pending(kb, readonly=True) or []
+    state = dream_store.load_state(kb, readonly=True) or {}
 
     status = str(last.get("status") or "")
     breaker_open = bool(last.get("circuit_open"))

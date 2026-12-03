@@ -31,6 +31,7 @@ if [ ! -f "$KB_DIR/.dream/always-on.env" ]; then
   cat > "$KB_DIR/.dream/always-on.env" << 'EOF'
 # agent-dream Always-On 本机运行参数（:= 赋值允许命令行临时覆盖）
 : "${DREAM_RUNNER:=auto}"
+: "${DREAM_DISTILL_MODE:=legacy}"  # legacy | compiler
 : "${ANALYZER_RUNNER:=${DREAM_RUNNER}}"
 : "${ORGANIZER_RUNNER:=${DREAM_RUNNER}}"
 : "${DREAM_HTTP_URL:=http://127.0.0.1:3425/v1/chat/completions}"

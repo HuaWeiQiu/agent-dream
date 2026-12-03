@@ -1234,6 +1234,22 @@ class DreamBrainMCPSubprocessE2ETestCase(unittest.TestCase):
         act = dream_brain.load_activity(self.kb)
         self.assertIn("mesh-ap-disconnect|proxy-egress-rule", act["coactivations"])
 
+    def test_brain_read_refreshes_activity_cache_when_mirror_disabled(self) -> None:
+        import unittest.mock
+
+        with unittest.mock.patch.dict(os.environ, {"DREAM_LEGACY_JSON_MIRROR": "0"}):
+            srv = dream_brain_mcp.DreamBrainMCPServer(self.kb)
+            try:
+                s0 = srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "brain_stats", "arguments": {}}})
+                self.assertIn("0 reinforced nodes", s0["result"]["content"][0]["text"])
+                rd = srv.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "brain_read", "arguments": {"slug": "mesh-ap-disconnect"}}})
+                self.assertFalse(rd["result"]["isError"])
+                self.assertFalse((self.kb / ".dream" / "brain-activity.json").exists())
+                s1 = srv.handle_message({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "brain_stats", "arguments": {}}})
+                self.assertIn("1 reinforced nodes", s1["result"]["content"][0]["text"])
+            finally:
+                srv.close()
+
 
 if __name__ == "__main__":
     unittest.main()

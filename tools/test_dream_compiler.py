@@ -1,0 +1,480 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Unit & integration tests for tools/dream_compiler.py (Patch/Claim IR compiler)."""
+
+from __future__ import annotations
+
+import gzip
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+TOOLS = Path(__file__).resolve().parent
+if str(TOOLS) not in sys.path:
+    sys.path.insert(0, str(TOOLS))
+
+import dream_compiler  # noqa: E402
+import dream_sim  # noqa: E402
+import validate  # noqa: E402
+
+
+def _init_kb(root: Path) -> Path:
+    kb = root / "kb"
+    (kb / "projects" / "demo").mkdir(parents=True)
+    (kb / "lessons").mkdir(parents=True)
+    (kb / "meta").mkdir(parents=True)
+    (kb / ".dream" / "transcripts").mkdir(parents=True)
+    (kb / "_index.md").write_text(
+        "---\n"
+        "title: _index\n"
+        "---\n\n"
+        "# 项目知识库索引\n\n"
+        "> 全局说明：动手前先读此目录，按需只展开 1-3 篇。\n\n"
+        "## 项目: demo(示例项目)\n\n"
+        "> 精选横幅：此段说明必须原样保留，不得丢失。\n\n"
+        "- [[existing-rule]] — 现有军规条目，保持不动。\n\n"
+        "## 跨项目通用 (lessons)\n\n"
+        "## 元记忆与自进化 (meta)\n",
+        encoding="utf-8",
+    )
+    (kb / ".dream" / "transcripts" / "s1.txt").write_text(
+        "PROJECT_HINT: demo\n"
+        "[u-1] user [trust=owner]\n"
+        "决定把超时统一改为 30 秒，避免冷启动偶发失败。\n"
+        "[a-2] assistant [trust=assistant]\n"
+        "实测确认：重试退避改为指数退避后零超时，老方案已被新方案取代。\n"
+        "[u-3] user [trust=owner]\n"
+        "以后发现类似重复空转时应该记录一条 SIM 提案来优化提示词。\n",
+        encoding="utf-8",
+    )
+    with gzip.open(kb / ".dream" / "transcripts" / "s2.txt.gz", "wt", encoding="utf-8") as fh:
+        fh.write(
+            "PROJECT_HINT: demo\n"
+            "[u-1] user [trust=owner]\n"
+            "归档压缩 transcript 中的逐字原文也必须支持正常核验。\n"
+        )
+    (kb / "projects" / "demo" / "existing-rule.md").write_text(
+        "---\n"
+        "name: existing-rule\n"
+        'description: "现有军规条目"\n'
+        "type: military-rule\n"
+        "locked: true\n"
+        "metadata:\n"
+        "  type: military-rule\n"
+        "  confidence: high\n"
+        "  valid_from: 2026-12-01\n"
+        "  source_document: s1.txt\n"
+        '  source_quote: "决定把超时统一改为 30 秒，避免冷启动偶发失败。"\n'
+        "---\n\n"
+        "## 核心军规\n\n"
+        "这里是一段受锁定保护的军规正文内容，绝对不允许被降级或大幅缩减，否则治理闸门必须拦截。\n",
+        encoding="utf-8",
+    )
+    return kb
+
+
+class DreamCompilerTestCase(unittest.TestCase):
+    def test_extract_patch_batch_raw_fenced_and_errors(self) -> None:
+        sample = {"version": 1, "patches": []}
+        raw_out, err = dream_compiler.extract_patch_batch(json.dumps(sample))
+        self.assertEqual(err, "")
+        self.assertEqual(raw_out, sample)
+
+        fenced = "思考过程...\n```json\n" + json.dumps(sample, indent=2) + "\n```\n完成。"
+        fenced_out, err2 = dream_compiler.extract_patch_batch(fenced)
+        self.assertEqual(err2, "")
+        self.assertEqual(fenced_out, sample)
+
+        bad_ver, err3 = dream_compiler.extract_patch_batch('{"version": 99, "patches": []}')
+        self.assertIsNone(bad_ver)
+        self.assertIn("version", err3)
+
+        empty, err4 = dream_compiler.extract_patch_batch("no json here")
+        self.assertIsNone(empty)
+        self.assertTrue(bool(err4))
+
+    def test_all_four_ops_compile_and_pass_deep_strict_validate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = _init_kb(Path(tmp))
+            # Create an old decision note that will be superseded
+            (kb / "projects" / "demo" / "old-timeout.md").write_text(
+                "---\n"
+                "name: old-timeout\n"
+                'description: "旧的固定超时方案"\n'
+                "type: decision\n"
+                "metadata:\n"
+                "  type: decision\n"
+                "  confidence: medium\n"
+                "  valid_from: 2026-11-20\n"
+                "  source_document: s1.txt\n"
+                '  source_quote: "决定把超时统一改为 30 秒，避免冷启动偶发失败。"\n'
+                "---\n\n"
+                "旧方案固定 5 秒超时。\n",
+                encoding="utf-8",
+            )
+            batch = {
+                "version": 1,
+                "patches": [
+                    {
+                        "op": "upsert_note",
+                        "target": "projects/demo/timeout-policy.md",
+                        "name": "timeout-policy",
+                        "description": "冷启动超时改为 30 秒与指数退避方案。何时读：改超时或查冷启动失败时。",
+                        "type": "decision",
+                        "confidence": "high",
+                        "valid_from": "2026-12-03",
+                        "source_document": "s1.txt",
+                        "source_location": "u-1..a-2",
+                        "source_quote": "决定把超时统一改为 30 秒，避免冷启动偶发失败。",
+                        "aliases": ["超时策略", "冷启动超时"],
+                        "symptoms": ["cold start timeout"],
+                        "links": ["[[existing-rule]]"],
+                        "locked": False,
+                        "body": "## 结论\n\n超时统一调整为 30 秒并启用指数退避，零超时回归。\n",
+                    },
+                    {
+                        "op": "append_section",
+                        "target": "projects/demo/existing-rule.md",
+                        "section_heading": "## 2026-12-03 补充验证",
+                        "body": "归档 `.gz` transcript 核验通过，军规继续生效。",
+                        "confidence": "high",
+                        "valid_from": "2026-12-03",
+                        "source_document": "s2.txt",
+                        "source_location": "u-1",
+                        "source_quote": "归档压缩 transcript 中的逐字原文也必须支持正常核验。",
+                    },
+                    {
+                        "op": "propose_sim",
+                        "target": "meta/sim-proposals.md",
+                        "confidence": "high",
+                        "valid_from": "2026-12-03",
+                        "source_document": "s1.txt",
+                        "source_location": "u-3",
+                        "source_quote": "以后发现类似重复空转时应该记录一条 SIM 提案来优化提示词。",
+                        "sim": {
+                            "id": "SIM-2026-12-03-01",
+                            "title": "重复空转自动沉淀提案",
+                            "target_harness": "~/.claude/CLAUDE.md",
+                            "hypothesis": "遇到 3 次以上重复空转时记录 SIM 提案可降低后续返工。",
+                            "expected_outcome": "同类重复试错下降 50%。",
+                            "evidence": "以后发现类似重复空转时应该记录一条 SIM 提案来优化提示词。",
+                        },
+                    },
+                    {
+                        "op": "supersede_note",
+                        "target": "projects/demo/old-timeout.md",
+                        "superseded_by": "timeout-policy",
+                        "confidence": "high",
+                        "valid_from": "2026-12-03",
+                        "source_document": "s1.txt",
+                        "source_location": "a-2",
+                        "source_quote": "实测确认：重试退避改为指数退避后零超时，老方案已被新方案取代。",
+                    },
+                ],
+            }
+
+            report = dream_compiler.compile_patch_batch(kb, batch, run_id="test-all-4")
+            self.assertEqual(report["applied"], 4, report)
+            self.assertEqual(report["quarantined"], 0, report)
+            self.assertEqual(report["quarantine_file"], "")
+            self.assertGreaterEqual(report["index_updated"], 2)
+
+            # Verify note contents
+            tp = (kb / "projects" / "demo" / "timeout-policy.md").read_text(encoding="utf-8")
+            self.assertIn("name: timeout-policy", tp)
+            self.assertIn("[[existing-rule]]", tp)
+
+            rule_txt = (kb / "projects" / "demo" / "existing-rule.md").read_text(encoding="utf-8")
+            self.assertIn("locked: true", rule_txt)
+            self.assertIn("## 核心军规", rule_txt)
+            self.assertIn("## 2026-12-03 补充验证", rule_txt)
+
+            old_txt = (kb / "projects" / "demo" / "old-timeout.md").read_text(encoding="utf-8")
+            self.assertIn("status: superseded", old_txt)
+            self.assertIn("[[timeout-policy]]", old_txt)
+
+            sims = dream_sim.parse_sim_proposals(kb)
+            self.assertEqual(len(sims), 1)
+            self.assertEqual(sims[0]["id"], "SIM-2026-12-03-01")
+            self.assertEqual(sims[0]["status"], "pending_review")
+
+            # Must pass real validate.py --mode deep --strict-layout!
+            val_rep = validate.validate_batch(kb, mode="deep", strict_layout=True)
+            self.assertFalse(
+                val_rep.has_fail(),
+                f"validate failed: fields={val_rep.field_errors} creds={val_rep.cred_hits} "
+                f"links={val_rep.broken_links} sup={val_rep.supersede_misses} "
+                f"misplaced={val_rep.misplaced_files} long_idx={val_rep.index_long_entries}",
+            )
+
+    def test_per_patch_quarantine_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = _init_kb(Path(tmp))
+            orig_rule = (kb / "projects" / "demo" / "existing-rule.md").read_text(encoding="utf-8")
+            batch = {
+                "version": 1,
+                "patches": [
+                    # 0: valid patch
+                    {
+                        "op": "upsert_note",
+                        "target": "lessons/retry-backoff-lesson.md",
+                        "name": "retry-backoff-lesson",
+                        "description": "指数退避解决冷启动超时教训。何时读：设计重试策略时。",
+                        "type": "pitfall",
+                        "confidence": "high",
+                        "valid_from": "2026-12-03",
+                        "source_document": "s1.txt",
+                        "source_location": "a-2",
+                        "source_quote": "实测确认：重试退避改为指数退避后零超时，老方案已被新方案取代。",
+                        "body": "## 经验\n\n采用指数退避代替固定间隔重试，消除冷启动超时抖动。\n",
+                    },
+                    # 1: fabricated quote
+                    {
+                        "op": "upsert_note",
+                        "target": "lessons/fake-quote-note.md",
+                        "name": "fake-quote-note",
+                        "description": "编造引文测试",
+                        "type": "pitfall",
+                        "confidence": "high",
+                        "valid_from": "2026-12-03",
+                        "source_document": "s1.txt",
+                        "source_quote": "这段原文在 transcript 里完全不存在，属于模型幻觉编造。",
+                        "body": "正文内容。\n",
+                    },
+                    # 2: leaked secret
+                    {
+                        "op": "upsert_note",
+                        "target": "lessons/secret-leak.md",
+                        "name": "secret-leak",
+                        "description": "含密钥泄漏的补丁",
+                        "type": "pitfall",
+                        "confidence": "high",
+                        "valid_from": "2026-12-03",
+                        "source_document": "s1.txt",
+                        "source_quote": "决定把超时统一改为 30 秒，避免冷启动偶发失败。",
+                        "body": "测试密钥：sk-proj-AbCdEf1234567890GhIjKlMnOpQrStUv\n",
+                    },
+                    # 3: military-rule downgrade
+                    {
+                        "op": "upsert_note",
+                        "target": "projects/demo/existing-rule.md",
+                        "name": "existing-rule",
+                        "description": "试图把军规降级为普通踩坑",
+                        "type": "pitfall",
+                        "locked": False,
+                        "confidence": "high",
+                        "valid_from": "2026-12-03",
+                        "source_document": "s1.txt",
+                        "source_quote": "决定把超时统一改为 30 秒，避免冷启动偶发失败。",
+                        "body": "## 降级版本\n\n这里是一段足够长的正文内容以绕过缩减检查但企图解除军规锁和降级类型。\n",
+                    },
+                ],
+            }
+
+            report = dream_compiler.compile_patch_batch(kb, batch, run_id="iso-run-01")
+            self.assertEqual(report["applied"], 1)
+            self.assertEqual(report["quarantined"], 3)
+            self.assertEqual(report["applied_files"], ["lessons/retry-backoff-lesson.md"])
+
+            # Valid patch wrote cleanly; invalid patches did not write or mutate existing files
+            self.assertTrue((kb / "lessons" / "retry-backoff-lesson.md").is_file())
+            self.assertFalse((kb / "lessons" / "fake-quote-note.md").exists())
+            self.assertFalse((kb / "lessons" / "secret-leak.md").exists())
+            self.assertEqual((kb / "projects" / "demo" / "existing-rule.md").read_text(encoding="utf-8"), orig_rule)
+
+            # Quarantine file captures all 3 bad patches with reasons
+            q_path = Path(report["quarantine_file"])
+            self.assertTrue(q_path.is_file())
+            q_data = json.loads(q_path.read_text(encoding="utf-8"))
+            self.assertEqual(q_data["run_id"], "iso-run-01")
+            self.assertEqual(len(q_data["quarantined"]), 3)
+            by_idx = {item["index"]: item for item in q_data["quarantined"]}
+            self.assertEqual(set(by_idx.keys()), {1, 2, 3})
+            self.assertTrue(any("source_quote" in r for r in by_idx[1]["reasons"]))
+            self.assertTrue(any("secret" in r.lower() or "credential" in r.lower() for r in by_idx[2]["reasons"]))
+            self.assertTrue(any("military-rule" in r or "locked" in r for r in by_idx[3]["reasons"]))
+
+            # Remaining KB passes strict deep validation
+            val_rep = validate.validate_batch(kb, mode="deep", strict_layout=True)
+            self.assertFalse(val_rep.has_fail(), f"unexpected validate failure: {val_rep}")
+
+    def test_deterministic_index_upsert_preserves_banners_and_enforces_200b(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = _init_kb(Path(tmp))
+            long_desc = "这是一段故意超长很多的中文描述" * 12
+            entries = [
+                {"slug": "existing-rule", "target": "projects/demo/existing-rule.md", "description": "更新后的军规指针卡。"},
+                {"slug": "new-demo-note", "target": "projects/demo/new-demo-note.md", "description": long_desc},
+                {"slug": "brand-new-proj-note", "target": "projects/nova/brand-new-proj-note.md", "description": "新项目首篇笔记。何时读：接手 nova 时。"},
+            ]
+            cnt = dream_compiler.upsert_index_entries(kb, entries)
+            self.assertEqual(cnt, 3)
+
+            idx_text = (kb / "_index.md").read_text(encoding="utf-8")
+            # Curated banners & section subtitle preserved verbatim
+            self.assertIn("> 全局说明：动手前先读此目录，按需只展开 1-3 篇。", idx_text)
+            self.assertIn("## 项目: demo(示例项目)", idx_text)
+            self.assertIn("> 精选横幅：此段说明必须原样保留，不得丢失。", idx_text)
+            # In-place update (no duplicate existing-rule)
+            self.assertEqual(idx_text.count("[[existing-rule]]"), 1)
+            self.assertIn("- [[existing-rule]] — 更新后的军规指针卡。", idx_text)
+            # New project section created cleanly
+            self.assertIn("## 项目: nova", idx_text)
+            self.assertIn("- [[brand-new-proj-note]] — 新项目首篇笔记。何时读：接手 nova 时。", idx_text)
+
+            # Enforce <= 200 UTF-8 bytes per validate.check_index_entry_lengths
+            idx_note = validate.load_note(kb / "_index.md", kb)
+            self.assertEqual(validate.check_index_entry_lengths(idx_note), [])
+            self.assertIn("…", idx_text)
+
+    def test_sandbox_escape_and_invalid_targets_quarantined(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kb = _init_kb(root)
+            bad_targets = [
+                "../evil.md",
+                ".dream/x.md",
+                "projects/demo/.hidden.md",
+                "root-stray.md",
+                "_index.md",
+                "projects/demo/not-markdown.txt",
+            ]
+            patches = [
+                {
+                    "op": "upsert_note",
+                    "target": tgt,
+                    "name": "bad",
+                    "description": "bad target",
+                    "type": "pitfall",
+                    "confidence": "high",
+                    "valid_from": "2026-12-03",
+                    "source_document": "s1.txt",
+                    "source_quote": "决定把超时统一改为 30 秒，避免冷启动偶发失败。",
+                    "body": "should never be written\n",
+                }
+                for tgt in bad_targets
+            ]
+            report = dream_compiler.compile_patch_batch(kb, {"version": 1, "patches": patches}, run_id="esc-01")
+            self.assertEqual(report["applied"], 0)
+            self.assertEqual(report["quarantined"], len(bad_targets))
+            self.assertFalse((root / "evil.md").exists())
+            self.assertFalse((kb / ".dream" / "x.md").exists())
+            self.assertFalse((kb / "root-stray.md").exists())
+
+    def test_cli_stdin_and_dry_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = _init_kb(Path(tmp))
+            batch = {
+                "version": 1,
+                "patches": [
+                    {
+                        "op": "upsert_note",
+                        "target": "lessons/cli-check.md",
+                        "name": "cli-check",
+                        "description": "CLI 冒烟测试条目",
+                        "type": "decision",
+                        "confidence": "high",
+                        "valid_from": "2026-12-03",
+                        "source_document": "s1.txt",
+                        "source_quote": "决定把超时统一改为 30 秒，避免冷启动偶发失败。",
+                        "body": "## CLI\n\nDry-run should not write disk.\n",
+                    }
+                ],
+            }
+            r = subprocess.run(
+                [sys.executable, str(TOOLS / "dream_compiler.py"), "--kb-dir", str(kb), "--run-id", "cli-dry", "--dry-run"],
+                input="```json\n" + json.dumps(batch) + "\n```\n",
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            out = json.loads(r.stdout)
+            self.assertEqual(out["applied"], 1)
+            self.assertEqual(out["quarantined"], 0)
+            self.assertFalse((kb / "lessons" / "cli-check.md").exists())
+
+    def test_symlink_target_to_dream_and_index_quarantined(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = _init_kb(Path(tmp))
+            env_file = kb / ".dream" / "always-on.env"
+            env_file.write_text("SECRET_CFG=keep\n", encoding="utf-8")
+            idx_before = (kb / "_index.md").read_text(encoding="utf-8")
+            (kb / "projects" / "demo" / "evil-env.md").symlink_to(Path("../../.dream/always-on.env"))
+            (kb / "projects" / "demo" / "evil-idx.md").symlink_to(Path("../../_index.md"))
+            patches = [
+                {
+                    "op": "upsert_note",
+                    "target": tgt,
+                    "name": "evil",
+                    "description": "symlink escape",
+                    "type": "pitfall",
+                    "confidence": "high",
+                    "valid_from": "2026-12-03",
+                    "source_document": "s1.txt",
+                    "source_quote": "决定把超时统一改为 30 秒，避免冷启动偶发失败。",
+                    "body": "OVERWRITTEN\n",
+                }
+                for tgt in ("projects/demo/evil-env.md", "projects/demo/evil-idx.md")
+            ]
+            report = dream_compiler.compile_patch_batch(kb, {"version": 1, "patches": patches}, run_id="sym-01")
+            self.assertEqual(report["applied"], 0)
+            self.assertEqual(report["quarantined"], 2)
+            self.assertEqual(env_file.read_text(encoding="utf-8"), "SECRET_CFG=keep\n")
+            self.assertEqual((kb / "_index.md").read_text(encoding="utf-8"), idx_before)
+
+    def test_quarantine_redacts_secrets_and_restricts_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = _init_kb(Path(tmp))
+            fake_secret = "sk-" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6"
+            batch = {
+                "version": 1,
+                "patches": [
+                    {
+                        "op": "upsert_note",
+                        "target": "projects/demo/leak.md",
+                        "name": "leak",
+                        "description": "secret leak test",
+                        "type": "pitfall",
+                        "confidence": "high",
+                        "valid_from": "2026-12-03",
+                        "source_document": "s1.txt",
+                        "source_quote": "决定把超时统一改为 30 秒，避免冷启动偶发失败。",
+                        "body": f"Do not leak token={fake_secret}\n",
+                    }
+                ],
+            }
+            report = dream_compiler.compile_patch_batch(kb, batch, run_id="sec-01")
+            self.assertEqual(report["applied"], 0)
+            self.assertEqual(report["quarantined"], 1)
+            q_path = Path(report["quarantine_file"])
+            q_raw = q_path.read_text(encoding="utf-8")
+            self.assertNotIn(fake_secret, q_raw)
+            self.assertIn("[REDACTED", q_raw)
+            self.assertEqual(q_path.stat().st_mode & 0o777, 0o600)
+
+    def test_index_upsert_skips_fenced_code_blocks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = _init_kb(Path(tmp))
+            (kb / "_index.md").write_text(
+                "# 项目知识库索引\n\n"
+                "## 项目: demo\n\n"
+                "```markdown\n"
+                "- [[fake-inside-fence]] — should not anchor insertion\n"
+                "```\n\n"
+                "## 跨项目通用 (lessons)\n",
+                encoding="utf-8",
+            )
+            cnt = dream_compiler.upsert_index_entries(
+                kb, [{"slug": "real-entry", "target": "projects/demo/real-entry.md", "description": "真实条目"}]
+            )
+            self.assertEqual(cnt, 1)
+            idx_lines = (kb / "_index.md").read_text(encoding="utf-8").splitlines()
+            nf = set(dream_compiler._non_fence_indices(idx_lines))
+            hit_idx = next(i for i, ln in enumerate(idx_lines) if "[[real-entry]]" in ln)
+            self.assertIn(hit_idx, nf, f"Entry was inserted inside fenced block:\n" + "\n".join(idx_lines))
+
+
+if __name__ == "__main__":
+    unittest.main()

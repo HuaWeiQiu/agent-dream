@@ -29,6 +29,7 @@ from dream_io import (  # noqa: E402,F401
     load_json as _load_json, now_iso, parse_iso_dt,
     save_json as _atomic_write_json, sha256_bytes as _sha256_bytes,
 )
+import dream_store  # noqa: E402
 from dream_yaml import (  # noqa: E402,F401
     BLOCK_SCALAR_MARKS, BLOCK_SCALAR_RE, EMPTY_VALUE_MARKERS, FILENAME_CHARS, FM_KEY_RE,
     _closes_quote, _line_indent, _split_inline_metadata, _starts_unclosed_quote,
@@ -209,7 +210,7 @@ def _load_store(path: Path, key: str, empty: Any) -> Dict[str, Any]:
 
 
 def load_salvage_candidates(kb_dir: Path) -> List[Dict[str, Any]]:
-    entries = _load_store(kb_dir / ".dream" / "salvage.json", "entries", {})["entries"]
+    entries = dream_store.load_salvage(kb_dir)["entries"]
     return [dict(e, hash=e.get("hash", h)) for h, e in entries.items() if isinstance(e, dict)]
 
 
@@ -294,7 +295,7 @@ def run_snapshot(kb_dir: Path, run_id: str) -> Dict[str, Any]:
     if not kb_dir.is_dir():
         raise FileNotFoundError(f"知识库目录不存在: {kb_dir}")
 
-    index_data = _load_store(_history_index_path(kb_dir), "runs", [])
+    index_data = dream_store.load_history_index(kb_dir)
     runs_root = kb_dir / ".dream" / "history" / "runs"
     blobs_dir = kb_dir / ".dream" / "history" / "blobs"
     blobs_dir.mkdir(parents=True, exist_ok=True)
@@ -354,7 +355,7 @@ def run_snapshot(kb_dir: Path, run_id: str) -> Dict[str, Any]:
     })
     index_data["runs"] = runs
     _prune_old_runs(kb_dir, index_data, keep_run_id=run_id)
-    _atomic_write_json(_history_index_path(kb_dir), index_data)
+    dream_store.save_history_index(kb_dir, index_data)
     return manifest
 
 
@@ -460,17 +461,16 @@ def run_check_diff(
             salvage_found.extend((h, rel, ln) for h, ln in _extract_removed_salvage_lines(rel, old_body, current[rel]["body"] if rel in current else ""))
 
     checked_at, salvaged_count = _now_iso(), 0
-    salvage_path = kb_dir / ".dream" / "salvage.json"
     if apply_salvage and not violations and salvage_found:
-        store = _load_store(salvage_path, "entries", {})
+        store = dream_store.load_salvage(kb_dir)
         entries = store["entries"]
         for h, rel, line in salvage_found:
             if h not in entries:
                 entries[h] = {"hash": h, "state": "candidate", "run_id": run_id, "rel": rel, "line": line, "removed_at": checked_at}
                 salvaged_count += 1
-        _atomic_write_json(salvage_path, store)
+        dream_store.save_salvage(kb_dir, store)
 
-    index_data = _load_store(_history_index_path(kb_dir), "runs", [])
+    index_data = dream_store.load_history_index(kb_dir)
     runs = index_data["runs"]
     target_entry = next((e for e in runs if e.get("run_id") == run_id), None)
     if target_entry is None:
@@ -481,7 +481,7 @@ def run_check_diff(
         "added": added, "modified": modified, "deleted": deleted, "violations": violations,
         "salvaged_count": salvaged_count, "checked_at": checked_at, "post_hashes": post_hashes,
     })
-    _atomic_write_json(_history_index_path(kb_dir), index_data)
+    dream_store.save_history_index(kb_dir, index_data)
     return {
         "run_id": run_id, "added": added, "modified": modified, "deleted": deleted,
         "violations": violations, "salvaged_count": salvaged_count,
@@ -495,7 +495,11 @@ def run_check_diff(
 
 def find_stale_active_runs(kb_dir: Path, status_path: Optional[Path] = None) -> List[str]:
     """仅标记未提交的 in_progress 快照为 stale，绝不误伤已 committed 运行（C3）。"""
-    status_obj = _load_json(status_path or (kb_dir / ".dream" / "last-auto-run.json"), {})
+    default_sp = kb_dir / ".dream" / "last-auto-run.json"
+    if status_path is None or Path(status_path) == default_sp:
+        status_obj = dream_store.load_status(kb_dir, readonly=True)
+    else:
+        status_obj = _load_json(status_path, {})
     if not isinstance(status_obj, dict):
         return []
     ts_raw = status_obj.get("timestamp")
@@ -503,7 +507,7 @@ def find_stale_active_runs(kb_dir: Path, status_path: Optional[Path] = None) -> 
     runs_root = kb_dir / ".dream" / "history" / "runs"
 
     stale: List[str] = []
-    for entry in _load_store(_history_index_path(kb_dir), "runs", [])["runs"]:
+    for entry in dream_store.load_history_index(kb_dir)["runs"]:
         if not isinstance(entry, dict) or entry.get("undone"):
             continue
         state = entry.get("state")
@@ -519,7 +523,7 @@ def find_stale_active_runs(kb_dir: Path, status_path: Optional[Path] = None) -> 
 
 
 def run_undo(kb_dir: Path, run_id: Optional[str] = None, force: bool = False) -> Dict[str, Any]:
-    index_data = _load_store(_history_index_path(kb_dir), "runs", [])
+    index_data = dream_store.load_history_index(kb_dir)
     runs: List[Dict[str, Any]] = index_data["runs"]
     runs_root = kb_dir / ".dream" / "history" / "runs"
 
@@ -579,18 +583,17 @@ def run_undo(kb_dir: Path, run_id: Optional[str] = None, force: bool = False) ->
     deleted_count = sum(1 for dst in delete_paths if dst.is_file() and (dst.unlink() or True))
 
     selected.update({"undone": True, "undone_at": _now_iso(), "state": "undone"})
-    _atomic_write_json(_history_index_path(kb_dir), index_data)
+    dream_store.save_history_index(kb_dir, index_data)
 
-    salvage_cleaned, salvage_path = 0, kb_dir / ".dream" / "salvage.json"
-    if salvage_path.is_file():
-        store = _load_store(salvage_path, "entries", {})
-        entries = store["entries"]
-        to_remove = [h for h, e in entries.items() if isinstance(e, dict) and e.get("run_id") == run_id and e.get("state") == "candidate"]
+    salvage_cleaned = 0
+    store = dream_store.load_salvage(kb_dir)
+    entries = store["entries"]
+    to_remove = [h for h, e in entries.items() if isinstance(e, dict) and e.get("run_id") == run_id and e.get("state") == "candidate"]
+    if to_remove:
         for h in to_remove:
             del entries[h]
-        if to_remove:
-            salvage_cleaned = len(to_remove)
-            _atomic_write_json(salvage_path, store)
+        salvage_cleaned = len(to_remove)
+        dream_store.save_salvage(kb_dir, store)
     return {"ok": True, "run_id": run_id, "conflicts": [], "restored": len(restore_items), "deleted": deleted_count, "salvage_cleaned": salvage_cleaned}
 
 
@@ -599,7 +602,7 @@ def run_undo(kb_dir: Path, run_id: Optional[str] = None, force: bool = False) ->
 # ---------------------------------------------------------------------------
 
 def format_history(kb_dir: Path, limit: int = 20) -> str:
-    runs: List[Dict[str, Any]] = _load_store(_history_index_path(kb_dir), "runs", [])["runs"]
+    runs: List[Dict[str, Any]] = dream_store.load_history_index(kb_dir)["runs"]
     if not runs:
         return "history: (empty)"
     recent = list(reversed(runs))[: max(1, limit)]
@@ -615,7 +618,7 @@ def format_history(kb_dir: Path, limit: int = 20) -> str:
 
 
 def _require_salvage_entry(kb_dir: Path, hash_prefix: str) -> Tuple[Dict[str, Any], str]:
-    store = _load_store(kb_dir / ".dream" / "salvage.json", "entries", {})
+    store = dream_store.load_salvage(kb_dir)
     entries = store["entries"]
     p = hash_prefix.strip().lower()
     cand = [h for h, e in entries.items() if p and h.lower().startswith(p) and e.get("state") == "candidate"]
@@ -628,7 +631,7 @@ def _require_salvage_entry(kb_dir: Path, hash_prefix: str) -> Tuple[Dict[str, An
 
 
 def run_salvage_list(kb_dir: Path) -> List[Dict[str, Any]]:
-    entries = _load_store(kb_dir / ".dream" / "salvage.json", "entries", {})["entries"]
+    entries = dream_store.load_salvage(kb_dir)["entries"]
     out = [dict(e, hash=h) for h, e in entries.items() if isinstance(e, dict) and e.get("state") == "candidate"]
     out.sort(key=lambda x: (str(x.get("removed_at", "")), str(x.get("rel", ""))), reverse=True)
     return out
@@ -638,7 +641,7 @@ def run_salvage_dismiss(kb_dir: Path, hash_prefix: str) -> Dict[str, Any]:
     store, matched = _require_salvage_entry(kb_dir, hash_prefix)
     entry = store["entries"][matched]
     entry.update({"state": "dismissed", "updated_at": _now_iso()})
-    _atomic_write_json(kb_dir / ".dream" / "salvage.json", store)
+    dream_store.save_salvage(kb_dir, store)
     return dict(entry, hash=matched)
 
 
@@ -684,10 +687,9 @@ def run_salvage_restore(kb_dir: Path, hash_prefix: str) -> Dict[str, Any]:
     target_rel = "meta/sim-proposals.md" if fallback else rel
 
     existing = target_path.read_text(encoding="utf-8", errors="replace") if target_path.is_file() else ""
-    salvage_path = kb_dir / ".dream" / "salvage.json"
     if line and line in existing:
         entry.update({"state": "restored", "restored_to": target_rel, "updated_at": _now_iso()})
-        _atomic_write_json(salvage_path, store)
+        dream_store.save_salvage(kb_dir, store)
         return dict(entry, hash=matched, restored_to=target_rel, already_restored=True)
 
     if fallback and not existing.strip():
@@ -707,7 +709,7 @@ def run_salvage_restore(kb_dir: Path, hash_prefix: str) -> Dict[str, Any]:
     new_text = existing.rstrip("\n") + f"\n{restored_line}\n" if heading in existing.splitlines() else existing + sep + f"{heading}\n{restored_line}\n"
     _atomic_write_text(target_path, new_text)
     entry.update({"state": "restored", "restored_to": target_rel, "updated_at": _now_iso()})
-    _atomic_write_json(salvage_path, store)
+    dream_store.save_salvage(kb_dir, store)
     return dict(entry, hash=matched, restored_to=target_rel, already_restored=False)
 
 

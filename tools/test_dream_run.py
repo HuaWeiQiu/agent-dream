@@ -351,6 +351,250 @@ class DreamRunHelpersTestCase(unittest.TestCase):
             self.assertTrue(rolled["lock_held_during_rollback"])
             self.assertFalse(cfg.lock_dir.exists())
 
+    def test_compiler_mode_uses_readonly_runner_commands(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = Path(tmp)
+            (kb / ".dream").mkdir()
+            cfg = self._make_cfg(kb, {"DREAM_DISTILL_MODE": "compiler"})
+            self.assertEqual(cfg.distill_mode, "compiler")
+            orch = dream_run.DreamOrchestrator(cfg=cfg)
+
+            orch.runner_analyzer = "claude"
+            cmd_c, _cwd, _env, _stdin, _tmo, err_c = orch._build_runner_cmd("analyzer", "sonnet", "1.0", "prompt")
+            self.assertIsNone(err_c)
+            self.assertIsNotNone(cmd_c)
+            assert cmd_c is not None
+            self.assertIn("--allowed-tools", cmd_c)
+            self.assertEqual(cmd_c[cmd_c.index("--allowed-tools") + 1], "Read,Glob,Grep")
+            self.assertNotIn("acceptEdits", cmd_c)
+
+            orch.runner_analyzer = "codex"
+            cmd_x, _cwd2, _env2, _stdin2, _tmo2, err_x = orch._build_runner_cmd("analyzer", "", "1.0", "prompt")
+            self.assertIsNone(err_x)
+            assert cmd_x is not None
+            self.assertEqual(cmd_x[cmd_x.index("-s") + 1], "read-only")
+
+            orch.runner_analyzer = "http"
+            cmd_h, _cwd3, _env3, _stdin3, _tmo3, err_h = orch._build_runner_cmd("analyzer", "m-fast", "1.0", "prompt")
+            self.assertIsNone(err_h)
+            assert cmd_h is not None
+            self.assertIn("--read-only", cmd_h)
+
+    def test_compiler_mode_e2e_skips_organizer_validates_and_records_stats(self) -> None:
+        import dream_ledger
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kb = root / "kb"
+            (kb / "projects" / "demo").mkdir(parents=True)
+            (kb / "lessons").mkdir(parents=True)
+            (kb / "meta").mkdir(parents=True)
+            tr_dir = kb / ".dream" / "transcripts"
+            tr_dir.mkdir(parents=True)
+            (kb / "_index.md").write_text(
+                "# 项目知识库索引\n\n"
+                "> 精选横幅：必须原样保留。\n\n"
+                "## 项目: demo\n\n"
+                "## 跨项目通用 (lessons)\n",
+                encoding="utf-8",
+            )
+            (tr_dir / "t1.txt").write_text(
+                "PROJECT_HINT: demo\n"
+                "[u-1] user [trust=owner]\n"
+                "编译器模式必须保持提取器只读，由确定性编译器统一写盘与更新索引。\n",
+                encoding="utf-8",
+            )
+            (kb / ".dream" / "pending.json").write_text('["t1.txt"]\n', encoding="utf-8")
+            (kb / ".dream" / "state.json").write_text('{"last_run": "2026-12-01T00:00:00+00:00", "sessions": {}}\n', encoding="utf-8")
+
+            inv_log = root / "claude_calls.jsonl"
+            mock_bin = root / "bin"
+            mock_bin.mkdir()
+            mock_claude = mock_bin / "claude"
+            patch_batch = {
+                "version": 1,
+                "patches": [
+                    {
+                        "op": "upsert_note",
+                        "target": "projects/demo/compiler-arch.md",
+                        "name": "compiler-arch",
+                        "description": "只读提取器与确定性编译器分离架构。何时读：维护 dream 编译器模式时。",
+                        "type": "decision",
+                        "confidence": "high",
+                        "valid_from": "2026-12-03",
+                        "source_document": "t1.txt",
+                        "source_location": "u-1",
+                        "source_quote": "编译器模式必须保持提取器只读，由确定性编译器统一写盘与更新索引。",
+                        "body": "## 架构决策\n\nExtractor 仅具备只读工具权限，落盘与 `_index.md` 更新全部由确定性编译器完成。\n",
+                    },
+                    {
+                        "op": "upsert_note",
+                        "target": "projects/demo/bad-quote.md",
+                        "name": "bad-quote",
+                        "description": "坏引文测试",
+                        "type": "pitfall",
+                        "confidence": "high",
+                        "valid_from": "2026-12-03",
+                        "source_document": "t1.txt",
+                        "source_quote": "这段文字在 transcript 中不存在，应被隔离。",
+                        "body": "会被隔离\n",
+                    },
+                ],
+            }
+            mock_claude.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                f"log_path = {str(inv_log)!r}\n"
+                f"batch = {json.dumps(patch_batch, ensure_ascii=False)}\n"
+                "prompt = sys.stdin.read()\n"
+                "with open(log_path, 'a', encoding='utf-8') as fh:\n"
+                "    fh.write(json.dumps({'argv': sys.argv[1:], 'is_org': '记忆目录收尾员' in prompt, 'is_ir': 'PatchBatch' in prompt}) + '\\n')\n"
+                "print('```json\\n' + json.dumps(batch, ensure_ascii=False) + '\\n```')\n",
+                encoding="utf-8",
+            )
+            mock_claude.chmod(0o755)
+
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("ANALYZER_", "ORGANIZER_", "DREAM_"))}
+            env.update({
+                "KB_DIR": str(kb),
+                "PATH": f"{mock_bin}:{os.environ.get('PATH', '')}",
+                "DREAM_DISTILL_MODE": "compiler",
+                "DREAM_RUNNER": "claude",
+                "DREAM_PREFLIGHT_MODELS": "0",
+                "DREAM_NOTIFY": "0",
+                "TRANSCRIPT_COMPRESS_DAYS": "0",
+                "TRANSCRIPT_DELETE_DAYS": "0",
+            })
+            r = subprocess.run(
+                [sys.executable, str(TOOLS / "dream_run.py"), "--force"],
+                env=env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+            # Verify compiled note & _index.md (with curated banner intact)
+            compiled = kb / "projects" / "demo" / "compiler-arch.md"
+            self.assertTrue(compiled.is_file())
+            self.assertFalse((kb / "projects" / "demo" / "bad-quote.md").exists())
+            idx_text = (kb / "_index.md").read_text(encoding="utf-8")
+            self.assertIn("> 精选横幅：必须原样保留。", idx_text)
+            self.assertIn("[[compiler-arch]]", idx_text)
+
+            # Verify Organizer was NOT invoked and claude used Read,Glob,Grep
+            calls = [json.loads(ln) for ln in inv_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(calls), 1, calls)
+            self.assertTrue(calls[0]["is_ir"])
+            self.assertFalse(calls[0]["is_org"])
+            self.assertIn("Read,Glob,Grep", calls[0]["argv"])
+            self.assertNotIn("acceptEdits", calls[0]["argv"])
+
+            # Verify runs.jsonl & last-auto-run.json record compiler stats
+            st = json.loads((kb / ".dream" / "last-auto-run.json").read_text(encoding="utf-8"))
+            self.assertEqual(st["status"], "success")
+            self.assertEqual(st.get("compiler"), {"applied": 1, "quarantined": 1})
+            runs = dream_ledger.read_runs(kb, limit=5)
+            self.assertTrue(runs)
+            self.assertEqual(runs[0].get("compiler"), {"applied": 1, "quarantined": 1})
+
+            # Verify quarantine artifact created
+            q_files = list((kb / ".dream" / "quarantine").glob("*.json"))
+            self.assertEqual(len(q_files), 1)
+
+    def test_compiler_mode_all_quarantined_rolls_back(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kb = root / "kb"
+            (kb / "projects" / "demo").mkdir(parents=True)
+            tr_dir = kb / ".dream" / "transcripts"
+            tr_dir.mkdir(parents=True)
+            (kb / "_index.md").write_text("# 索引\n\n## 项目: demo\n", encoding="utf-8")
+            (tr_dir / "t1.txt").write_text("PROJECT_HINT: demo\n真实原文。\n", encoding="utf-8")
+            (kb / ".dream" / "pending.json").write_text('["t1.txt"]\n', encoding="utf-8")
+            (kb / ".dream" / "state.json").write_text('{"last_run": "2026-12-01T00:00:00+00:00", "sessions": {}}\n', encoding="utf-8")
+
+            mock_bin = root / "bin"
+            mock_bin.mkdir()
+            mock_claude = mock_bin / "claude"
+            bad_batch = {
+                "version": 1,
+                "patches": [
+                    {
+                        "op": "upsert_note",
+                        "target": "projects/demo/only-bad.md",
+                        "name": "only-bad",
+                        "description": "坏补丁",
+                        "type": "pitfall",
+                        "confidence": "high",
+                        "valid_from": "2026-12-03",
+                        "source_document": "t1.txt",
+                        "source_quote": "完全编造的引文，绝不在 transcript 中。",
+                        "body": "正文\n",
+                    }
+                ],
+            }
+            mock_claude.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "sys.stdin.read()\n"
+                f"print(json.dumps({json.dumps(bad_batch, ensure_ascii=False)}, ensure_ascii=False))\n",
+                encoding="utf-8",
+            )
+            mock_claude.chmod(0o755)
+
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("ANALYZER_", "ORGANIZER_", "DREAM_"))}
+            env.update({
+                "KB_DIR": str(kb),
+                "PATH": f"{mock_bin}:{os.environ.get('PATH', '')}",
+                "DREAM_DISTILL_MODE": "compiler",
+                "DREAM_RUNNER": "claude",
+                "DREAM_PREFLIGHT_MODELS": "0",
+                "DREAM_NOTIFY": "0",
+            })
+            r = subprocess.run(
+                [sys.executable, str(TOOLS / "dream_run.py"), "--force"],
+                env=env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            st = json.loads((kb / ".dream" / "last-auto-run.json").read_text(encoding="utf-8"))
+            self.assertEqual(st["status"], "validation_failed")
+            self.assertEqual(st.get("compiler"), {"applied": 0, "quarantined": 1})
+            # pending.json must remain untouched
+            self.assertEqual(json.loads((kb / ".dream" / "pending.json").read_text(encoding="utf-8")), ["t1.txt"])
+
+    def test_mirror_zero_reads_runtime_db_and_enforces_breaker(self) -> None:
+        import unittest.mock
+        import dream_store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = Path(tmp)
+            (kb / ".dream").mkdir(parents=True)
+            with unittest.mock.patch.dict(os.environ, {"DREAM_LEGACY_JSON_MIRROR": "0"}):
+                dream_store.save_state(kb, {"last_run": "2026-12-01T00:00:00+00:00", "sessions": {}})
+                dream_store.save_pending(kb, ["only-in-db.txt"])
+                dream_store.save_status(kb, {"status": "failed", "consecutive_failures": 3, "circuit_open": True})
+
+            self.assertFalse((kb / ".dream" / "state.json").exists())
+            self.assertFalse((kb / ".dream" / "pending.json").exists())
+            self.assertFalse((kb / ".dream" / "last-auto-run.json").exists())
+
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("ANALYZER_", "ORGANIZER_", "DREAM_"))}
+            env.update({"KB_DIR": str(kb), "DREAM_LEGACY_JSON_MIRROR": "0", "DREAM_NOTIFY": "0"})
+
+            r_brk = subprocess.run([sys.executable, str(TOOLS / "dream_run.py")], env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(r_brk.returncode, 0, r_brk.stderr)
+            self.assertIn("CIRCUIT_OPEN", r_brk.stdout)
+
+            r_st = subprocess.run([sys.executable, str(TOOLS / "dream_run.py"), "--status"], env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(r_st.returncode, 0, r_st.stderr)
+            self.assertIn("BREAKER: open", r_st.stdout)
+            self.assertIn("pending: 1 file(s)", r_st.stdout)
+            self.assertIn("last-auto-run (runtime.db)", r_st.stdout)
+
+            cfg = self._make_cfg(kb, {"DREAM_LEGACY_JSON_MIRROR": "0", "MIN_HOURS": "20"})
+            orch = dream_run.DreamOrchestrator(cfg=cfg)
+            rc_chk, due, _hrs = orch._check_interval_gate()
+            self.assertEqual(rc_chk, 0)
+            self.assertTrue(due)
+
 
 if __name__ == "__main__":
     unittest.main()

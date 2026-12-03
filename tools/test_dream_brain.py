@@ -1024,7 +1024,7 @@ metadata:
         conn = sqlite3.connect(str(dbp))
         try:
             meta = dict(conn.execute("SELECT k, v FROM meta").fetchall())
-            self.assertEqual(meta.get("schema_version"), "2")
+            self.assertEqual(meta.get("schema_version"), "3")
         finally:
             conn.close()
 
@@ -1107,7 +1107,7 @@ metadata:
         self.assertNotIn("~/knowledge/", hit["hookSpecificOutput"]["additionalContext"])
 
         # 7. Old v1 brain.db: run_claude_hook never triggers rebuild (auto_build=False),
-        #    while load_or_build_graph auto-rebuilds to schema_version=2!
+        #    while load_or_build_graph auto-rebuilds to schema_version=3!
         dbp = self.kb / ".dream" / "brain.db"
         dbp.unlink()
         conn = sqlite3.connect(str(dbp))
@@ -1123,7 +1123,7 @@ metadata:
         self.assertGreaterEqual(rebuilt["stats"]["living_nodes"], 6)
         conn2 = sqlite3.connect(str(dbp))
         try:
-            self.assertEqual(dict(conn2.execute("SELECT k, v FROM meta").fetchall()).get("schema_version"), "2")
+            self.assertEqual(dict(conn2.execute("SELECT k, v FROM meta").fetchall()).get("schema_version"), "3")
         finally:
             conn2.close()
 
@@ -1138,6 +1138,212 @@ metadata:
         act = dream_brain.load_activity(self.kb)
         self.assertEqual(act["nodes"]["unifi-mesh-isolated"]["count"], 12)
         self.assertEqual(act["coactivations"]["proxy-bottleneck-rule|unifi-mesh-isolated"]["count"], 12)
+
+    # ------------------------------------------------------------------
+    # Tier B3: SQLite Native FTS5 Schema v3
+    # ------------------------------------------------------------------
+
+    def test_fts5_schema_v3_tables_and_v2_auto_rebuild(self):
+        import sqlite3
+
+        self.assertTrue(dream_brain._has_fts5())
+        dream_brain.build_brain_graph(self.kb)
+        dbp = self.kb / ".dream" / "brain.db"
+        conn = sqlite3.connect(str(dbp))
+        try:
+            meta = dict(conn.execute("SELECT k, v FROM meta").fetchall())
+            self.assertEqual(meta.get("schema_version"), "3")
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            self.assertIn("notes_fts", tables)
+            self.assertIn("notes_fts_vocab", tables)
+            self.assertIn("notes_fts_inst", tables)
+            self.assertNotIn("postings", tables)
+            self.assertNotIn("df", tables)
+            self.assertGreater(conn.execute("SELECT COUNT(*) FROM notes_fts_vocab").fetchone()[0], 10)
+        finally:
+            conn.close()
+
+        # Plant a Schema v2 DB and verify seamless auto-rebuild to v3
+        dbp.unlink()
+        conn_v2 = sqlite3.connect(str(dbp))
+        try:
+            conn_v2.executescript(
+                "CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);"
+                "CREATE TABLE df (tid INTEGER PRIMARY KEY, term TEXT NOT NULL UNIQUE, cnt INTEGER NOT NULL);"
+                "CREATE TABLE postings (tid INTEGER NOT NULL, nid INTEGER NOT NULL, tf_title INT, tf_desc INT, tf_body INT);"
+                "INSERT INTO meta VALUES ('version', '1'), ('schema_version', '2');"
+            )
+            conn_v2.commit()
+        finally:
+            conn_v2.close()
+
+        # load_graph_from_sqlite rejects v2 cleanly -> recall_memories auto-rebuilds to v3
+        self.assertIsNone(dream_brain.load_graph_from_sqlite(self.kb))
+        res = dream_brain.recall_memories(
+            self.kb, "办公室 UniFi 子 AP 无线回程掉线", top_k=3, threshold=0.25, graph=None, now=self.now
+        )
+        self.assertTrue(res["activated"])
+        self.assertEqual(res["activated"][0]["slug"], "unifi-mesh-isolated")
+        conn_v3 = sqlite3.connect(str(dbp))
+        try:
+            meta_v3 = dict(conn_v3.execute("SELECT k, v FROM meta").fetchall())
+            self.assertEqual(meta_v3.get("schema_version"), "3")
+            tables_v3 = {r[0] for r in conn_v3.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            self.assertIn("notes_fts", tables_v3)
+            self.assertNotIn("postings", tables_v3)
+        finally:
+            conn_v3.close()
+
+    def test_fts5_special_character_queries_never_raise_syntax_error(self):
+        import sqlite3
+
+        (self.kb / "projects" / "chat-app" / "error-code-contract.md").write_text(
+            """---
+name: error-code-contract
+description: 错误码 -32010 与 a-b:c 协议契约以及 foo_bar/baz.v2 校验
+metadata:
+  type: military-rule
+  source_document: t-err.txt
+  source_quote: "-32010"
+  valid_from: 2026-12-01
+  confidence: high
+---
+返回码 -32010 和 a-b:c 必须在网关层透传，不得吞掉 ERR_CODE_42 与 foo_bar/baz.v2。
+""",
+            encoding="utf-8",
+        )
+        dream_brain.build_brain_graph(self.kb)
+
+        nasty_queries = [
+            '"foo"',
+            '""',
+            "a-b:c",
+            "AND OR NOT * NEAR",
+            'AND OR NOT * "unclosed quote (paren) ^caret +plus -minus :colon',
+            "*** +++ ??? () [] {}",
+            "错误码 -32010 AND NOT * a-b:c",
+            '"办公室" UniFi* 子 AP (无线) OR NOT 掉线',
+            "foo_bar/baz.v2 ERR_CODE_42",
+        ]
+        for q in nasty_queries:
+            res = dream_brain.recall_memories(self.kb, q, top_k=3, threshold=0.10, graph=None, now=self.now)
+            self.assertIsInstance(res["activated"], list)
+
+        # Verify actual recall hits for special tokens (-32010, ERR_CODE_42, CJK+operators)
+        res_err = dream_brain.recall_memories(
+            self.kb, "错误码 -32010 ERR_CODE_42 foo_bar/baz.v2", top_k=3, threshold=0.25, graph=None, now=self.now
+        )
+        self.assertTrue(res_err["activated"])
+        self.assertEqual(res_err["activated"][0]["slug"], "error-code-contract")
+
+        res_cjk = dream_brain.recall_memories(
+            self.kb, '"办公室" UniFi* 子 AP (无线) OR NOT 掉线', top_k=3, threshold=0.25, graph=None, now=self.now
+        )
+        self.assertTrue(res_cjk["activated"])
+        self.assertEqual(res_cjk["activated"][0]["slug"], "unifi-mesh-isolated")
+
+        # Direct FTS5 MATCH verification with raw adversarial token list
+        conn = sqlite3.connect(str(self.kb / ".dream" / "brain.db"))
+        try:
+            expr = dream_brain._fts5_match_expr(['"foo"', "a-b:c", "AND", "OR", "NOT", "*", "", "   ", "无线", "-32010"])
+            self.assertTrue(expr)
+            rows = conn.execute(
+                "SELECT rowid, bm25(notes_fts, 3.2, 2.0, 1.0) FROM notes_fts WHERE notes_fts MATCH ?",
+                (expr,),
+            ).fetchall()
+            self.assertIsInstance(rows, list)
+        finally:
+            conn.close()
+
+    def test_fts5_incremental_add_modify_delete_exact_parity_with_full_build(self):
+        # Seed >= 20 notes so adding/modifying/deleting 3 notes takes the <= 25% incremental path!
+        for i in range(20):
+            (self.kb / "lessons" / f"base-note-{i:02d}.md").write_text(
+                f"""---
+name: base-note-{i:02d}
+description: 基础基线笔记 {i} 常规巡检
+metadata:
+  type: baseline
+  source_document: b-{i}.txt
+  source_quote: "基线 {i}"
+  valid_from: 2026-12-01
+  confidence: high
+---
+常规运维条目 {i}，无特殊故障。
+""",
+                encoding="utf-8",
+            )
+        dream_brain.build_brain_graph(self.kb)
+
+        # 1. Incremental ADD + MODIFY + DELETE (3 changes <= 25% of 27 notes)
+        added = self.kb / "projects" / "chat-app" / "grpc-keepalive-rule.md"
+        added.write_text(
+            """---
+name: grpc-keepalive-rule
+description: gRPC keepalive 心跳超时与 x-probe-7711 断流修复军规
+metadata:
+  type: military-rule
+  source_document: tx-grpc.txt
+  source_quote: "keepalive"
+  valid_from: 2026-12-02
+  confidence: high
+---
+长连接空闲 30s 被 NAT 回收，节点 x-probe-7711 必须开启 keepalive ping。
+""",
+            encoding="utf-8",
+        )
+        # Modify an existing note to share rare bridge entity x-probe-7711 and remove old wording
+        mod_path = self.kb / "projects" / "chat-app" / "office-router-state.md"
+        mod_path.write_text(
+            """---
+name: office-router-state
+description: RB5009 主路由 NAT 超时与 x-probe-7711 抓包基线
+metadata:
+  type: baseline
+  source_document: t1.txt
+  source_quote: "RB5009"
+  valid_from: 2026-12-02
+  confidence: high
+---
+在 x-probe-7711 抓包确认 conntrack UDP/TCP 超时策略与 ether7 端口状态。
+""",
+            encoding="utf-8",
+        )
+        # Delete an existing note
+        (self.kb / "lessons" / "base-note-00.md").unlink()
+
+        # Trigger incremental FTS5 delta build
+        dream_brain.build_brain_graph(self.kb)
+
+        queries = [
+            "gRPC keepalive 心跳超时断流",
+            "RB5009 主路由 NAT 超时抓包",
+            "基础基线笔记 0 常规巡检",
+            "办公室 UniFi 子 AP 无线回程掉线",
+        ]
+        inc_results = [
+            dream_brain.recall_memories(self.kb, q, top_k=5, threshold=0.20, graph=None, now=self.now)["activated"]
+            for q in queries
+        ]
+        # Verify added note recalled & bridged to modified note via SAG 2.0 hyperedge, deleted note gone
+        self.assertEqual(inc_results[0][0]["slug"], "grpc-keepalive-rule")
+        self.assertIn("office-router-state", [x["slug"] for x in inc_results[0]])
+        for res_list in inc_results:
+            self.assertNotIn("base-note-00", [x["slug"] for x in res_list])
+
+        # Force full rebuild from scratch by deleting brain.db and compare EVERY query result!
+        (self.kb / ".dream" / "brain.db").unlink()
+        dream_brain.build_brain_graph(self.kb)
+        full_results = [
+            dream_brain.recall_memories(self.kb, q, top_k=5, threshold=0.20, graph=None, now=self.now)["activated"]
+            for q in queries
+        ]
+        for q, inc_r, full_r in zip(queries, inc_results, full_results):
+            self.assertEqual(
+                [(x["slug"], x["score"], x["seed_score"], x["spread_score"]) for x in inc_r],
+                [(x["slug"], x["score"], x["seed_score"], x["spread_score"]) for x in full_r],
+                f"Incremental vs full build mismatch for query {q!r}",
+            )
 
 
 if __name__ == "__main__":

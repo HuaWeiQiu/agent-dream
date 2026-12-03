@@ -50,9 +50,11 @@ tools/
   bootstrap.sh             新机器一键部署（初始化空白知识库与同义词表、挂接各 Agent 规则/Skill/stdio MCP 与 Claude 自动联想/赫布强化 Hook）
   dream_gate.sh            触发闸门：窗口检查 / 多源导出 / pending 队列 / mark-done 推进 / history / undo / salvage
   dream_always_on.sh       Always-On 轻量 Bash 启动器（加载 PATH 与 always-on.env 后 exec 转交 dream_run.py，兼容 launchd）
-  dream_run.py             Always-On Python 阶段状态机（熔断/预检/锁/并发 Analyzer/Organizer/校验/治理回滚/召回评测/transcript GC）
-  dream_governance.py      防退化治理引擎：snapshot / check-diff / undo / history / salvage（锁定军规防删、25% 缩减上限、90 天回滚）
-  dream_brain.py           类人脑记忆图谱与激活扩散召回引擎（Hybrid Seed 点火 + 2 跳 PPR + 三路自动赫布强化/遗忘 + 丘脑门控 + `eval` 召回基准评测）
+  dream_run.py             Always-On Python 阶段状态机（熔断/预检/锁/并发 Analyzer 或 Patch IR 编译器模式/校验/治理回滚/召回评测/GC）
+  dream_store.py           统一 SQLite WAL 运行态持久库（.dream/runtime.db，收口 11 张状态/游标/队列/账本/赫布/打捞/快照表，平滑迁移并支持纯 SQLite 模式）
+  dream_compiler.py        Patch/Claim IR 确定性蒸馏编译器（逐条溯源/脱敏/军规预检、坏补丁单条隔离进 .dream/quarantine/、规范 Markdown 渲染与确定性 _index.md 维护）
+  dream_governance.py      防退化治理引擎：snapshot(CAS 去重) / check-diff / undo / history / salvage（锁定军规防删、25% 缩减上限、90 天回滚）
+  dream_brain.py           类人脑记忆图谱与激活扩散召回引擎（SQLite 原生 FTS5 Schema v3 + Hybrid Seed + 2 跳 PPR + SAG 2.0 + 三路赫布 + `eval` 召回基准评测）
   dream_brain_mcp.py       跨 Agent 零依赖 stdio MCP 服务（暴露 brain_recall / brain_read 分级防注入外壳 / brain_stats 含熔断告警 / brain_brief 开工简报 / brain_dashboard 状态快照）
   dream_dashboard.py       状态面板：一份 collect() 三种出口（--json 快照 / --serve 本地 HTTP / MCP brain_dashboard），含可编辑蒸馏配置页（写回 always-on.env，自动备份）
   dream-panel/             macOS WKWebView 原生壳（main.swift + build.sh → /Applications/dream.app）
@@ -68,19 +70,22 @@ tools/
   dream_sim.py             SIM 提案账本解析与"待闭环"判定唯一实现（always_on / brain_brief / dashboard 共用）
   redact_existing.py       一次性重脱敏脚本（用新版 REDACT_PATTERNS 全量清洗存量 transcripts，--dry-run 预览）
   validate.py              硬闸门：溯源字段 / 跨源原文回查 / 凭证 / 断链 / 目录规范 / 瞬态噪声 / 反僵尸复生 / 陈旧度审计
-  test_dream_brain.py      图谱构建/混合点火/激活扩散/抑制/赫布强化/`eval` 评测单测
+  test_dream_brain.py      图谱构建/SQLite FTS5 v3/混合点火/激活扩散/抑制/赫布强化/`eval` 评测单测
   test_dream_brain_mcp.py  零依赖 stdio MCP 协议与端到端单测
+  test_dream_compiler.py   Patch/Claim IR 编译器、单条隔离 quarantine 与确定性 `_index.md` 维护单测
   test_dream_core.py       dream_config / dream_sim / dream_ledger / 解析器单一真源的一致性单测
-  test_dream_dashboard.py  状态面板单测（collect 只读性 / 配置写回白名单与注入拒绝 / runs.jsonl 融合）
-  test_dream_governance.py 防退化治理引擎（snapshot/check-diff/undo/salvage/瞬态噪声/反僵尸复生）单测
+  test_dream_dashboard.py  状态面板单测（collect 只读性 / XSS & CSP 防护 / 配置写回白名单 / runs.jsonl 融合）
+  test_dream_governance.py 防退化治理引擎（CAS snapshot/check-diff/undo/salvage/瞬态噪声/反僵尸复生）单测
   test_dream_http_chat.py  沙箱 HTTP 工具循环客户端单测（5 工具 / 路径防穿越与 .dream 隔离 / 乐观锁 / 历史读折叠 / usage）
-  test_dream_run.py        Always-On Python 状态机直测（env 兜底解析 / 指纹 diff / 锁防抢占 / 超时输出解码 / Phase 4 开关）
+  test_dream_run.py        Always-On Python 状态机与 `DREAM_DISTILL_MODE=compiler` 端到端单测
+  test_dream_store.py      统一 SQLite WAL `runtime.db` 迁移、纯 SQLite 模式与 20 线程/10 进程并发赫布写入单测
   test_always_on_governance.py Always-On 治理闭环、自动回滚与熔断器端到端单测
   test_export_sessions.py  导出器全边界单测（含 Alma 分页与 transcript GC 保护）
   test_validate.py         硬闸门单测
 prompts/
-  analyzer.zh.md           分析员：一份 transcript → 项目笔记 + 可选 SIM 规则/Skill 改进提案
-  organizer.zh.md          收尾员：去重 / 合并 / 归位目录 / 维护 SIM 账本与 _index.md
+  analyzer.zh.md           分析员（legacy 模式）：一份 transcript → 项目笔记 + 可选 SIM 规则/Skill 改进提案
+  extractor_ir.zh.md       只读抽取器（compiler 模式）：零磁盘写权限，仅输出结构化 PatchBatch v1 JSON 交 dream_compiler.py 编译
+  organizer.zh.md          收尾员（legacy 模式）：去重 / 合并 / 归位目录 / 维护 SIM 账本与 _index.md
   orchestration.zh.md      多角色编排规范（auto-review 三铁律 + 预算闸门）
 ```
 

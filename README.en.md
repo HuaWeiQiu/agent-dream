@@ -50,9 +50,11 @@ tools/
   bootstrap.sh                 One-command portable setup (init empty KB & synonyms, wire Agent rules/MCP & Claude hooks)
   dream_gate.sh                Gate CLI: check / pending / export / mark-done / history / undo / salvage
   dream_always_on.sh           Thin Bash launcher for launchd (sets PATH, loads always-on.env, execs dream_run.py)
-  dream_run.py                 Always-On Python stage state machine (preflight, locking, concurrent Analyzer, Organizer, validation, rollback, recall eval, transcript GC)
-  dream_governance.py          Anti-rot governance engine: snapshot / check-diff / undo / history / salvage (rule locks, 25% shrink cap, anti-zombie guard)
-  dream_brain.py               Brain-like graph & spreading-activation recall engine (Hybrid Seed + 2-hop PPR + SAG 2.0 hyperedges + 3-path Hebbian + `eval` recall benchmark)
+  dream_run.py                 Always-On Python stage state machine (preflight, locking, legacy Analyzer/Organizer or Patch IR compiler mode, validation, rollback, recall eval, GC)
+  dream_store.py               Unified SQLite WAL runtime store (.dream/runtime.db — 11 tables for cursors/pending/runs/Hebbian/salvage/snapshots with seamless legacy migration)
+  dream_compiler.py            Deterministic Patch/Claim IR compiler (per-patch provenance/secret/lock pre-check, per-patch quarantine under .dream/quarantine/, canonical Markdown & _index.md upsert)
+  dream_governance.py          Anti-rot governance engine: CAS-deduped snapshot / check-diff / undo / history / salvage (rule locks, 25% shrink cap, anti-zombie guard)
+  dream_brain.py               Brain-like graph & spreading-activation recall engine (SQLite native FTS5 Schema v3 + Hybrid Seed + 2-hop PPR + SAG 2.0 + 3-path Hebbian + `eval` benchmark)
   dream_brain_mcp.py           Zero-dependency stdio MCP server (brain_recall / brain_read with graduated framing / brain_stats with breaker health / brain_brief kickoff brief / brain_dashboard status snapshot)
   dream_dashboard.py           Status panel: one collect(), three outputs (--json snapshot / --serve local HTTP / MCP brain_dashboard), with an editable distill-config page (writes back always-on.env, auto-backup)
   dream-panel/                 Native macOS WKWebView shell (main.swift + build.sh -> /Applications/dream.app)
@@ -68,19 +70,22 @@ tools/
   dream_sim.py                 Single implementation of SIM ledger parsing and the "open proposal" rule (shared by always_on / brain_brief / dashboard)
   redact_existing.py           One-shot re-redaction script (re-scans existing transcripts with the expanded REDACT_PATTERNS, --dry-run preview)
   validate.py                  Hard validation gate: provenance / verbatim quote grep / secrets / broken links / layout / transient noise / anti-zombie / staleness
-  test_dream_brain.py          Unit tests for brain graph, hybrid seed, spreading activation, SAG 2.0, inhibition, Hebbian & `eval` benchmark
+  test_dream_brain.py          Unit tests for brain graph, SQLite FTS5 v3, hybrid seed, spreading activation, SAG 2.0, inhibition, Hebbian & `eval` benchmark
   test_dream_brain_mcp.py      Unit & subprocess E2E tests for stdio MCP server & frontmatter trust framing
+  test_dream_compiler.py       Unit tests for Patch/Claim IR compiler, per-patch quarantine & deterministic `_index.md` upsert
   test_dream_core.py           Consistency tests for dream_config / dream_sim / dream_ledger / single-source parser
-  test_dream_dashboard.py      Unit tests for the status panel (collect read-only / config write whitelist & injection rejection / runs.jsonl merge)
+  test_dream_dashboard.py      Unit tests for the status panel (collect read-only / XSS & CSP / config write whitelist / runs.jsonl merge)
   test_dream_governance.py     Unit & adversarial regression tests for governance engine
   test_dream_http_chat.py      Unit & mock-server E2E tests for sandboxed HTTP 5-tool agent loop, locking, folding & usage
-  test_dream_run.py            Direct unit tests for the Python Always-On state machine (env fallback, diff, lock safety, timeout decode, Phase 4 toggles)
+  test_dream_run.py            Direct unit tests for the Python Always-On state machine & `DREAM_DISTILL_MODE=compiler` E2E
+  test_dream_store.py          Unit & concurrency tests for unified SQLite WAL `runtime.db` (migration, pure-SQLite mode, 20-thread/10-process Hebbian atomicity)
   test_always_on_governance.py Integration tests for Always-On circuit breaker & automatic rollback
   test_export_sessions.py      Unit tests for multi-source parsers (incl. Alma pagination), cursors, budgets, trust tagging & transcript GC
   test_validate.py             Unit tests for validation gate & symlink invocation
 prompts/
-  analyzer.zh.md               Analyzer prompt: one transcript -> project notes + optional SIM proposals
-  organizer.zh.md              Organizer prompt: deduplicate / merge / enforce layout / maintain SIM ledger & _index.md
+  analyzer.zh.md               Analyzer prompt (legacy mode): one transcript -> project notes + optional SIM proposals
+  extractor_ir.zh.md           Read-only Extractor prompt (compiler mode): zero write tools, emits structured PatchBatch v1 JSON for dream_compiler.py
+  organizer.zh.md              Organizer prompt (legacy mode): deduplicate / merge / enforce layout / maintain SIM ledger & _index.md
   orchestration.zh.md          Multi-role orchestration specification (auto-review rules + budget gate)
 ```
 

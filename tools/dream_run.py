@@ -36,6 +36,7 @@ import dream_config  # noqa: E402
 import dream_io  # noqa: E402
 import dream_ledger  # noqa: E402
 import dream_sim  # noqa: E402
+import dream_store  # noqa: E402
 
 ALL_EXPORT_SOURCES = ("alma", "claude", "codex", "antigravity", "kimi", "dsh", "zcode", "cursor")
 PREFLIGHT_PROBE_MARKER = "AGENT_DREAM_PREFLIGHT_PROBE"
@@ -85,8 +86,8 @@ def _diff_touched_md(kb_dir: Path, baseline: Dict[Path, Tuple[int, int, str]], e
     )
 
 
-def _load_pending_list(dream_dir: Path) -> List[str]:
-    data = dream_io.load_json(dream_dir / "pending.json", [])
+def _load_pending_list(dream_dir: Path, *, readonly: bool = True) -> List[str]:
+    data = dream_store.load_pending(dream_dir.parent, readonly=readonly)
     return [str(x).strip() for x in data if str(x).strip()] if isinstance(data, list) else []
 
 
@@ -136,6 +137,7 @@ class RunConfig:
     max_single_session_tokens: str = "60000"
     max_bytes: str = "120000"
     dream_runner: str = "auto"
+    distill_mode: str = "legacy"
     analyzer_runner: str = "auto"
     organizer_runner: str = "auto"
     analyzer_model: str = ""
@@ -181,7 +183,8 @@ class RunConfig:
             min_new_sessions=gi("MIN_NEW_SESSIONS", 1), min_new_tokens=gi("MIN_NEW_TOKENS", 1500),
             max_sessions=g("MAX_SESSIONS", d["MAX_SESSIONS"]), max_est_tokens=g("MAX_EST_TOKENS", d["MAX_EST_TOKENS"]),
             max_single_session_tokens=g("MAX_SINGLE_SESSION_TOKENS", d["MAX_SINGLE_SESSION_TOKENS"]), max_bytes=g("MAX_BYTES", d["MAX_BYTES"]),
-            dream_runner=dr, analyzer_runner=g("ANALYZER_RUNNER", dr), organizer_runner=g("ORGANIZER_RUNNER", dr),
+            dream_runner=dr, distill_mode=g("DREAM_DISTILL_MODE", "legacy").strip().lower(),
+            analyzer_runner=g("ANALYZER_RUNNER", dr), organizer_runner=g("ORGANIZER_RUNNER", dr),
             analyzer_model=env.get("ANALYZER_MODEL") or "", organizer_model=env.get("ORGANIZER_MODEL") or "",
             http_url=g("DREAM_HTTP_URL", "http://127.0.0.1:3425/v1/chat/completions"), http_key=env.get("DREAM_HTTP_KEY") or "",
             http_max_turns=gi("DREAM_HTTP_MAX_TURNS", 36, 1),
@@ -265,6 +268,7 @@ class DreamOrchestrator:
     rolled_back: bool = False
     lock_owned: bool = False
     stage_sec: Dict[str, int] = field(default_factory=lambda: {"preflight": 0, "analyze": 0, "organize": 0, "validate": 0, "govern": 0})
+    _last_analyzer_outputs: Dict[str, str] = field(default_factory=dict, repr=False)
     _procs_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _active_procs: Set[subprocess.Popen] = field(default_factory=set, repr=False)
 
@@ -281,6 +285,7 @@ class DreamOrchestrator:
     def record_run_ledger(
         self, status: str, message: str, analyzed_ok: int = 0, analyzed_fail: int = 0,
         validated_files: int = 0, sim_open: int = 0, recall_eval: Optional[Dict[str, Any]] = None,
+        compiler: Optional[Dict[str, Any]] = None,
     ) -> None:
         rec: Dict[str, Any] = {
             "run_id": self.run_ts, "status": status, "message": message,
@@ -294,6 +299,7 @@ class DreamOrchestrator:
         usage = self._collect_usage()
         if usage: rec["usage"] = usage
         if recall_eval: rec["recall_eval"] = recall_eval
+        if compiler is not None: rec["compiler"] = compiler
         with contextlib.suppress(Exception):
             dream_ledger.append_run(self.cfg.kb_dir, rec)
 
@@ -303,11 +309,12 @@ class DreamOrchestrator:
     def _abort_stage(
         self, status: str, msg: str, log_msg: str = "", *,
         analyzed_ok: int = 0, analyzed_fail: int = 0, validated_files: int = 0, sim_open: int = 0,
+        compiler: Optional[Dict[str, Any]] = None,
     ) -> int:
         if log_msg: self.log.error(log_msg)
         self.rollback_snapshot_if_taken()
-        self.record_run_ledger(status, msg, analyzed_ok, analyzed_fail, validated_files, sim_open)
-        self.write_status(status, msg)
+        self.record_run_ledger(status, msg, analyzed_ok, analyzed_fail, validated_files, sim_open, compiler=compiler)
+        self.write_status(status, msg, extra={"compiler": compiler} if compiler is not None else None)
         return 1
 
     # ---- Sibling in-process & subprocess execution ----
@@ -472,19 +479,23 @@ class DreamOrchestrator:
         )
 
     def _build_runner_cmd(
-        self, role: str, model: str, budget: str, prompt_text: str, *, probe: bool = False, job_idx: int = 0
+        self, role: str, model: str, budget: str, prompt_text: str, *, probe: bool = False, job_idx: int = 0, read_only: bool = False
     ) -> Tuple[Optional[List[str]], Optional[Path], Dict[str, str], Optional[str], float, Optional[str]]:
         runner, env = self.runner_for_role(role), dict(self.cfg.env)
+        is_ro = read_only or (not probe and role == "analyzer" and self.cfg.distill_mode == "compiler")
         tmo = float(self.cfg.preflight_timeout_sec if probe else (self.cfg.organizer_timeout_sec if role == "organizer" else self.cfg.analyzer_timeout_sec))
         if runner == "claude":
-            cmd = ["claude", "-p", "--no-session-persistence"] + (
-                ["--output-format", "text"] if probe
-                else ["--permission-mode", "acceptEdits", "--allowed-tools", "Read,Edit,Write,Glob,Grep", "--add-dir", str(self.cfg.kb_dir)]
-            ) + (["--max-budget-usd", budget] if _budget_is_nonzero(budget) else []) + (["--model", model] if model else [])
+            if probe:
+                cl_mode = ["--output-format", "text"]
+            elif is_ro:
+                cl_mode = ["--allowed-tools", "Read,Glob,Grep", "--add-dir", str(self.cfg.kb_dir)]
+            else:
+                cl_mode = ["--permission-mode", "acceptEdits", "--allowed-tools", "Read,Edit,Write,Glob,Grep", "--add-dir", str(self.cfg.kb_dir)]
+            cmd = ["claude", "-p", "--no-session-persistence"] + cl_mode + (["--max-budget-usd", budget] if _budget_is_nonzero(budget) else []) + (["--model", model] if model else [])
             env["AGENT_DREAM_NO_HOOK"] = "1"
             return cmd, (None if probe else self.cfg.kb_dir), env, prompt_text, tmo, None
         if runner == "codex":
-            cmd = ["codex", "exec"] + ([] if probe else ["-C", str(self.cfg.kb_dir)]) + ["--skip-git-repo-check", "-s", "read-only" if probe else "workspace-write"] + (["-m", model] if model else []) + ["-"]
+            cmd = ["codex", "exec"] + ([] if probe else ["-C", str(self.cfg.kb_dir)]) + ["--skip-git-repo-check", "-s", "read-only" if (probe or is_ro) else "workspace-write"] + (["-m", model] if model else []) + ["-"]
             return cmd, None, env, prompt_text, tmo, None
         if runner == "kimi":
             cmd = ["kimi", "-y"] + ([] if probe else ["--add-dir", str(self.cfg.kb_dir)]) + (["-m", model] if model else [])
@@ -492,6 +503,8 @@ class DreamOrchestrator:
         if runner == "http":
             if not model: return None, None, env, None, tmo, "http runner requires model"
             extra = ["--probe-tools"] if probe else ["--kb-dir", str(self.cfg.kb_dir), "--max-turns", str(self.cfg.http_max_turns)]
+            if not probe and is_ro:
+                extra.append("--read-only")
             if not probe and self.run_tmp_dir and self.run_tmp_dir.is_dir():
                 extra += ["--usage-file", str(self.run_tmp_dir / f"usage-{role}-{job_idx}-{os.getpid()}.json")]
             cmd, http_env = self._build_http_cmd(model, int(tmo), extra)
@@ -550,15 +563,15 @@ class DreamOrchestrator:
                 seen.add(fn)
                 valid.append(fn)
         if prune_disk and valid != raw:
-            try: dream_io.save_json(self.cfg.dream_dir / "pending.json", valid)
-            except OSError as exc: self.log.error(f"WARN: failed to rewrite pruned pending.json: {exc}")
+            try: dream_store.save_pending(self.cfg.kb_dir, valid)
+            except (OSError, dream_store.sqlite3.Error) as exc: self.log.error(f"WARN: failed to rewrite pruned pending queue: {exc}")
         return valid
 
     # ---- Mode: --status & --reset-breaker ----
     def cmd_status(self) -> int:
         c = self.cfg
         print(f"=== agent-dream Always-On Status ===\nKB_DIR:   {c.kb_dir}\nREPO_DIR: {c.repo_dir}\nENV_FILE: {c.env_file} ({'present' if c.env_file.is_file() else 'default'})")
-        print(f"ANALYZER: {c.analyzer_runner}/{c.analyzer_model or '<default>'}   ORGANIZER: {c.organizer_runner}/{c.organizer_model or '<default>'}")
+        print(f"ANALYZER: {c.analyzer_runner}/{c.analyzer_model or '<default>'}   ORGANIZER: {c.organizer_runner}/{c.organizer_model or '<default>'}   DISTILL: {c.distill_mode}")
         if "http" in (c.analyzer_runner, c.organizer_runner):
             print(f"HTTP:     {c.http_url} (key={'set' if c.http_key else 'none'}, max_turns={c.http_max_turns})")
         print(f"PREFLIGHT: on (timeout={c.preflight_timeout_sec}s budget=${c.preflight_budget_usd})" if c.preflight_models else "PREFLIGHT: off")
@@ -566,23 +579,25 @@ class DreamOrchestrator:
         if c.lock_dir.is_dir():
             with contextlib.suppress(OSError): pid_s = (c.lock_dir / "pid").read_text(encoding="utf-8").strip() or "?"
         print(f"LOCK:     ACTIVE (pid={pid_s})" if c.lock_dir.is_dir() else "LOCK:     free")
-        raw_st = dream_io.load_json(c.status_file)
-        data = raw_st if isinstance(raw_st, dict) else None
+        raw_st = dream_store.load_status(c.kb_dir, readonly=True)
+        data = raw_st if isinstance(raw_st, dict) and raw_st else None
         consec = dream_io.safe_int(data.get("consecutive_failures", 0), 0) if data else 0
         print(f"BREAKER: {'open' if (data and data.get('circuit_open')) else 'closed'} (consecutive_failures={consec}/{c.max_consecutive_failures})")
         if data and isinstance(data.get("last_success"), dict):
             ls = data["last_success"]
             dur = f" {ls['duration_sec']}s" if ls.get("duration_sec") is not None else ""
             print(f"LAST_OK:  {ls.get('timestamp', '?')} ({ls.get('status', 'success')}{dur}) — {ls.get('message', '')}")
-        print(f"pending: {len(_load_pending_list(c.dream_dir))} file(s)")
+        print(f"pending: {len(_load_pending_list(c.dream_dir, readonly=True))} file(s)")
         if c.status_file.is_file():
             st_raw = c.status_file.read_text(encoding="utf-8", errors="replace")
             print("--- last-auto-run.json ---"); sys.stdout.write(st_raw + ("" if not st_raw or st_raw.endswith("\n") else "\n"))
-            if data and data.get("status") == "model_unavailable" and isinstance(data.get("model_probe"), dict):
-                probe = data["model_probe"]; bad = [k for k, v in probe.items() if v != "ok"]
-                print("MODEL_PROBE: " + ", ".join(f"{k}={v}" for k, v in probe.items()) + ("  <-- FAILED: " + ", ".join(bad) if bad else ""))
+        elif data:
+            print("--- last-auto-run (runtime.db) ---"); print(json.dumps(data, ensure_ascii=False, indent=2))
         else:
             print("last-auto-run: (none yet)")
+        if data and data.get("status") == "model_unavailable" and isinstance(data.get("model_probe"), dict):
+            probe = data["model_probe"]; bad = [k for k, v in probe.items() if v != "ok"]
+            print("MODEL_PROBE: " + ", ".join(f"{k}={v}" for k, v in probe.items()) + ("  <-- FAILED: " + ", ".join(bad) if bad else ""))
         if shutil.which("launchctl", path=c.env.get("PATH")):
             print("--- launchd ---")
             rc, out, _ = self._run_proc(["launchctl", "print", f"gui/{os.getuid()}/com.agent-dream.always-on"], stream_to_log=False)
@@ -608,7 +623,8 @@ class DreamOrchestrator:
         if not self.cfg.preflight_models: self.log.info("model preflight disabled (DREAM_PREFLIGHT_MODELS=0)"); return True
         t0, probe_results, seen, failed = time.time(), {}, set(), False
         self.log.info("--- Model Preflight ---")
-        for role, model in (("analyzer", self.cfg.analyzer_model), ("organizer", self.cfg.organizer_model)):
+        roles = (("analyzer", self.cfg.analyzer_model),) if self.cfg.distill_mode == "compiler" else (("analyzer", self.cfg.analyzer_model), ("organizer", self.cfg.organizer_model))
+        for role, model in roles:
             key = (self.runner_for_role(role), model or "<default>")
             if key not in seen:
                 seen.add(key); ok = self.probe_model(role, model)
@@ -633,7 +649,7 @@ class DreamOrchestrator:
     def _check_interval_gate(self) -> Tuple[int, bool, str]:
         c = self.cfg
         if self._is_real_tool("dream_gate.sh"):
-            st = dream_io.load_json(c.dream_dir / "state.json")
+            st = dream_store.load_state(c.kb_dir, readonly=True)
             last_run = st.get("last_run", "") if isinstance(st, dict) else ""
             if not last_run: return 0, False, "unknown"
             lr = dream_io.parse_iso_dt(last_run)
@@ -655,7 +671,7 @@ class DreamOrchestrator:
     def _run_export(self) -> int:
         c = self.cfg
         if self._is_real_tool("dream_gate.sh") and self._is_real_tool("export_sessions.py"):
-            st = dream_io.load_json(c.dream_dir / "state.json")
+            st = dream_store.load_state(c.kb_dir, readonly=True)
             if not (isinstance(st, dict) and st.get("last_run")):
                 self.log.info(f"SKIP no-state ({c.dream_dir / 'state.json'})")
                 return 0
@@ -683,36 +699,54 @@ class DreamOrchestrator:
     # ---- Stages: analyze, validate, post-commit ----
     def _stage_analyze(self, pending_files: List[str]) -> Tuple[List[str], List[str]]:
         c, t0 = self.cfg, time.time()
-        tmpl = (c.repo_dir / "prompts" / "analyzer.zh.md").read_text(encoding="utf-8")
-        self.log.info(f"analyzer_concurrency={c.analyzer_concurrency} pending_files={len(pending_files)}")
+        is_compiler = c.distill_mode == "compiler"
+        prompt_name = "extractor_ir.zh.md" if is_compiler else "analyzer.zh.md"
+        tmpl = (c.repo_dir / "prompts" / prompt_name).read_text(encoding="utf-8")
+        self._last_analyzer_outputs = {}
+        self.log.info(f"analyzer_concurrency={c.analyzer_concurrency} pending_files={len(pending_files)} distill_mode={c.distill_mode}")
         groups: Dict[str, List[Tuple[int, str, Path]]] = {}
         for idx, fn in enumerate(pending_files, 1):
             tpath = c.dream_dir / "transcripts" / fn
             groups.setdefault(_read_project_hint(tpath), []).append((idx, fn, tpath))
 
-        def _exec_one(jidx: int, fn: str, tpath: Path, stream: bool) -> Tuple[int, str, int, str]:
-            prompt = tmpl.replace("{transcript_path}", str(tpath)).replace("{mem_dir}", str(c.kb_dir)) + f"\n\n现在开始执行：只处理 {tpath}，共享记忆目录在 {c.kb_dir}。严禁修改知识库目录之外的任何文件。\n"
+        def _exec_one(jidx: int, fn: str, tpath: Path, stream: bool) -> Tuple[int, str, int, str, str]:
+            suffix = (
+                f"\n\n现在开始执行：只读分析 {tpath}，共享记忆目录在 {c.kb_dir}。严禁直接修改任何文件，仅输出 PatchBatch v1 JSON。\n"
+                if is_compiler
+                else f"\n\n现在开始执行：只处理 {tpath}，共享记忆目录在 {c.kb_dir}。严禁修改知识库目录之外的任何文件。\n"
+            )
+            prompt = tmpl.replace("{transcript_path}", str(tpath)).replace("{mem_dir}", str(c.kb_dir)) + suffix
             if stream: self.log.info(f"--- Analyzer: {fn} ---")
             rc_a, combined = self.run_llm_prompt("analyzer", c.analyzer_model, c.analyzer_max_budget_usd, prompt, job_idx=jidx, stream_to_log=stream)
+            log_out = combined
             if rc_a != 0:
                 if stream: self.log.error(f"ERROR: Analyzer failed on {fn}")
-                else: combined += f"ERROR: Analyzer failed on {fn}\n"
-            return jidx, fn, rc_a, ("" if stream else f"--- Analyzer [{jidx}/{len(pending_files)}]: {fn} ---\n" + combined)
+                else: log_out += f"ERROR: Analyzer failed on {fn}\n"
+            return jidx, fn, rc_a, ("" if stream else f"--- Analyzer [{jidx}/{len(pending_files)}]: {fn} ---\n" + log_out), combined
 
         analyzed_ok, analyzed_fail, group_list = [], [], list(groups.values())
         if c.analyzer_concurrency <= 1 or len(group_list) <= 1:
             for grp in group_list:
                 for jidx, fn, tpath in grp:
-                    (analyzed_ok if _exec_one(jidx, fn, tpath, True)[2] == 0 else analyzed_fail).append(fn)
+                    _, _, rc_a, _, raw_out = _exec_one(jidx, fn, tpath, True)
+                    if rc_a == 0:
+                        analyzed_ok.append(fn)
+                        self._last_analyzer_outputs[fn] = raw_out
+                    else:
+                        analyzed_fail.append(fn)
         else:
-            results: Dict[int, Tuple[str, int, str]] = {}
+            results: Dict[int, Tuple[str, int, str, str]] = {}
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(c.analyzer_concurrency, len(group_list))) as pool:
                 for fut in concurrent.futures.as_completed([pool.submit(lambda g: [_exec_one(i, f, p, False) for i, f, p in g], grp) for grp in group_list]):
-                    for jidx, fn, rc_a, output in fut.result(): results[jidx] = (fn, rc_a, output)
+                    for jidx, fn, rc_a, output, raw_out in fut.result(): results[jidx] = (fn, rc_a, output, raw_out)
             for jidx in sorted(results):
-                fn, rc_a, output = results[jidx]
+                fn, rc_a, output, raw_out = results[jidx]
                 self.log.raw(output, err=False)
-                (analyzed_ok if rc_a == 0 else analyzed_fail).append(fn)
+                if rc_a == 0:
+                    analyzed_ok.append(fn)
+                    self._last_analyzer_outputs[fn] = raw_out
+                else:
+                    analyzed_fail.append(fn)
         self.stage_sec["analyze"] = max(0, int(time.time() - t0))
         return analyzed_ok, analyzed_fail
 
@@ -777,11 +811,14 @@ class DreamOrchestrator:
 
     def run(self) -> int:
         c = self.cfg
+        if c.distill_mode not in ("legacy", "compiler"):
+            print(f"ERROR: invalid DREAM_DISTILL_MODE={c.distill_mode!r} (expected 'legacy' or 'compiler')", file=sys.stderr)
+            return 2
         c.dream_dir.mkdir(parents=True, exist_ok=True); c.logs_dir.mkdir(parents=True, exist_ok=True)
         if c.mode == "status": return self.cmd_status()
         if c.mode == "reset_breaker": return self.cmd_reset_breaker()
         if not c.force:
-            st = dream_io.load_json(c.status_file)
+            st = dream_store.load_status(c.kb_dir, readonly=True)
             if isinstance(st, dict) and st.get("circuit_open"):
                 print(f"CIRCUIT_OPEN consecutive_failures={dream_io.safe_int(st.get('consecutive_failures', 0), 0)} max={c.max_consecutive_failures} last_status={st.get('status') or 'unknown'} — fix root cause then run --reset-breaker or --force")
                 return 0
@@ -806,8 +843,17 @@ class DreamOrchestrator:
                 print(f"ERROR: export_sessions.py --dry-run produced invalid JSON: {exc}", file=sys.stderr); return 1
         if pending_count == 0 and (new_sessions < c.min_new_sessions or new_tokens < c.min_new_tokens):
             return self._exit_idle("idle_below_threshold", f"sessions={new_sessions} tokens={new_tokens}", f"IDLE below-threshold (sessions={new_sessions}<{c.min_new_sessions} or tokens={new_tokens}<{c.min_new_tokens})", preflight_extra)
-        self.runner_analyzer, self.runner_organizer = self.resolve_runner("analyzer"), self.resolve_runner("organizer")
-        for role, resolved, want, model, example in (("analyzer", self.runner_analyzer, c.analyzer_runner, c.analyzer_model, "glm-5.3-flash"), ("organizer", self.runner_organizer, c.organizer_runner, c.organizer_model, "glm-5.3")):
+        self.runner_analyzer = self.resolve_runner("analyzer")
+        self.runner_organizer = "compiler" if c.distill_mode == "compiler" else self.resolve_runner("organizer")
+        req_roles = (
+            (("analyzer", self.runner_analyzer, c.analyzer_runner, c.analyzer_model, "glm-5.3-flash"),)
+            if c.distill_mode == "compiler"
+            else (
+                ("analyzer", self.runner_analyzer, c.analyzer_runner, c.analyzer_model, "glm-5.3-flash"),
+                ("organizer", self.runner_organizer, c.organizer_runner, c.organizer_model, "glm-5.3"),
+            )
+        )
+        for role, resolved, want, model, example in req_roles:
             if not resolved:
                 print(f"ERROR: {role} runner not found ({role.upper()}_RUNNER={want}; need claude/codex/kimi/http)", file=sys.stderr)
                 if role == "analyzer" and want == "auto": self.write_status("error_no_runner", "no headless runner (claude/codex/kimi) in PATH")
@@ -836,12 +882,56 @@ class DreamOrchestrator:
             if in_main and prev_int is not None: signal.signal(signal.SIGINT, prev_int)
             self.cleanup_resources()
 
+    def _stage_compile(self, analyzed_ok: List[str], analyzed_fail: List[str]) -> Tuple[List[str], List[str], Dict[str, int], Optional[Tuple[str, str]]]:
+        """Parse Extractor stdout and deterministically compile PatchBatch objects."""
+        import dream_compiler
+
+        c = self.cfg
+        self.log.info("--- Compiler (Patch/Claim IR) ---")
+        valid_batches: List[Tuple[str, Dict[str, Any]]] = []
+        kept_ok: List[str] = []
+        updated_fail = list(analyzed_fail)
+        for fn in analyzed_ok:
+            raw_out = self._last_analyzer_outputs.get(fn, "")
+            batch, err = dream_compiler.extract_patch_batch(raw_out)
+            if batch is None:
+                self.log.error(f"ERROR: Extractor output for {fn} failed PatchBatch parse: {err}")
+                updated_fail.append(fn)
+            else:
+                kept_ok.append(fn)
+                valid_batches.append((fn, batch))
+        if not valid_batches:
+            return kept_ok, updated_fail, {"applied": 0, "quarantined": 0}, (
+                "analyzer_failed", "compiler mode: 0 valid PatchBatch objects extracted from analyzer output",
+            )
+        total_applied = 0
+        total_quarantined = 0
+        total_idx = 0
+        q_file = ""
+        max_shrink = dream_io.safe_float(c.max_shrink_ratio, 0.25)
+        for fn, batch in valid_batches:
+            rep = dream_compiler.compile_patch_batch(c.kb_dir, batch, self.run_ts, max_shrink_ratio=max_shrink)
+            total_applied += int(rep.get("applied", 0))
+            total_quarantined += int(rep.get("quarantined", 0))
+            total_idx += int(rep.get("index_updated", 0))
+            if rep.get("quarantine_file"):
+                q_file = str(rep["quarantine_file"])
+            self.log.info(f"Compiler [{fn}]: applied={rep['applied']} quarantined={rep['quarantined']} index_updated={rep['index_updated']}")
+        if q_file:
+            self.log.info(f"Compiler quarantine saved: {q_file}")
+        stats = {"applied": total_applied, "quarantined": total_quarantined}
+        if total_applied == 0 and total_quarantined > 0:
+            return kept_ok, updated_fail, stats, (
+                "validation_failed", f"compiler quarantined all {total_quarantined} patch(es) (0 applied)",
+            )
+        return kept_ok, updated_fail, stats, None
+
     def _execute_locked(self, pending_count: int, new_sessions: int, new_tokens: int) -> int:
         c = self.cfg
         self.run_ts, self.run_start_ts = datetime.datetime.now().strftime("%Y-%m-%d-%H%M%S"), time.time()
         self.log_file = c.logs_dir / f"dream-{self.run_ts}.log"; self.log.open_log(self.log_file)
         self.log.info(f"=== Always-On Dream Wakeup ({self.run_ts}) ===")
-        self.log.info(f"analyzer={self.runner_analyzer}/{c.analyzer_model or '<default>'} organizer={self.runner_organizer}/{c.organizer_model or '<default>'}")
+        self.log.info(f"analyzer={self.runner_analyzer}/{c.analyzer_model or '<default>'} organizer={self.runner_organizer}/{c.organizer_model or '<default>'} distill_mode={c.distill_mode}")
         self.log.info(f"pending_before={pending_count} preflight_sessions={new_sessions} preflight_tokens={new_tokens}")
         self.cleanup_stale_snapshots(i_hold_lock=True)
         pending_files: List[str] = []
@@ -868,16 +958,26 @@ class DreamOrchestrator:
         analyzed_ok, analyzed_fail = self._stage_analyze(pending_files)
         if not analyzed_ok:
             return self._abort_stage("analyzer_failed", f"0/{len(pending_files)} transcripts analyzed", "ERROR: All analyzer runs failed; keeping pending.json intact.", analyzed_fail=len(analyzed_fail))
-        t_org = time.time(); self.log.info("--- Organizer ---")
-        org_prompt = (c.repo_dir / "prompts" / "organizer.zh.md").read_text(encoding="utf-8").replace("{mem_dir}", str(c.kb_dir))
-        analyzer_touched = _diff_touched_md(c.kb_dir, baseline_fps, exclude_index=True)
-        if analyzer_touched:
-            org_prompt += "\n\n本轮并发分析员新建/改动的笔记清单（请确保它们均已在 `_index.md` 收录且符合 ≤200 字节指针卡约束）：\n" + "\n".join(f"- {os.path.relpath(str(p), str(c.kb_dir))}" for p in analyzer_touched)
-        org_prompt += f"\n\n现在开始整理共享记忆目录 {c.kb_dir}。严禁修改知识库目录之外的任何文件。\n"
-        rc_org, _ = self.run_llm_prompt("organizer", c.organizer_model, c.organizer_max_budget_usd, org_prompt, job_idx=0, stream_to_log=True)
-        self.stage_sec["organize"] = max(0, int(time.time() - t_org))
-        if rc_org != 0:
-            return self._abort_stage("organizer_failed", "organizer returned non-zero", "ERROR: Organizer failed; keeping pending.json intact.", analyzed_ok=len(analyzed_ok), analyzed_fail=len(analyzed_fail))
+        compiler_stats: Optional[Dict[str, int]] = None
+        if c.distill_mode == "compiler":
+            t_org = time.time()
+            analyzed_ok, analyzed_fail, compiler_stats, comp_err = self._stage_compile(analyzed_ok, analyzed_fail)
+            self.stage_sec["organize"] = max(0, int(time.time() - t_org))
+            if comp_err is not None:
+                st_code, err_msg = comp_err
+                return self._abort_stage(st_code, err_msg, f"ERROR: {err_msg}; rolling back snapshot.", analyzed_ok=len(analyzed_ok), analyzed_fail=len(analyzed_fail), compiler=compiler_stats)
+            self.log.info("--- Organizer (skipped in compiler mode) ---")
+        else:
+            t_org = time.time(); self.log.info("--- Organizer ---")
+            org_prompt = (c.repo_dir / "prompts" / "organizer.zh.md").read_text(encoding="utf-8").replace("{mem_dir}", str(c.kb_dir))
+            analyzer_touched = _diff_touched_md(c.kb_dir, baseline_fps, exclude_index=True)
+            if analyzer_touched:
+                org_prompt += "\n\n本轮并发分析员新建/改动的笔记清单（请确保它们均已在 `_index.md` 收录且符合 ≤200 字节指针卡约束）：\n" + "\n".join(f"- {os.path.relpath(str(p), str(c.kb_dir))}" for p in analyzer_touched)
+            org_prompt += f"\n\n现在开始整理共享记忆目录 {c.kb_dir}。严禁修改知识库目录之外的任何文件。\n"
+            rc_org, _ = self.run_llm_prompt("organizer", c.organizer_model, c.organizer_max_budget_usd, org_prompt, job_idx=0, stream_to_log=True)
+            self.stage_sec["organize"] = max(0, int(time.time() - t_org))
+            if rc_org != 0:
+                return self._abort_stage("organizer_failed", "organizer returned non-zero", "ERROR: Organizer failed; keeping pending.json intact.", analyzed_ok=len(analyzed_ok), analyzed_fail=len(analyzed_fail))
         sim_open = 0
         if (c.kb_dir / "meta" / "sim-proposals.md").is_file():
             with contextlib.suppress(Exception):
@@ -888,30 +988,31 @@ class DreamOrchestrator:
         if idx_path.is_file() and idx_path not in touched: touched.append(idx_path)
         failed_files = self._stage_validate(touched)
         if failed_files:
-            return self._abort_stage("validation_failed", "failed files: " + " ".join(failed_files), f"ERROR: Validation failed on {len(failed_files)} file(s): {' '.join(failed_files)}", analyzed_ok=len(analyzed_ok), analyzed_fail=len(analyzed_fail), validated_files=len(touched), sim_open=sim_open)
+            return self._abort_stage("validation_failed", "failed files: " + " ".join(failed_files), f"ERROR: Validation failed on {len(failed_files)} file(s): {' '.join(failed_files)}", analyzed_ok=len(analyzed_ok), analyzed_fail=len(analyzed_fail), validated_files=len(touched), sim_open=sim_open, compiler=compiler_stats)
         t_gov = time.time()
         if has_gov:
             self.log.info(f"--- Governance check-diff (run_id={self.run_ts}, max_shrink_ratio={c.max_shrink_ratio}) ---")
             rc_g = self._run_py_tool("dream_governance.py", ["--kb-dir", str(c.kb_dir), "check-diff", "--run-id", self.run_ts, "--max-shrink-ratio", c.max_shrink_ratio, "--apply-salvage"], stream_to_log=True)[0]
             self.stage_sec["govern"] = max(0, int(time.time() - t_gov))
             if rc_g != 0:
-                return self._abort_stage("governance_failed", f"governance check-diff blocked and rolled back run {self.run_ts}", f"ERROR: Governance check-diff blocked run {self.run_ts}; rolling back snapshot...", analyzed_ok=len(analyzed_ok), analyzed_fail=len(analyzed_fail), validated_files=len(touched), sim_open=sim_open)
+                return self._abort_stage("governance_failed", f"governance check-diff blocked and rolled back run {self.run_ts}", f"ERROR: Governance check-diff blocked run {self.run_ts}; rolling back snapshot...", analyzed_ok=len(analyzed_ok), analyzed_fail=len(analyzed_fail), validated_files=len(touched), sim_open=sim_open, compiler=compiler_stats)
         else:
             self.stage_sec["govern"] = max(0, int(time.time() - t_gov))
         rc_md = self._run_mark_done(analyzed_ok, bool(analyzed_fail))
         if rc_md != 0:
             msg = f"dream_gate.sh mark-done failed with rc={rc_md}"; self.log.error(f"ERROR: {msg}")
-            self.record_run_ledger("mark_done_failed", msg, len(analyzed_ok), len(analyzed_fail), len(touched), sim_open)
-            self.write_status("mark_done_failed", msg); return rc_md
+            self.record_run_ledger("mark_done_failed", msg, len(analyzed_ok), len(analyzed_fail), len(touched), sim_open, compiler=compiler_stats)
+            self.write_status("mark_done_failed", msg, extra={"compiler": compiler_stats} if compiler_stats is not None else None); return rc_md
         self.snapshot_taken = False
         recall_eval = self._stage_post_commit()
         extra: Dict[str, Any] = {"run_id": self.run_ts, "analyzed_ok": len(analyzed_ok), "analyzed_fail": len(analyzed_fail), "validated_files": len(touched), "log_file": str(self.log_file), "sim_open": sim_open, "duration_sec": max(0, int(time.time() - self.run_start_ts))}
         usage = self._collect_usage()
         if usage: extra["usage"] = usage
         if recall_eval: extra["recall_eval"] = recall_eval
+        if compiler_stats is not None: extra["compiler"] = compiler_stats
         status = "partial_success" if analyzed_fail else "success"
         final_msg = f"ok={len(analyzed_ok)} fail={len(analyzed_fail)}, remaining kept in pending.json" if analyzed_fail else f"distilled {len(analyzed_ok)} transcript(s), validated {len(touched)} file(s)"
-        self.record_run_ledger(status, final_msg, len(analyzed_ok), len(analyzed_fail), len(touched), sim_open, recall_eval=recall_eval)
+        self.record_run_ledger(status, final_msg, len(analyzed_ok), len(analyzed_fail), len(touched), sim_open, recall_eval=recall_eval, compiler=compiler_stats)
         self.write_status(status, final_msg, extra); self.log.info("=== Always-On Dream Complete ==="); return 0
 
 

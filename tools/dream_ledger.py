@@ -15,6 +15,7 @@ if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 
 from dream_io import atomic_write_text, file_lock, load_json, now_iso as _now_iso, safe_int  # noqa: E402
+import dream_store  # noqa: E402
 
 STATUS_FILENAME = "last-auto-run.json"
 LEDGER_FILENAME = "runs.jsonl"
@@ -33,6 +34,57 @@ _LAST_SUCCESS_KEYS = (
 )
 
 
+def _build_status_payload(
+    prev: Dict[str, Any],
+    status: str,
+    message: str,
+    extra: Optional[Dict[str, Any]],
+    max_failures: int,
+    now_iso: Optional[str],
+) -> tuple:
+    prev = prev if isinstance(prev, dict) else {}
+    prev_failures = safe_int(prev.get("consecutive_failures", 0), 0)
+    prev_open = bool(prev.get("circuit_open", False))
+    prev_opened_at = prev.get("circuit_opened_at") or None
+    prev_last_success = prev.get("last_success") if isinstance(prev.get("last_success"), dict) else None
+
+    ts, newly_opened = now_iso or _now_iso(), False
+    if status in SUCCESS_STATUSES:
+        consecutive_failures, circuit_open, circuit_opened_at = 0, False, None
+    elif status in FAIL_STATUSES:
+        consecutive_failures = prev_failures + 1
+        if max_failures > 0 and consecutive_failures >= max_failures:
+            circuit_open = True
+            newly_opened = not prev_open
+            circuit_opened_at = ts if newly_opened else (prev_opened_at or ts)
+        else:
+            circuit_open, circuit_opened_at = prev_open, (prev_opened_at if prev_open else None)
+    else:
+        consecutive_failures, circuit_open = prev_failures, prev_open
+        circuit_opened_at = prev_opened_at if prev_open else None
+
+    payload: Dict[str, Any] = {"timestamp": ts, "status": status, "message": message}
+    if isinstance(extra, dict):
+        payload.update(extra)
+    payload["consecutive_failures"] = consecutive_failures
+    payload["circuit_open"] = circuit_open
+    if circuit_open and circuit_opened_at:
+        payload["circuit_opened_at"] = circuit_opened_at
+    else:
+        payload.pop("circuit_opened_at", None)
+
+    if status in PRODUCTIVE_STATUSES:
+        last_ok: Dict[str, Any] = {"timestamp": ts, "status": status, "message": message}
+        for key in _LAST_SUCCESS_KEYS:
+            if payload.get(key) is not None:
+                last_ok[key] = payload[key]
+        payload["last_success"] = last_ok
+    elif prev_last_success is not None:
+        payload["last_success"] = prev_last_success
+
+    return payload, newly_opened
+
+
 def write_status(
     status_path: Path,
     status: str,
@@ -43,49 +95,17 @@ def write_status(
 ) -> bool:
     """Atomically update last-auto-run.json preserving last_success; returns True if breaker just opened."""
     sp = Path(status_path)
+    if sp.parent.name == ".dream" and sp.name == STATUS_FILENAME:
+        kb_dir = sp.parent.parent
+        return bool(
+            dream_store.update_status_atomic(
+                kb_dir,
+                lambda prev: _build_status_payload(prev, status, message, extra, max_failures, now_iso),
+            )
+        )
     with file_lock(sp.with_name(f".{sp.name}.lock")):
         prev = load_json(sp, {})
-        if not isinstance(prev, dict):
-            prev = {}
-        prev_failures = safe_int(prev.get("consecutive_failures", 0), 0)
-        prev_open = bool(prev.get("circuit_open", False))
-        prev_opened_at = prev.get("circuit_opened_at") or None
-        prev_last_success = prev.get("last_success") if isinstance(prev.get("last_success"), dict) else None
-
-        ts, newly_opened = now_iso or _now_iso(), False
-        if status in SUCCESS_STATUSES:
-            consecutive_failures, circuit_open, circuit_opened_at = 0, False, None
-        elif status in FAIL_STATUSES:
-            consecutive_failures = prev_failures + 1
-            if max_failures > 0 and consecutive_failures >= max_failures:
-                circuit_open = True
-                newly_opened = not prev_open
-                circuit_opened_at = ts if newly_opened else (prev_opened_at or ts)
-            else:
-                circuit_open, circuit_opened_at = prev_open, (prev_opened_at if prev_open else None)
-        else:
-            consecutive_failures, circuit_open = prev_failures, prev_open
-            circuit_opened_at = prev_opened_at if prev_open else None
-
-        payload: Dict[str, Any] = {"timestamp": ts, "status": status, "message": message}
-        if isinstance(extra, dict):
-            payload.update(extra)
-        payload["consecutive_failures"] = consecutive_failures
-        payload["circuit_open"] = circuit_open
-        if circuit_open and circuit_opened_at:
-            payload["circuit_opened_at"] = circuit_opened_at
-        else:
-            payload.pop("circuit_opened_at", None)
-
-        if status in PRODUCTIVE_STATUSES:
-            last_ok: Dict[str, Any] = {"timestamp": ts, "status": status, "message": message}
-            for key in _LAST_SUCCESS_KEYS:
-                if payload.get(key) is not None:
-                    last_ok[key] = payload[key]
-            payload["last_success"] = last_ok
-        elif prev_last_success is not None:
-            payload["last_success"] = prev_last_success
-
+        payload, newly_opened = _build_status_payload(prev, status, message, extra, max_failures, now_iso)
         atomic_write_text(sp, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
         return newly_opened
 
@@ -121,46 +141,12 @@ def aggregate_usage_files(paths: Sequence[Path]) -> Dict[str, Any]:
 
 
 def append_run(kb_dir: Path, record: Dict[str, Any], max_entries: int = DEFAULT_MAX_LEDGER_ENTRIES) -> Path:
-    """Append a structured run record to .dream/runs.jsonl under advisory lock with rolling cap."""
-    dream_dir = Path(kb_dir) / ".dream"
-    ledger = dream_dir / LEDGER_FILENAME
-    entry = dict(record)
-    entry.setdefault("timestamp", _now_iso())
-    with file_lock(dream_dir / f".{LEDGER_FILENAME}.lock"):
-        lines: List[str] = []
-        if ledger.is_file():
-            try:
-                lines = [ln for ln in ledger.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
-            except OSError:
-                lines = []
-        lines.append(json.dumps(entry, ensure_ascii=False, separators=(",", ":")))
-        if max_entries > 0 and len(lines) > max_entries:
-            lines = lines[-max_entries:]
-        atomic_write_text(ledger, "\n".join(lines) + "\n")
-    return ledger
+    """Append a structured run record to runtime.db (and optional .dream/runs.jsonl mirror) with rolling cap."""
+    return dream_store.append_run(Path(kb_dir), record, max_entries=max_entries)
 
 
-def read_runs(kb_dir: Path, limit: int = 20) -> List[Dict[str, Any]]:
-    ledger = Path(kb_dir) / ".dream" / LEDGER_FILENAME
-    if not ledger.is_file():
-        return []
-    try:
-        lines = ledger.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return []
-    out: List[Dict[str, Any]] = []
-    for ln in reversed(lines):
-        if not ln.strip():
-            continue
-        try:
-            obj = json.loads(ln)
-        except Exception:
-            continue
-        if isinstance(obj, dict):
-            out.append(obj)
-            if limit > 0 and len(out) >= limit:
-                break
-    return out
+def read_runs(kb_dir: Path, limit: int = 20, *, readonly: bool = False) -> List[Dict[str, Any]]:
+    return dream_store.read_runs(Path(kb_dir), limit=limit, readonly=readonly)
 
 
 def _usage_files(directory: str) -> List[Path]:
