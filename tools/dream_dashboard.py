@@ -200,16 +200,99 @@ def _distill_config(kb: Path) -> Dict[str, Any]:
                     v = vals[m2.group(1)]
                 vals[m.group(1)] = v
     g = vals.get
-    ar = g("ANALYZER_RUNNER") or g("DREAM_RUNNER") or "auto"
-    orr = g("ORGANIZER_RUNNER") or g("DREAM_RUNNER") or "auto"
+    dr = g("DREAM_RUNNER") or "auto"
+    ar = g("ANALYZER_RUNNER") or dr
+    orr = g("ORGANIZER_RUNNER") or dr
     return {
-        "analyzer": {"runner": ar, "model": g("ANALYZER_MODEL") or "<default>"},
-        "organizer": {"runner": orr, "model": g("ORGANIZER_MODEL") or "<default>"},
+        "default_runner": dr,
+        "analyzer": {"runner": ar, "model": g("ANALYZER_MODEL") or "", "explicit": g("ANALYZER_RUNNER") or ""},
+        "organizer": {"runner": orr, "model": g("ORGANIZER_MODEL") or "", "explicit": g("ORGANIZER_RUNNER") or ""},
         "http_url": g("DREAM_HTTP_URL") if orr == "http" else None,
         "concurrency": g("ANALYZER_CONCURRENCY") or "1",
         "budget_usd": {"analyzer": g("ANALYZER_MAX_BUDGET_USD") or "0", "organizer": g("ORGANIZER_MAX_BUDGET_USD") or "0"},
         "min_hours": g("MIN_HOURS") or "20",
+        "min_idle": g("MIN_IDLE_MINUTES") or "30",
     }
+
+
+# 允许从面板改的键：只开 runner/model/并发/预算/间隔，不开路径类（KB_DIR 等）
+CONFIG_EDITABLE = {
+    "DREAM_RUNNER", "ANALYZER_RUNNER", "ORGANIZER_RUNNER",
+    "ANALYZER_MODEL", "ORGANIZER_MODEL",
+    "DREAM_HTTP_URL", "DREAM_HTTP_KEY",
+    "ANALYZER_CONCURRENCY", "ANALYZER_MAX_BUDGET_USD", "ORGANIZER_MAX_BUDGET_USD",
+    "MIN_HOURS", "MIN_IDLE_MINUTES", "MAX_SESSIONS", "MAX_EST_TOKENS",
+}
+_VALID_RUNNER = {"auto", "claude", "codex", "kimi", "http"}
+
+
+def write_config(kb: Path, patch: Dict[str, str]) -> Dict[str, Any]:
+    """把 patch 写回 always-on.env 的 := 默认值。只改 CONFIG_EDITABLE 白名单内的键。
+
+    - 行格式固定：`: "${KEY:=value}"`；不存在则追加到文件末尾
+    - 写前备份到 .dream/always-on.env.bak-<ts>（最多留 5 份）
+    - 返回 {"changed": [...], "skipped": [...], "backup": path}
+    """
+    env = kb / ".dream" / "always-on.env"
+    if not env.is_file():
+        return {"changed": [], "skipped": list(patch), "error": "env file missing"}
+    lines = env.read_text(encoding="utf-8").splitlines()
+    changed: List[str] = []
+    skipped: List[str] = []
+    for key, val in patch.items():
+        if key not in CONFIG_EDITABLE:
+            skipped.append(key)
+            continue
+        if key.endswith("_RUNNER") and key != "DREAM_RUNNER" and val not in _VALID_RUNNER:
+            skipped.append(key)
+            continue
+        if key == "DREAM_RUNNER" and val not in {"auto", "claude", "codex", "kimi"}:
+            skipped.append(key)
+            continue
+        if key == "ANALYZER_RUNNER" and val == "http":
+            skipped.append(key)  # analyzer 不能 http
+            continue
+        # 值含 " 或 $ 或 ` 的拒掉（防注入到 bash 文件）
+        if any(c in val for c in '"$`\\'):
+            skipped.append(key)
+            continue
+        # 值可以是普通值，或嵌套一层 ${OTHER}；后者要匹配到外层的 }" 而不是嵌套的 }
+        pat = re.compile(r'^(\s*:\s*"\$\{' + re.escape(key) + r':=)(\$\{\w+\}|[^}]*)(\}")')
+        hit = False
+        for i, ln in enumerate(lines):
+            m = pat.match(ln)
+            if m:
+                lines[i] = m.group(1) + val + m.group(3)
+                hit = True
+                break
+        if not hit:
+            lines.append(f': "${{{key}:={val}}}"')
+        changed.append(key)
+    ts = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    bak = env.with_name(f"always-on.env.bak-{ts}")
+    bak.write_text(env.read_text(encoding="utf-8"), encoding="utf-8")
+    # 只留最近 5 份备份
+    baks = sorted(env.parent.glob("always-on.env.bak-*"))
+    for old in baks[:-5]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    env.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return {"changed": changed, "skipped": skipped, "backup": str(bak)}
+
+
+def magpie_models(url: str, timeout: float = 3.0) -> List[str]:
+    """从 magpie /v1/models 拉 id 列表；端点不可达返回空。"""
+    base = url.rsplit("/v1/", 1)[0] if "/v1/" in url else url.rstrip("/")
+    try:
+        import urllib.request
+
+        with urllib.request.urlopen(base + "/v1/models", timeout=timeout) as r:
+            d = json.loads(r.read().decode("utf-8", errors="replace"))
+        return sorted(m.get("id") for m in d.get("data", []) if m.get("id"))
+    except Exception:
+        return []
 
 
 def notes_of(kb: Path, project: str, limit: int = 200) -> List[Dict[str, str]]:
@@ -353,6 +436,19 @@ ul{margin:0;padding-left:18px}
 .note b{font-weight:500}
 .note span{color:var(--muted)}
 kbd{font-family:inherit;background:var(--line);border-radius:4px;padding:0 5px;font-size:11px}
+.field{display:grid;grid-template-columns:120px 1fr;gap:10px;align-items:center;margin-bottom:10px}
+.field label{color:var(--muted);font-size:12px}
+.field select,.field input{font:inherit;font-size:13px;padding:5px 9px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);width:100%;user-select:text}
+.field select:focus,.field input:focus{outline:2px solid var(--accent);outline-offset:-1px}
+.field input[type=number]{width:110px}
+.btn{font:inherit;font-size:13px;padding:6px 14px;white-space:nowrap;flex-shrink:0;border-radius:7px;border:1px solid var(--line);background:var(--panel);cursor:pointer;color:var(--fg)}
+.btn:hover{background:var(--bg)}
+.btn.primary{background:var(--accent);color:#fff;border-color:var(--accent)}
+.btn.primary:hover{filter:brightness(1.08)}
+.btn:disabled{opacity:.5;cursor:default}
+.toast{position:fixed;bottom:22px;right:22px;background:var(--fg);color:var(--bg);padding:9px 16px;border-radius:8px;font-size:12px;opacity:0;transition:opacity .2s;pointer-events:none}
+.toast.on{opacity:1}
+.hint{font-size:11px;color:var(--muted);margin-top:3px;grid-column:2}
 </style></head><body>
 <aside>
   <div class="brand"><span class="dot" id="light"></span>dream</div>
@@ -394,15 +490,38 @@ kbd{font-family:inherit;background:var(--line);border-radius:4px;padding:0 5px;f
     </div>
 
     <div class="section" id="s-config">
-      <div class="grid" id="cfgCards"></div>
-      <h2>说明</h2>
-      <div class="card" style="line-height:1.8;font-size:12px;color:var(--muted)">
-        <div><b style="color:var(--fg)">runner</b>：analyzer 必须是有文件工具的 CLI（claude / codex / kimi）；organizer 额外允许 <kbd>http</kbd>，直接打 magpie 的 OpenAI 兼容端点。</div>
-        <div><b style="color:var(--fg)">model</b>：claude/codex 用各自 CLI 的模型 id；kimi 要 <kbd>~/.kimi-code/config.toml</kbd> 的别名；http 用 magpie 的 raw id（如 <kbd>auto/glm-5.3</kbd>）。</div>
-        <div><b style="color:var(--fg)">改法</b>：编辑 <kbd>~/knowledge/.dream/always-on.env</kbd>，下班 launchd 自动用新值。命令行临时覆盖：<kbd>ORGANIZER_RUNNER=http bash dream_always_on.sh --force</kbd>。</div>
-        <div style="margin-top:8px">面板显示的是 env 文件默认值；命令行覆盖的值不在这里，看 <kbd>last-auto-run.log</kbd> 首行 <kbd>analyzer=… organizer=…</kbd>。</div>
+      <div class="card" style="max-width:640px">
+        <div class="field"><label>DREAM_RUNNER</label><select id="f_DREAM_RUNNER">
+          <option value="auto">auto（claude &gt; codex &gt; kimi）</option><option value="claude">claude</option><option value="codex">codex</option><option value="kimi">kimi</option></select>
+          <div class="hint">两角色未单独设置时的默认</div></div>
+        <h2 style="margin:16px 0 8px">Analyzer</h2>
+        <div class="field"><label>runner</label><select id="f_ANALYZER_RUNNER">
+          <option value="">（同默认）</option><option value="claude">claude</option><option value="codex">codex</option><option value="kimi">kimi</option></select>
+          <div class="hint">必须有文件工具，不能 http</div></div>
+        <div class="field"><label>model</label><div style="display:flex;gap:8px"><input id="f_ANALYZER_MODEL" list="modelList" placeholder="留空=CLI 默认"><button class="btn" data-pick="f_ANALYZER_MODEL">拉取</button></div>
+          <div class="hint">claude 用 CLI 模型 id；kimi 用 config.toml 别名；留空=默认</div></div>
+        <h2 style="margin:16px 0 8px">Organizer</h2>
+        <div class="field"><label>runner</label><select id="f_ORGANIZER_RUNNER">
+          <option value="">（同默认）</option><option value="claude">claude</option><option value="codex">codex</option><option value="kimi">kimi</option><option value="http">http（magpie）</option></select>
+          <div class="hint">http 直接打 OpenAI 兼容端点，不经过 agent</div></div>
+        <div class="field"><label>model</label><div style="display:flex;gap:8px"><input id="f_ORGANIZER_MODEL" list="modelList" placeholder="http 必填"><button class="btn" data-pick="f_ORGANIZER_MODEL">拉取</button></div>
+          <div class="hint">http 用 magpie raw id（如 auto/glm-5.3）</div></div>
+        <datalist id="modelList"></datalist>
+        <h2 style="margin:16px 0 8px">预算与节奏</h2>
+        <div class="field"><label>并发路数</label><input id="f_ANALYZER_CONCURRENCY" type="number" min="1" max="8"></div>
+        <div class="field"><label>analyzer 预算</label><input id="f_ANALYZER_MAX_BUDGET_USD" type="number" min="0" step="0.5"> <span class="hint" style="grid-column:auto">USD / 阶段</span></div>
+        <div class="field"><label>organizer 预算</label><input id="f_ORGANIZER_MAX_BUDGET_USD" type="number" min="0" step="0.5"></div>
+        <div class="field"><label>唤醒间隔</label><input id="f_MIN_HOURS" type="number" min="1" max="168"> <span class="hint" style="grid-column:auto">小时</span></div>
+        <div class="field"><label>冷静期</label><input id="f_MIN_IDLE_MINUTES" type="number" min="0" max="240"> <span class="hint" style="grid-column:auto">分钟，会话静默多久才算结束</span></div>
+        <div style="display:flex;gap:10px;align-items:center;margin-top:18px">
+          <button class="btn primary" id="saveCfg">保存</button>
+          <button class="btn" id="resetCfg">撤销修改</button>
+          <span class="hint" id="cfgStatus" style="margin:0"></span>
+        </div>
+        <div class="hint" style="margin-top:12px">写回 <kbd>~/knowledge/.dream/always-on.env</kbd>，自动备份最近 5 份。下班 launchd 自动用新值；要立即生效 <kbd>dream_always_on.sh --force</kbd>。</div>
       </div>
     </div>
+</div>
 
   </div>
 </main>
@@ -450,14 +569,42 @@ function showNotes(p){
   });
 }
 
-const C = D.config || {};
-const cfgCell = (role, r) => `<div class="card"><div class="k">${role}</div><div class="v" style="font-size:18px">${r.runner}<span style="color:var(--muted);font-weight:400;font-size:14px"> / </span>${r.model}</div><div class="s">${r.runner==='http' ? '打 ' + (C.http_url||'') : r.runner==='kimi' ? 'config.toml 别名' : 'CLI 模型 id'}</div></div>`;
-$('cfgCards').innerHTML = [
-  cfgCell('Analyzer', C.analyzer||{runner:'?',model:'?'}),
-  cfgCell('Organizer', C.organizer||{runner:'?',model:'?'}),
-  `<div class="card"><div class="k">并发 / 预算</div><div class="v" style="font-size:18px">${C.concurrency||'?'} <span style="color:var(--muted);font-weight:400;font-size:14px">路</span></div><div class="s">$${(C.budget_usd||{}).analyzer||0} / $${(C.budget_usd||{}).organizer||0} 阶段顶</div></div>`,
-  `<div class="card"><div class="k">唤醒间隔</div><div class="v" style="font-size:18px">${C.min_hours||'?'}<span style="color:var(--muted);font-weight:400;font-size:14px"> h</span></div><div class="s">距上轮 ≥ 此值且有新会话才跑</div></div>`,
-].join('');
+const C0 = D.config || {};
+const setV = (id, v) => { const el = $(id); if (el) el.value = (v==null) ? '' : String(v); };
+setV('f_DREAM_RUNNER', C0.default_runner || 'auto');
+setV('f_ANALYZER_RUNNER', (C0.analyzer||{}).explicit || '');
+setV('f_ANALYZER_MODEL', (C0.analyzer||{}).model);
+setV('f_ORGANIZER_RUNNER', (C0.organizer||{}).explicit || '');
+setV('f_ORGANIZER_MODEL', (C0.organizer||{}).model);
+setV('f_ANALYZER_CONCURRENCY', C0.concurrency); setV('f_ANALYZER_MAX_BUDGET_USD', (C0.budget_usd||{}).analyzer);
+setV('f_ORGANIZER_MAX_BUDGET_USD', (C0.budget_usd||{}).organizer); setV('f_MIN_HOURS', C0.min_hours); setV('f_MIN_IDLE_MINUTES', C0.min_idle);
+
+let modelCache = null;
+document.querySelectorAll('[data-pick]').forEach(b => b.onclick = async () => {
+  if (!modelCache) { $('cfgStatus').textContent = '拉取模型列表…'; modelCache = await (await fetch('/api/models')).json(); $('modelList').innerHTML = modelCache.map(m=>`<option value="${m}">`).join(''); }
+  const inp = $(b.dataset.pick); const cur = inp.value; inp.focus();
+  if (!cur && modelCache.length) { inp.value = modelCache[0]; }
+  $('cfgStatus').textContent = modelCache.length ? modelCache.length+' 个模型，输入框可下拉/手输' : 'magpie 不可达，手输模型 id';
+});
+$('saveCfg').onclick = async () => {
+  const g = id => { const v = $(id).value.trim(); return v; };
+  const patch = {};
+  const dr = g('f_DREAM_RUNNER'); if (dr) patch.DREAM_RUNNER = dr;
+  const ar = g('f_ANALYZER_RUNNER'); if (ar) patch.ANALYZER_RUNNER = ar;
+  const orr = g('f_ORGANIZER_RUNNER'); if (orr) patch.ORGANIZER_RUNNER = orr;
+  const am = g('f_ANALYZER_MODEL'); if (am) patch.ANALYZER_MODEL = am;
+  const om = g('f_ORGANIZER_MODEL'); if (om) patch.ORGANIZER_MODEL = om;
+  for (const [id,k] of [['f_ANALYZER_CONCURRENCY','ANALYZER_CONCURRENCY'],['f_ANALYZER_MAX_BUDGET_USD','ANALYZER_MAX_BUDGET_USD'],['f_ORGANIZER_MAX_BUDGET_USD','ORGANIZER_MAX_BUDGET_USD'],['f_MIN_HOURS','MIN_HOURS'],['f_MIN_IDLE_MINUTES','MIN_IDLE_MINUTES']]) { const v = g(id); if (v) patch[k] = v; }
+  $('saveCfg').disabled = true; $('cfgStatus').textContent = '保存中…';
+  const r = await (await fetch('/api/config', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(patch)})).json();
+  $('saveCfg').disabled = false;
+  $('cfgStatus').textContent = r.error ? '失败：'+r.error : `已保存 ${r.changed.length} 项${r.skipped.length?`，跳过 ${r.skipped.join(',')}`:''}`;
+  toast(r.error ? '保存失败' : '配置已写入 always-on.env');
+};
+$('resetCfg').onclick = () => location.reload();
+
+function toast(msg){ const t=document.createElement('div'); t.className='toast on'; t.textContent=msg; document.body.appendChild(t); setTimeout(()=>{t.classList.remove('on'); setTimeout(()=>t.remove(),300)},1800); }
+
 $('simBadge').textContent = D.sim.open_count||0; $('simBadge').className = 'pill '+(D.sim.open_count?'yellow':'green');
 $('simBadge').style.marginLeft='auto';
 $('simCard').innerHTML = D.sim.exists ? (D.sim.open_count ? `<div><b style="font-size:20px">${D.sim.open_count}</b> <span style="color:var(--muted)">条提案未回填 actual_outcome</span></div><ul style="margin-top:10px">${D.sim.titles.map(t=>`<li style="padding:3px 0">${t}</li>`).join('')}</ul>` : '<span class="pill green">全部已闭环</span>') : '<span style="color:var(--muted)">meta/sim-proposals.md 不存在</span>';
@@ -487,6 +634,10 @@ def _serve(kb: Optional[Path], port: int, open_browser: bool) -> int:
                 self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
             elif path == "/api/status.json":
                 self._send(200, json.dumps(collect(kb), ensure_ascii=False, indent=2).encode("utf-8"), "application/json; charset=utf-8")
+            elif path == "/api/models":
+                cfg = _distill_config(kb)
+                base_url = cfg.get("http_url") or "http://127.0.0.1:3425/v1/chat/completions"
+                self._send(200, json.dumps(magpie_models(base_url), ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
             elif path == "/api/notes":
                 from urllib.parse import parse_qs, urlparse
 
@@ -495,6 +646,24 @@ def _serve(kb: Optional[Path], port: int, open_browser: bool) -> int:
                 self._send(200, json.dumps(notes_of(kb, proj), ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
             else:
                 self._send(404, b"not found", "text/plain")
+
+        def do_POST(self) -> None:  # noqa: N802
+            path = self.path.split("?", 1)[0]
+            if path != "/api/config":
+                self._send(404, b"not found", "text/plain")
+                return
+            n = int(self.headers.get("Content-Length", "0"))
+            try:
+                patch = json.loads(self.rfile.read(n).decode("utf-8"))
+            except Exception:
+                self._send(400, b'{"error":"bad json"}', "application/json")
+                return
+            if not isinstance(patch, dict):
+                self._send(400, b'{"error":"expected object"}', "application/json")
+                return
+            res = write_config(kb, patch)
+            res["config"] = _distill_config(kb)
+            self._send(200, json.dumps(res, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
 
     srv = HTTPServer(("127.0.0.1", port), H)
     url = f"http://127.0.0.1:{port}/"
