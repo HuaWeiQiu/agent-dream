@@ -449,25 +449,24 @@ RUNNER_ORGANIZER="$(resolve_runner organizer || true)"
 # 配置校验全部在 dry-run 之前：dry-run 也要能看见配置错误，不能假装能跑
 if [ -z "$RUNNER_ANALYZER" ]; then
   echo "ERROR: analyzer runner not found (ANALYZER_RUNNER=$ANALYZER_RUNNER; need claude/codex/kimi in PATH)" >&2
-  write_status "error_no_runner" "ANALYZER_RUNNER=$ANALYZER_RUNNER not found in PATH"
-  exit 1
+  if [ "$ANALYZER_RUNNER" = "auto" ]; then
+    write_status "error_no_runner" "no headless runner (claude/codex/kimi) in PATH"  # 环境问题，计入熔断
+  fi
+  exit 1  # 显式配了找不到的 runner = 配置错误，不写 status
 fi
 if [ -z "$RUNNER_ORGANIZER" ]; then
   echo "ERROR: organizer runner not found (ORGANIZER_RUNNER=$ORGANIZER_RUNNER; need claude/codex/kimi/http)" >&2
-  write_status "error_no_runner" "ORGANIZER_RUNNER=$ORGANIZER_RUNNER not found"
-  exit 1
+  exit 1  # 配置错误不写 status：不是运行失败，不该计入熔断
 fi
 # analyzer 配 http 直接拒：它要读 transcript 写笔记，http 没有文件工具
 if [ "$RUNNER_ANALYZER" = "http" ]; then
   echo "ERROR: http runner is organizer-only (analyzer needs file Read/Write tools)" >&2
-  write_status "error_no_runner" "ANALYZER_RUNNER=http is not allowed"
-  exit 1
+  exit 1  # 配置错误不写 status：不是运行失败，不该计入熔断
 fi
 # organizer=http 必须有模型 id（没有 CLI 默认值可回落）
 if [ "$RUNNER_ORGANIZER" = "http" ] && [ -z "$ORGANIZER_MODEL" ]; then
   echo "ERROR: ORGANIZER_RUNNER=http requires ORGANIZER_MODEL (e.g. auto/glm-5.3)" >&2
-  write_status "error_no_runner" "http organizer without ORGANIZER_MODEL"
-  exit 1
+  exit 1  # 配置错误不写 status：不是运行失败，不该计入熔断
 fi
 
 if [ "$DRY_RUN" -eq 1 ]; then

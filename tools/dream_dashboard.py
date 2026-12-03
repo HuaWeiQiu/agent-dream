@@ -181,6 +181,37 @@ def _last_productive(kb: Path) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _distill_config(kb: Path) -> Dict[str, Any]:
+    """从 always-on.env 解析两角色的 runner/model（只读文本解析，不 source）。
+
+    env 用 `: "${VAR:=default}"` 展开式；命令行覆盖的值这里看不到（只看文件默认），
+    对"面板展示配置"够用——真跑的值在 last-auto-run.log 里。
+    """
+    env = kb / ".dream" / "always-on.env"
+    vals: Dict[str, str] = {}
+    if env.is_file():
+        for line in env.read_text(encoding="utf-8", errors="replace").splitlines():
+            m = re.match(r'^\s*:\s*"\$\{(\w+):=([^}]*)\}"', line)
+            if m:
+                v = m.group(2)
+                # 嵌套 ${DREAM_RUNNER} 回落
+                m2 = re.fullmatch(r"\$\{(\w+)\}", v)
+                if m2 and m2.group(1) in vals:
+                    v = vals[m2.group(1)]
+                vals[m.group(1)] = v
+    g = vals.get
+    ar = g("ANALYZER_RUNNER") or g("DREAM_RUNNER") or "auto"
+    orr = g("ORGANIZER_RUNNER") or g("DREAM_RUNNER") or "auto"
+    return {
+        "analyzer": {"runner": ar, "model": g("ANALYZER_MODEL") or "<default>"},
+        "organizer": {"runner": orr, "model": g("ORGANIZER_MODEL") or "<default>"},
+        "http_url": g("DREAM_HTTP_URL") if orr == "http" else None,
+        "concurrency": g("ANALYZER_CONCURRENCY") or "1",
+        "budget_usd": {"analyzer": g("ANALYZER_MAX_BUDGET_USD") or "0", "organizer": g("ORGANIZER_MAX_BUDGET_USD") or "0"},
+        "min_hours": g("MIN_HOURS") or "20",
+    }
+
+
 def notes_of(kb: Path, project: str, limit: int = 200) -> List[Dict[str, str]]:
     """从 _index.md 的 '## 项目: <name>' 段里取条目（slug + 一句话）。项目名不合法时返回空。"""
     if not project or "/" in project or project.startswith("."):
@@ -249,6 +280,7 @@ def collect(kb_dir: Optional[Path] = None) -> Dict[str, Any]:
         "kb": {"notes_total": notes_total, "projects": _project_distribution(kb), "index": _index_entry_lengths(kb),
                "sessions_tracked": len(state.get("sessions", {})) if isinstance(state, dict) else None},
         "sim": _sim_open(kb),
+        "config": _distill_config(kb),
         "runs": _run_history(kb),
     }
 
@@ -328,6 +360,7 @@ kbd{font-family:inherit;background:var(--line);border-radius:4px;padding:0 5px;f
   <div class="nav" data-s="runs"><svg viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>运行历史</div>
   <div class="nav" data-s="kb"><svg viewBox="0 0 24 24"><path d="M4 4h7v16H4zM13 4h7v7h-7zM13 13h7v7h-7z"/></svg>知识库</div>
   <div class="nav" data-s="sim"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>SIM 提案 <span id="simBadge" class="pill" style="margin-left:auto"></span></div>
+  <div class="nav" data-s="config"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>蒸馏配置</div>
   <div class="side-foot" id="foot"></div>
 </aside>
 <main>
@@ -358,6 +391,17 @@ kbd{font-family:inherit;background:var(--line);border-radius:4px;padding:0 5px;f
     <div class="section" id="s-sim">
       <div class="card" id="simCard"></div>
       <div class="empty" style="margin-top:10px">提案账本：<kbd>meta/sim-proposals.md</kbd>。status 为 accepted/proposed 且 actual_outcome 为空或"待…回填"的，算待闭环。always_on 第 3z 段每轮提醒，brain_brief 也返回同口径计数。</div>
+    </div>
+
+    <div class="section" id="s-config">
+      <div class="grid" id="cfgCards"></div>
+      <h2>说明</h2>
+      <div class="card" style="line-height:1.8;font-size:12px;color:var(--muted)">
+        <div><b style="color:var(--fg)">runner</b>：analyzer 必须是有文件工具的 CLI（claude / codex / kimi）；organizer 额外允许 <kbd>http</kbd>，直接打 magpie 的 OpenAI 兼容端点。</div>
+        <div><b style="color:var(--fg)">model</b>：claude/codex 用各自 CLI 的模型 id；kimi 要 <kbd>~/.kimi-code/config.toml</kbd> 的别名；http 用 magpie 的 raw id（如 <kbd>auto/glm-5.3</kbd>）。</div>
+        <div><b style="color:var(--fg)">改法</b>：编辑 <kbd>~/knowledge/.dream/always-on.env</kbd>，下班 launchd 自动用新值。命令行临时覆盖：<kbd>ORGANIZER_RUNNER=http bash dream_always_on.sh --force</kbd>。</div>
+        <div style="margin-top:8px">面板显示的是 env 文件默认值；命令行覆盖的值不在这里，看 <kbd>last-auto-run.log</kbd> 首行 <kbd>analyzer=… organizer=…</kbd>。</div>
+      </div>
     </div>
 
   </div>
@@ -406,6 +450,14 @@ function showNotes(p){
   });
 }
 
+const C = D.config || {};
+const cfgCell = (role, r) => `<div class="card"><div class="k">${role}</div><div class="v" style="font-size:18px">${r.runner}<span style="color:var(--muted);font-weight:400;font-size:14px"> / </span>${r.model}</div><div class="s">${r.runner==='http' ? '打 ' + (C.http_url||'') : r.runner==='kimi' ? 'config.toml 别名' : 'CLI 模型 id'}</div></div>`;
+$('cfgCards').innerHTML = [
+  cfgCell('Analyzer', C.analyzer||{runner:'?',model:'?'}),
+  cfgCell('Organizer', C.organizer||{runner:'?',model:'?'}),
+  `<div class="card"><div class="k">并发 / 预算</div><div class="v" style="font-size:18px">${C.concurrency||'?'} <span style="color:var(--muted);font-weight:400;font-size:14px">路</span></div><div class="s">$${(C.budget_usd||{}).analyzer||0} / $${(C.budget_usd||{}).organizer||0} 阶段顶</div></div>`,
+  `<div class="card"><div class="k">唤醒间隔</div><div class="v" style="font-size:18px">${C.min_hours||'?'}<span style="color:var(--muted);font-weight:400;font-size:14px"> h</span></div><div class="s">距上轮 ≥ 此值且有新会话才跑</div></div>`,
+].join('');
 $('simBadge').textContent = D.sim.open_count||0; $('simBadge').className = 'pill '+(D.sim.open_count?'yellow':'green');
 $('simBadge').style.marginLeft='auto';
 $('simCard').innerHTML = D.sim.exists ? (D.sim.open_count ? `<div><b style="font-size:20px">${D.sim.open_count}</b> <span style="color:var(--muted)">条提案未回填 actual_outcome</span></div><ul style="margin-top:10px">${D.sim.titles.map(t=>`<li style="padding:3px 0">${t}</li>`).join('')}</ul>` : '<span class="pill green">全部已闭环</span>') : '<span style="color:var(--muted)">meta/sim-proposals.md 不存在</span>';

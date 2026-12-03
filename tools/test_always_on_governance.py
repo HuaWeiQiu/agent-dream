@@ -767,7 +767,8 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
         self.assertEqual(r.returncode, 1, combined)
         self.assertIn("http runner is organizer-only", combined)
         self.assertEqual(self._probe_call_count(), 0)
-        self.assertEqual(self._read_status()["status"], "error_no_runner")
+        # 配置错误不写 status：不该把 last-auto-run 污染成失败、也不该计入熔断
+        self.assertFalse((self.kb_dir / ".dream" / "last-auto-run.json").exists())
 
     def test_organizer_http_runner_uses_http_probe_and_http_call(self):
         # organizer=http：探针和真跑都走 http_chat，不打 claude；analyzer 仍走 claude
