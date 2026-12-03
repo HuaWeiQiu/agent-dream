@@ -62,16 +62,88 @@ API_ERROR_PATTERNS = (
 )
 
 REDACT_PATTERNS: Sequence[Tuple[re.Pattern, str]] = (
+    # 私钥 PEM 块：[A-Z0-9 ]* + IGNORECASE 覆盖 RSA/EC/DSA/OPENSSH/PKCS#8(裸 PRIVATE KEY)/ENCRYPTED 等形态；
+    # "PRIVATE KEY BLOCK" 补 PGP 形态（"-----BEGIN PGP PRIVATE KEY BLOCK-----"）。
+    # 末尾 (?:-----END ...-----|$) 兜底吞掉只有 BEGIN 没有 END 的截断半块，防止剩余 base64 行漏网。
     (
         re.compile(
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
+            r"[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)",
             re.IGNORECASE,
         ),
         "[REDACTED:PRIVATE_KEY]",
     ),
-    (re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9]{16,}"), "[REDACTED:SK_KEY]"),
-    (re.compile(r"(?<![A-Za-z0-9])ghp_[A-Za-z0-9]{20,}"), "[REDACTED:GHP_TOKEN]"),
-    (re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])"), "[REDACTED:AWS_KEY]"),
+    # JWT：eyJ 开头（'{"' 的 base64）三段式 xxx.yyy.zzz；header/payload 每段 ≥10 字符防误杀普通 base64，
+    # 签名段 ≥4 字符且可选（真实泄漏出现过换行截断只剩 header.payload 两段的 token，2026-12-01 dsh
+    # notifications/stream?token=eyJ... 案），结尾 \.? 兼容 alg=none 的空签名尾点。
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9_.-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+            r"(?:\.[A-Za-z0-9_-]{4,})?\.?(?![A-Za-z0-9_-])"
+        ),
+        "[REDACTED:JWT]",
+    ),
+    # Bearer token：Authorization: Bearer <token>；要求凭证段含数字（真实 token 几乎必混数字，
+    # 纯单词如 "Bearer local-test-key" 是测试桩不算密钥），≥16 字符，URL-safe base64/HEX 字符集。
+    (
+        re.compile(r"(?i)\bbearer\s+(?=[a-z0-9._~+/=-]*[0-9])[a-z0-9._~+/=-]{16,}"),
+        "[REDACTED:BEARER_TOKEN]",
+    ),
+    # GitHub token 全家族：gho_(OAuth)/ghu_(user)/ghs_(server)/ghr_(refresh)/ghp_(classic PAT)。
+    (
+        re.compile(r"(?<![A-Za-z0-9])gh[ousr]_[A-Za-z0-9]{20,}"),
+        "[REDACTED:GH_TOKEN]",
+    ),
+    # GitHub fine-grained PAT：github_pat_ 前缀 + 长 base62。
+    (
+        re.compile(r"(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{20,}"),
+        "[REDACTED:GH_PAT]",
+    ),
+    # GitLab PAT：glpat- 前缀。
+    (
+        re.compile(r"(?<![A-Za-z0-9])glpat-[A-Za-z0-9_-]{20,}"),
+        "[REDACTED:GITLAB_TOKEN]",
+    ),
+    # Slack token：xoxb-(bot)/xoxa-(app)/xoxp-(legacy user)/xoxr-(refresh)/xoxs-(signing secret)。
+    (
+        re.compile(r"(?<![A-Za-z0-9])xox[abprs]-[A-Za-z0-9-]{10,}"),
+        "[REDACTED:SLACK_TOKEN]",
+    ),
+    # Slack incoming webhook URL：hooks.slack.com/services/T.../B.../<secret>。
+    (
+        re.compile(r"https://hooks\.slack\.com/services/T[A-Za-z0-9]+/B[A-Za-z0-9]+/[A-Za-z0-9]+"),
+        "[REDACTED:SLACK_WEBHOOK]",
+    ),
+    # Google API key：AIza 前缀 + 35 位 base64url。
+    (
+        re.compile(r"(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{30,}"),
+        "[REDACTED:GOOGLE_API_KEY]",
+    ),
+    # Stripe：sk_live_(secret)/rk_live_(restricted)。
+    (
+        re.compile(r"(?<![A-Za-z0-9])(?:sk|rk)_live_[A-Za-z0-9]{16,}"),
+        "[REDACTED:STRIPE_KEY]",
+    ),
+    # Anthropic/新型 sk- 前缀（放在泛化 sk- 之前）：sk-ant-/sk-proj-/sk-svcacct-/sk-admin-。
+    (
+        re.compile(r"(?<![A-Za-z0-9])sk-(?:ant|proj|svcacct|admin)-[A-Za-z0-9-]{16,}"),
+        "[REDACTED:SK_KEY]",
+    ),
+    # OpenAI/通用 sk- 前缀密钥（原有形态保留）。
+    (
+        re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9]{16,}"),
+        "[REDACTED:SK_KEY]",
+    ),
+    # ghp_ 单列保留（与 gh[ousr]_ 等价但保底，防未来家族正则被改窄）。
+    (
+        re.compile(r"(?<![A-Za-z0-9])ghp_[A-Za-z0-9]{20,}"),
+        "[REDACTED:GHP_TOKEN]",
+    ),
+    # AWS access key id（原有形态保留）。
+    (
+        re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])"),
+        "[REDACTED:AWS_KEY]",
+    ),
 )
 
 CODEX_BOILERPLATE_PREFIXES = (

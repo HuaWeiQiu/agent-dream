@@ -744,6 +744,176 @@ class ExportSessionsTestCase(unittest.TestCase):
         self.assertIn("[kimi-2] user [trust=owner] — sent-at:", rendered_kimi)
         self.assertIn("\n用户真实确认：继续排查 Kimi 连接超时问题。", rendered_kimi)
 
+    def test_redact_new_secret_shapes(self):
+        """新增脱敏形态回归：JWT/Bearer/GitHub 家族/GitLab/Slack/Google/Stripe/私钥块变体。"""
+        redact = export_sessions.redact_secrets
 
-if __name__ == "__main__":
-    unittest.main()
+        # 1. JWT：完整三段式（含真实 sig）
+        jwt_full = "curl http://172.30.0.4/api/me -H 'Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhZG1pbiIsInJvbGUiOiJhZG1pbiJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c'"
+        out = redact(jwt_full)
+        self.assertIn("[REDACTED:JWT]", out)
+        self.assertNotIn("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", out)
+
+        # 2. JWT：换行截断只剩 header.payload 两段（2026-12-01 dsh 真实泄漏形态）
+        jwt_trunc = 'INFO: 172.30.0.4 - "GET /api/notifications/stream?token=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhZG1pbiIsInJvbGUiOiJhZG1pbiIsInZlciI'
+        out = redact(jwt_trunc)
+        self.assertIn("[REDACTED:JWT]", out)
+        self.assertNotIn("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", out)
+
+        # 3. Bearer token（凭证混数字；纯单词测试桩不应被误杀）
+        out = redact("Authorization: Bearer 42lXJET37Bx1jQcX7eD2F36754C74f798552DcDdBb4e1c7c")
+        self.assertIn("[REDACTED:BEARER_TOKEN]", out)
+        self.assertNotIn("42lXJET37Bx1", out)
+        out = redact('if got := r.Header.Get("Authorization"); got != "Bearer local-test-key" {')
+        self.assertNotIn("[REDACTED:BEARER_TOKEN]", out)
+
+        # 4. GitHub token 家族 + fine-grained PAT
+        for token, marker in [
+            ("gho_16charsTOKEN1234567890abcd", "gho_"),
+            ("ghu_16charsTOKEN1234567890abcd", "ghu_"),
+            ("ghs_16charsTOKEN1234567890abcd", "ghs_"),
+            ("ghr_16charsTOKEN1234567890abcd", "ghr_"),
+            ("github_pat_1111111111111111111111_2222222222222222222222", "github_pat_"),
+        ]:
+            out = redact(f"token: {token}")
+            self.assertIn("[REDACTED:", out, token)
+            self.assertNotIn(token, out)
+
+        # 5. GitLab PAT / Slack token / Slack webhook / Google API key / Stripe live key
+        cases = [
+            ("gitlab token: glpat-12345678901234567890", "glpat-", "[REDACTED:GITLAB_TOKEN]"),
+            ("slack: xoxb-1234567890-1234567890-1234567890", "xoxb-", "[REDACTED:SLACK_TOKEN]"),
+            (
+                "hook: https://hooks.slack.com/services/T00000000/B00000000/PLACEHOLDER-NOT-A-REAL-WEBHOOK",
+                "hooks.slack.com/services/T00000000",
+                "[REDACTED:SLACK_WEBHOOK]",
+            ),
+            ("google: AIza123456789012345678901234567890ABCDEFGH", "AIza12", "[REDACTED:GOOGLE_API_KEY]"),
+            ("stripe: sk_live_AbCdEfGhIjKlMnOp12345", "sk_live_", "[REDACTED:STRIPE_KEY]"),
+            ("stripe: rk_live_AbCdEfGhIjKlMnOp12345", "rk_live_", "[REDACTED:STRIPE_KEY]"),
+        ]
+        for text, needle, marker in cases:
+            out = redact(text)
+            self.assertIn(marker, out, text)
+            self.assertNotIn(needle, out, text)
+
+        # 6. 私钥块形态：OPENSSH / 裸 PKCS#8 / PGP BLOCK / 截断无 END 的半块
+        for pem, needle in [
+            ("-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXkAAAAA\n-----END OPENSSH PRIVATE KEY-----", "b3BlbnNzaC"),
+            ("-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg\n-----END PRIVATE KEY-----", "MIIEvQIBADANBg"),
+            ("-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQcBAAAA\n-----END PGP PRIVATE KEY BLOCK-----", "lQcBAAAA"),
+            ("-----BEGIN EC PRIVATE KEY-----\nMHQCAQEEIAAAA", "MHQCAQEEIAAAA"),  # 截断无 END
+        ]:
+            out = redact(pem)
+            self.assertIn("[REDACTED:PRIVATE_KEY]", out, pem)
+            self.assertNotIn(needle, out, pem)
+
+        # 7. Anthropic 新前缀（sk-ant-/sk-proj-）在泛化 sk- 之前被正确吞整段
+        out = redact("key=sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAA")
+        self.assertIn("[REDACTED:SK_KEY]", out)
+        self.assertNotIn("sk-ant-api03", out)
+
+    def test_redact_does_not_hit_plain_base64(self):
+        """反例回归：普通 base64 / 纯单词 Bearer 不被误杀（JWT 正则要求 ≥2 段点分且每段 ≥10 字符）。"""
+        redact = export_sessions.redact_secrets
+
+        # 单段 base64（'{"' 的 base64 前缀 eyJ 开头，但没有点分三段结构）
+        keep_cases = [
+            "base64: eyJsaXN0IjpbMV19",
+            "data:image/png;base64,eyJpbWFnZSI6MTIzNDU2Nzg5MH0",  # data URI 单段
+            "payload ewogICJtZXNzYWdlIjogImhpIgp9",  # 非 eyJ 开头
+            "SGVsbG8gd29ybGQgd29ybGQgd29ybGQ=",  # 普通 base64
+            "Bearer local-test-key",  # 纯字母单词测试桩（无数字）
+            "Bearer sk-a…(len7)…(len33)",  # 已打码的截断形态
+            "the quick brown sk-jumps over",  # 短 sk- 前缀单词
+        ]
+        for text in keep_cases:
+            out = redact(text)
+            self.assertNotIn("[REDACTED:", out, f"false positive on: {text!r}")
+
+        # 边界：两段但第二段不足 10 字符（非 JWT 结构）不杀
+        out = redact("file v1.2.3 eyJhbGciOiJIUzI1NiJ9.alpha")
+        self.assertNotIn("[REDACTED:JWT]", out)
+        self.assertIn("eyJhbGciOiJIUzI1NiJ9.alpha", out)
+
+        # 端到端：含 JWT 的会话导出后原文不再含 token
+        sess_path = self.roots["claude"] / "-Users-me-chat-adapter" / "jwt-s1.jsonl"
+        write_jsonl(
+            sess_path,
+            [
+                {
+                    "type": "user",
+                    "timestamp": "2026-11-27T09:00:00Z",
+                    "sessionId": "jwt-s1",
+                    "cwd": "/Users/me/chat-adapter",
+                    "message": {"role": "user", "content": "请用这个 token 连一下通知流并看日志。"},
+                },
+                {
+                    "type": "assistant",
+                    "timestamp": "2026-11-27T09:01:00Z",
+                    "sessionId": "jwt-s1",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": "已连接：GET /api/notifications/stream?token=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhZG1pbiIsInJvbGUiOiJhZG1pbiIsInZlciI",
+                            }
+                        ],
+                    },
+                },
+            ],
+            self.idle_time,
+        )
+        rep = export_sessions.export_sessions(
+            kb_dir=self.kb, sources=("claude",), roots=self.roots, now=self.now, min_chars=50
+        )
+        self.assertEqual(len(rep.exported), 1)
+        txt = rep.exported[0].files[0].read_text(encoding="utf-8")
+        self.assertIn("[REDACTED:JWT]", txt)
+        self.assertNotIn("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", txt)
+
+    def test_redact_existing_script_rescans_transcripts(self):
+        """一次性重脱敏脚本回归：扫全部导出产物、跳过 .md、写回幂等。"""
+        import redact_existing
+
+        tr = self.kb / ".dream" / "transcripts"
+        tr.mkdir(parents=True, exist_ok=True)
+        # 1. 脏 transcript（无 .txt 后缀的历史分片形态）+ 干净文件 + 不该被扫的手写 .md
+        dirty = tr / "2026-12-01-dsh-session-abc123.part1of2"
+        dirty.write_text(
+            "GET /api/notifications/stream?token=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+            ".eyJzdWIiOiJhZG1pbiIsInJvbGUiOiJhZG1pbiJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV\n",
+            encoding="utf-8",
+        )
+        clean = tr / "2026-12-02-clean.txt"
+        clean.write_text("普通会话内容，无密钥。\n", encoding="utf-8")
+        note = tr / "2026-12-03-manual.md"
+        note.write_text("手写笔记，含假密钥 glpat-12345678901234567890 不应被动。\n", encoding="utf-8")
+
+        # 2. 实跑（写回）
+        import contextlib
+        import io
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = redact_existing.main(["--kb-dir", str(self.kb)])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn(dirty.name, out)
+        self.assertIn("[REDACTED:JWT]x1", out)
+        self.assertNotIn(clean.name, out)
+        self.assertNotIn(note.name, out)
+        self.assertEqual(
+            dirty.read_text(encoding="utf-8"),
+            "GET /api/notifications/stream?token=[REDACTED:JWT]\n",
+        )
+        self.assertIn("glpat-12345678901234567890", note.read_text(encoding="utf-8"))
+
+        # 3. 幂等：再跑一遍应报 "already clean" 且不改任何文件
+        buf2 = io.StringIO()
+        with contextlib.redirect_stdout(buf2):
+            rc2 = redact_existing.main(["--kb-dir", str(self.kb)])
+        self.assertEqual(rc2, 0)
+        self.assertIn("no changes needed", buf2.getvalue())
+
