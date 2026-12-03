@@ -1102,6 +1102,41 @@ def run_check_diff(
 # 子命令 3: undo
 # ---------------------------------------------------------------------------
 
+def find_stale_active_runs(kb_dir: Path, status_path: Optional[Path] = None) -> List[str]:
+    """找出"被外力中断"的运行留下的未回滚快照 run_id（按时间升序）。
+
+    判定：快照 undone=False 且其 created_at 晚于 last-auto-run.json 的 timestamp。
+    正常运行无论成功/失败/idle 都会 write_status；若某快照创建后从未写过任何状态，
+    说明进程在 write_status 之前被外力杀死（如运行中脚本被修改导致 bash 解释器崩溃、
+    机器重启、kill -9），EXIT trap 不可靠，快照会永久停留在 active 且知识库处于半成品状态。
+    成功运行的快照同样 undone=False，但其 created_at 早于随后的 success 状态写入，故不会误判。
+    """
+    if status_path is None:
+        status_path = kb_dir / ".dream" / "last-auto-run.json"
+    status_ts = _load_json(status_path, {})
+    if not isinstance(status_ts, dict):
+        return []
+    ts_raw = status_ts.get("timestamp")
+    ts = _parse_iso(ts_raw) if isinstance(ts_raw, str) else None
+    index_data = _load_history_index(kb_dir)
+    stale: List[str] = []
+    for entry in index_data.get("runs", []):
+        if not isinstance(entry, dict) or entry.get("undone"):
+            continue
+        rid = entry.get("run_id")
+        created = entry.get("created_at")
+        if not rid or not isinstance(created, str):
+            continue
+        created_dt = _parse_iso(created)
+        if created_dt is None:
+            continue
+        # 无 status 文件时，任何 active 快照都无法证明其运行正常收尾 → 视为 stale
+        if ts is None or created_dt > ts:
+            if (_runs_dir(kb_dir) / rid / "manifest.json").is_file():
+                stale.append(rid)
+    return stale
+
+
 def run_undo(
     kb_dir: Path,
     run_id: Optional[str] = None,
@@ -2081,6 +2116,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_salv.add_argument("target_hash", nargs="?", default=None, help="条目 hash 或唯一前缀")
 
+    p_stale = sub.add_parser(
+        "stale-active",
+        help="列出被外力中断的运行留下的未回滚快照 run_id（每行一个，供 always_on 自动收尾）",
+    )
+    p_stale.add_argument("--kb-dir", default=argparse.SUPPRESS)
+
     return parser
 
 
@@ -2090,6 +2131,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     kb_dir = Path(args.kb_dir).expanduser().resolve() if args.kb_dir else _default_kb_dir().resolve()
 
     try:
+        if args.cmd == "stale-active":
+            for rid in find_stale_active_runs(kb_dir):
+                print(rid)
+            return 0
+
         if args.cmd == "snapshot":
             manifest = run_snapshot(kb_dir, args.run_id)
             print(f"snapshot: run_id={manifest['run_id']} files={manifest['file_count']}")

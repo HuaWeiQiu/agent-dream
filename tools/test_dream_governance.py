@@ -238,6 +238,78 @@ class DreamGovernanceTestCase(unittest.TestCase):
     # ------------------------------------------------------------------
     # 4. undo 正常恢复 + 人工修改冲突拦截 + --force 覆盖
     # ------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # stale-active: snapshot left active by an externally-killed run must be
+    # detectable so always_on can roll it back on next start.
+    # ------------------------------------------------------------------
+    def test_stale_active_detects_interrupted_run_but_not_completed_one(self):
+        self.write_rel("projects/demo-app/note-a.md", _make_note("note-a", "原始内容 A。" * 5))
+        status_path = self.kb / ".dream" / "last-auto-run.json"
+
+        def write_status_ts(ts: str) -> None:
+            status_path.parent.mkdir(parents=True, exist_ok=True)
+            status_path.write_text(json.dumps({"timestamp": ts, "status": "x"}), encoding="utf-8")
+
+        # Case 1: no status file at all -> an active snapshot cannot prove its run
+        # ever finished -> stale
+        rc, _, _ = self.run_cli("snapshot", "--run-id", "run-stale-1")
+        self.assertEqual(rc, 0)
+        rc, out, _ = self.run_cli("stale-active")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.split(), ["run-stale-1"])
+
+        # Case 2: status written BEFORE the snapshot (snapshot newer) -> the run
+        # that created the snapshot never wrote any status -> interrupted -> stale
+        write_status_ts("2026-01-01T00:00:00+00:00")
+        rc, out, _ = self.run_cli("stale-active")
+        self.assertEqual(out.split(), ["run-stale-1"], out)
+
+        # Case 3: status written AFTER the snapshot (normal success/fail path) ->
+        # the run finished on its own -> NOT stale
+        future = (datetime.datetime.now().astimezone() + datetime.timedelta(minutes=5)).isoformat(timespec="seconds")
+        write_status_ts(future)
+        rc, out, _ = self.run_cli("stale-active")
+        self.assertEqual(out.strip(), "", out)
+
+        # Case 4: once undone it is never stale again
+        write_status_ts("2026-01-01T00:00:00+00:00")
+        rc, out, _ = self.run_cli("undo", "--force")
+        self.assertEqual(rc, 0, out)
+        rc, out, _ = self.run_cli("stale-active")
+        self.assertEqual(out.strip(), "", out)
+
+        # Case 5: mixed tz forms must compare correctly (local -08:00 vs UTC)
+        write_status_ts("2026-01-01T00:00:00-08:00")  # = 08:00Z, still before snapshot
+        rc, _, _ = self.run_cli("snapshot", "--run-id", "run-stale-2")
+        self.assertEqual(rc, 0)
+        write_status_ts((datetime.datetime.now().astimezone() - datetime.timedelta(seconds=30)).isoformat(timespec="seconds"))
+        rc, out, _ = self.run_cli("stale-active")
+        self.assertEqual(out.split(), ["run-stale-2"], out)
+
+    def test_stale_active_does_not_report_missing_manifest(self):
+        status_path = self.kb / ".dream" / "last-auto-run.json"
+        status_path.parent.mkdir(parents=True, exist_ok=True)
+        status_path.write_text(
+            json.dumps({"timestamp": "2026-01-01T00:00:00+00:00", "status": "x"}), encoding="utf-8"
+        )
+        # index entry whose manifest dir was removed -> not actionable, must be skipped
+        gov._atomic_write_json(
+            gov._history_index_path(self.kb),
+            {
+                "version": 1,
+                "runs": [
+                    {
+                        "run_id": "ghost-run",
+                        "created_at": "2026-06-01T00:00:00+00:00",
+                        "undone": False,
+                    }
+                ],
+            },
+        )
+        rc, out, _ = self.run_cli("stale-active")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.strip(), "", out)
+
     def test_undo_restores_and_blocks_on_manual_conflict_until_force(self):
         orig_a = _make_note("note-a", "原始内容 A。" * 5)
         orig_b = _make_note("note-b", "原始内容 B。" * 5)

@@ -12,6 +12,10 @@
 #   dream_always_on.sh --force      # 跳过 MIN_HOURS 间隔限制，但保留锁、阈值与预算上限
 #   dream_always_on.sh --status         # 查看上次自动运行状态、pending 队列、熔断与 launchd 状态
 #   dream_always_on.sh --reset-breaker  # 手动重置连续失败熔断器并清零失败计数
+#
+# 模型预检：导出/快照/Analyzer 之前，先用同一 runner+model 对 analyzer/organizer 各发一个最小
+#   请求（DREAM_PREFLIGHT_MODELS=1 默认开；同模型去重只探一次）。任一失败即 model_unavailable 退出：
+#   不导出、不建快照、不烧 analyzer token、pending.json 原样保留；失败计入熔断器。
 set -euo pipefail
 
 export PATH="${PATH:+${PATH}:}/opt/homebrew/bin:$HOME/.local/bin:$HOME/.kimi-code/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -57,6 +61,9 @@ MAX_BYTES="${MAX_BYTES:-120000}"
 MAX_CONSECUTIVE_FAILURES="${MAX_CONSECUTIVE_FAILURES:-5}"     # 连续失败自动熔断阈值（0=关闭熔断）
 MAX_SHRINK_RATIO="${MAX_SHRINK_RATIO:-0.25}"                   # 治理闸门允许的单笔记最大萎缩比例
 DREAM_NOTIFY="${DREAM_NOTIFY:-1}"                              # 熔断时 macOS 本地通知开关（0=关闭）
+DREAM_PREFLIGHT_MODELS="${DREAM_PREFLIGHT_MODELS:-1}"          # 导出/快照前先探测 analyzer+organizer 模型可用性（0=关闭）
+DREAM_PREFLIGHT_TIMEOUT_SEC="${DREAM_PREFLIGHT_TIMEOUT_SEC:-90}"  # 单个模型探测的最长等待秒数
+DREAM_PREFLIGHT_BUDGET_USD="${DREAM_PREFLIGHT_BUDGET_USD:-0.02}"   # 单个模型探测的预算上限（USD）
 
 # 可选本地/远程 Embedding 参数（默认 off，零外部依赖；export 给 dream_brain.py build --prune）
 export DREAM_EMBED_PROVIDER="${DREAM_EMBED_PROVIDER:-off}"
@@ -101,7 +108,10 @@ mkdir -p "$DREAM_DIR" "$LOGS_DIR"
 write_status() {
   local st="$1"
   local msg="$2"
-  local extra_json="${3:-{}}"
+  # 注意：不能写 ${3:-{}}——bash 在默认值里遇嵌套花括号会多吞一个 }，导致
+  # 调用方传入的合法 JSON（如 {"model_probe":{...}}）被追加成非法 JSON 而静默丢弃。
+  local extra_json="${3:-}"
+  if [ -z "$extra_json" ]; then extra_json="{}"; fi
   local newly_opened
   newly_opened=$(python3 - "$STATUS_FILE" "$st" "$msg" "$extra_json" "$MAX_CONSECUTIVE_FAILURES" << 'PY'
 import datetime, json, os, sys
@@ -137,6 +147,7 @@ SUCCESS_STATUSES = {"success", "partial_success", "breaker_reset"}
 IDLE_STATUSES = {"idle_interval", "idle_below_threshold", "idle_empty_export"}
 FAIL_STATUSES = {
     "error_no_runner",
+    "model_unavailable",
     "analyzer_failed",
     "organizer_failed",
     "validation_failed",
@@ -209,6 +220,7 @@ if [ "$MODE" = "status" ]; then
   echo "REPO_DIR: $REPO_DIR"
   echo "ENV_FILE: $ENV_FILE ($( [ -f "$ENV_FILE" ] && echo present || echo default ))"
   echo "RUNNER:   $DREAM_RUNNER | ANALYZER_MODEL=${ANALYZER_MODEL:-<default>} | ORGANIZER_MODEL=${ORGANIZER_MODEL:-<default>}"
+  echo "PREFLIGHT: $( [ "${DREAM_PREFLIGHT_MODELS:-1}" = "1" ] && echo "on (timeout=${DREAM_PREFLIGHT_TIMEOUT_SEC:-90}s budget=\$${DREAM_PREFLIGHT_BUDGET_USD:-0.02})" || echo "off" )"
   echo "LOCK:     $( [ -d "$LOCK_DIR" ] && echo "ACTIVE (pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || echo ?))" || echo "free" )"
   python3 - "$STATUS_FILE" "$MAX_CONSECUTIVE_FAILURES" << 'PY'
 import json, sys
@@ -234,6 +246,20 @@ PY
   if [ -f "$STATUS_FILE" ]; then
     echo "--- last-auto-run.json ---"
     cat "$STATUS_FILE"
+    # 上次若是模型预检失败，单独高亮哪个模型挂了（--status 不发探测请求，不花钱）
+    python3 - "$STATUS_FILE" << 'PY'
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        d = json.load(f)
+except Exception:
+    sys.exit(0)
+probe = d.get("model_probe") if isinstance(d, dict) else None
+if isinstance(probe, dict) and d.get("status") == "model_unavailable":
+    bad = [k for k, v in probe.items() if v != "ok"]
+    print("MODEL_PROBE: " + ", ".join(f"{k}={v}" for k, v in probe.items())
+          + ("  <-- FAILED: " + ", ".join(bad) if bad else ""))
+PY
   else
     echo "last-auto-run: (none yet)"
   fi
@@ -286,6 +312,31 @@ detect_runner() {
   return 1
 }
 
+# 残留快照收尾：上次运行若被外力中断（脚本运行中被改、重启、kill -9），其快照会永远
+# 停在 active 且知识库处于半成品。EXIT trap 在这种死法下不可靠，所以这里主动收尾。
+# 必须在 idle 退出之前也能执行：否则"上次被中断 + 这次恰好没新会话"会让半成品永久滞留。
+# 若锁被持有说明有进程正在跑（它会自己收尾），跳过。
+cleanup_stale_snapshots() {
+  [ -f "$SCRIPT_DIR/dream_governance.py" ] || return 0
+  local stale
+  stale=$(python3 "$SCRIPT_DIR/dream_governance.py" --kb-dir "$KB_DIR" stale-active 2>/dev/null || true)
+  [ -n "$stale" ] || return 0
+  # "$1" == "--i-hold-lock": called from the main path after acquire_lock; skip the lock check
+  if [ "${1:-}" != "--i-hold-lock" ] && [ -d "$LOCK_DIR" ]; then
+    echo "stale snapshot(s) present but lock held; deferring cleanup to the running process: $(echo "$stale" | tr '\n' ' ')"
+    return 0
+  fi
+  echo "--- Stale snapshot cleanup (interrupted previous run) ---"
+  local sr
+  for sr in $stale; do
+    echo "stale active snapshot from an interrupted run: run_id=$sr (rolling back)"
+    # idle 路径上 stdout 尚未重定向到 dream-<ts>.log，单独留痕以便审计
+    echo "$(date '+%Y-%m-%dT%H:%M:%S%z') stale-cleanup run_id=$sr" >> "$LOGS_DIR/stale-cleanup.log"
+    python3 "$SCRIPT_DIR/dream_governance.py" --kb-dir "$KB_DIR" undo --run-id "$sr" --force || \
+      echo "WARN: stale rollback failed for $sr; continuing (manual 'dream_gate.sh undo $sr' may be needed)" >&2
+  done
+}
+
 # ---- 零 Token 预检阶段 ----
 if [ "$FORCE" -eq 0 ] && [ -f "$STATUS_FILE" ]; then
   BREAKER_CHECK=$(python3 - "$STATUS_FILE" "$MAX_CONSECUTIVE_FAILURES" << 'PY'
@@ -335,6 +386,7 @@ if [ "$FORCE" -eq 0 ] && [ "$PENDING_COUNT" -eq 0 ]; then
 fi
 
 if [ "$DUE" -eq 0 ]; then
+  [ "$DRY_RUN" -eq 0 ] && cleanup_stale_snapshots
   echo "IDLE interval (hours_since=$HOURS_SINCE < min=$MIN_HOURS, pending=0)"
   [ "$DRY_RUN" -eq 0 ] && write_status "idle_interval" "hours_since=$HOURS_SINCE < min=$MIN_HOURS"
   exit 0
@@ -364,6 +416,7 @@ PY
 fi
 
 if [ "$PENDING_COUNT" -eq 0 ] && { [ "$NEW_SESSIONS" -lt "$MIN_NEW_SESSIONS" ] || [ "$NEW_TOKENS" -lt "$MIN_NEW_TOKENS" ]; }; then
+  [ "$DRY_RUN" -eq 0 ] && cleanup_stale_snapshots
   echo "IDLE below-threshold (sessions=$NEW_SESSIONS<$MIN_NEW_SESSIONS or tokens=$NEW_TOKENS<$MIN_NEW_TOKENS)"
   [ "$DRY_RUN" -eq 0 ] && write_status "idle_below_threshold" "sessions=$NEW_SESSIONS tokens=$NEW_TOKENS" "$PREFLIGHT_JSON"
   exit 0
@@ -393,6 +446,90 @@ exec > >(tee -a "$LOG_FILE") 2>&1
 echo "=== Always-On Dream Wakeup ($RUN_TS) ==="
 echo "runner=$RUNNER analyzer_model=${ANALYZER_MODEL:-<default>} organizer_model=${ORGANIZER_MODEL:-<default>}"
 echo "pending_before=$PENDING_COUNT preflight_sessions=$NEW_SESSIONS preflight_tokens=$NEW_TOKENS"
+
+# ---- 1z. 残留快照收尾（已持锁；idle 路径上也会在退出前调用一次） ----
+cleanup_stale_snapshots --i-hold-lock
+
+# ---- 1a. 模型可用性预检：在导出/快照/烧 analyzer token 之前，先用同一 runner+model 发最小请求 ----
+# 为什么：模型 ID 在网关下线时，analyzer 仍可能正常（不同模型），要烧完全部 analyzer
+# 才在 organizer 处发现 503，再回滚。预检把这类错误前移到花任何大钱之前。
+PREFLIGHT_PROBE_MARKER="AGENT_DREAM_PREFLIGHT_PROBE"
+run_with_timeout() {
+  local secs="$1"; shift
+  # macOS 无 GNU timeout；perl alarm 在 macOS/Linux 均自带
+  perl -e 'alarm shift; exec @ARGV or die "exec failed: $!"' -- "$secs" "$@" 2>/dev/null
+}
+probe_model() {
+  local role="$1"
+  local model="$2"
+  local out rc
+  if [ "$RUNNER" = "claude" ]; then
+    local cmd=(claude -p --no-session-persistence --output-format text)
+    if [ -n "$DREAM_PREFLIGHT_BUDGET_USD" ] && [ "$DREAM_PREFLIGHT_BUDGET_USD" != "0" ]; then
+      cmd+=(--max-budget-usd "$DREAM_PREFLIGHT_BUDGET_USD")
+    fi
+    [ -n "$model" ] && cmd+=(--model "$model")
+    out=$(printf '%s' "$PREFLIGHT_PROBE_MARKER: reply with exactly OK and nothing else." \
+      | AGENT_DREAM_NO_HOOK=1 run_with_timeout "$DREAM_PREFLIGHT_TIMEOUT_SEC" "${cmd[@]}" 2>&1)
+    rc=$?
+  elif [ "$RUNNER" = "codex" ]; then
+    local cmd=(codex exec --skip-git-repo-check -s read-only)
+    [ -n "$model" ] && cmd+=(-m "$model")
+    cmd+=(-)
+    out=$(printf '%s' "$PREFLIGHT_PROBE_MARKER: reply with exactly OK and nothing else." \
+      | run_with_timeout "$DREAM_PREFLIGHT_TIMEOUT_SEC" "${cmd[@]}" 2>&1)
+    rc=$?
+  else
+    echo "ERROR: unsupported runner $RUNNER" >&2
+    return 1
+  fi
+  if [ "$rc" -ne 0 ]; then
+    echo "MODEL_PROBE_FAIL role=$role model=${model:-<default>} rc=$rc" >&2
+    printf '%s' "$out" | tail -n 3 | sed 's/^/    /' >&2
+    return 1
+  fi
+  echo "MODEL_PROBE_OK role=$role model=${model:-<default>}"
+}
+
+preflight_models() {
+  [ "${DREAM_PREFLIGHT_MODELS:-1}" = "1" ] || { echo "model preflight disabled (DREAM_PREFLIGHT_MODELS=0)"; return 0; }
+  echo "--- Model Preflight ---"
+  local probe_list=() seen="" spec role model
+  # analyzer 与 organizer 同模型时只探一次；去重键用 model（空=default 用 <default>）
+  for spec in "analyzer:$ANALYZER_MODEL" "organizer:$ORGANIZER_MODEL"; do
+    role="${spec%%:*}"
+    model="${spec#*:}"
+    local key="${model:-<default>}"
+    case ",$seen," in *",$key,"*) continue ;; esac
+    seen="$seen,$key"
+    probe_list+=("$role|$model")
+  done
+  local results=() failed=0
+  for spec in "${probe_list[@]}"; do
+    role="${spec%%|*}"
+    model="${spec#*|}"
+    if probe_model "$role" "$model"; then
+      results+=("\"${role}\":\"ok\"")
+    else
+      results+=("\"${role}\":\"fail\"")
+      failed=1
+    fi
+  done
+  # 用逗号拼接 JSON 键值对（bash 3.2 无 mapfile/join，手工拼）
+  local probe_json="{" idx=0
+  for r in "${results[@]}"; do
+    [ "$idx" -gt 0 ] && probe_json+=","
+    probe_json+="$r"
+    idx=$((idx + 1))
+  done
+  probe_json+="}"
+  if [ "$failed" -ne 0 ]; then
+    echo "ERROR: model preflight failed; aborting BEFORE export/snapshot/analyzer. pending.json untouched." >&2
+    write_status "model_unavailable" "model preflight failed; no tokens spent on analyzer" "{\"model_probe\":$probe_json}"
+    exit 1
+  fi
+}
+preflight_models
 
 # ---- 1. 导出增量会话（如无遗留 pending） ----
 if [ "$PENDING_COUNT" -eq 0 ]; then

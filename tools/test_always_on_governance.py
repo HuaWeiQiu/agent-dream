@@ -16,6 +16,7 @@ import stat
 import subprocess
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 
@@ -157,12 +158,34 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
             import os, pathlib, sys, time
 
             prompt = sys.stdin.read()
+            mode = {mode!r}
+            probe_marker = "AGENT_DREAM_PREFLIGHT_PROBE"
+            is_probe = probe_marker in prompt
+            argv = " ".join(sys.argv[1:])
+            if is_probe:
+                # extract --model value for per-model probe behavior
+                model = ""
+                if "--model" in sys.argv:
+                    i = sys.argv.index("--model")
+                    if i + 1 < len(sys.argv):
+                        model = sys.argv[i + 1]
+                with open({str(self.call_log)!r}, "a", encoding="utf-8") as f:
+                    f.write("probe:" + (model or "<default>") + "\\n")
+                # 'probe_fail_model' mode: fail only when --model matches PROBE_FAIL_MODEL env
+                if mode == "probe_fail_model":
+                    bad = os.environ.get("PROBE_FAIL_MODEL", "")
+                    if model and model == bad:
+                        sys.stderr.write("mock claude simulated 503 for " + model + "\\n")
+                        sys.exit(1)
+                sys.stdout.write("OK\\n")
+                sys.exit(0)
+            # 'fail' / 'ok' / destructive modes: probe always passes so existing
+            # tests keep their analyzer_failed/organizer_failed semantics.
             is_org = "现在开始整理共享记忆目录" in prompt
             role = "organizer" if is_org else "analyzer"
             with open({str(self.call_log)!r}, "a", encoding="utf-8") as f:
                 f.write(role + "\\n")
 
-            mode = {mode!r}
             if mode == "fail":
                 sys.stderr.write("mock claude simulated failure\\n")
                 sys.exit(1)
@@ -197,6 +220,8 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
         env["MAX_CONSECUTIVE_FAILURES"] = "2"
         env["MAX_SHRINK_RATIO"] = "0.25"
         env["PATH"] = f"{self.mock_bin}:{env.get('PATH', '')}"
+        if getattr(self, "_probe_fail_model", None):
+            env["PROBE_FAIL_MODEL"] = self._probe_fail_model
         if extra:
             env.update(extra)
         return env
@@ -225,6 +250,26 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
             return 0
         return len([ln for ln in self.call_log.read_text(encoding="utf-8").splitlines() if ln.strip()])
 
+    def _probe_lines(self) -> list[str]:
+        if not self.call_log.is_file():
+            return []
+        return [ln for ln in self.call_log.read_text(encoding="utf-8").splitlines() if ln.startswith("probe:")]
+
+    def _probe_call_count(self) -> int:
+        return len(self._probe_lines())
+
+    def _analyzer_org_call_count(self) -> int:
+        """Count only analyzer/organizer invocations (model-preflight probes excluded)."""
+        if not self.call_log.is_file():
+            return 0
+        return len(
+            [
+                ln
+                for ln in self.call_log.read_text(encoding="utf-8").splitlines()
+                if ln.strip() in ("analyzer", "organizer")
+            ]
+        )
+
     # ------------------------------------------------------------------
     # 1. Circuit breaker trips at MAX_CONSECUTIVE_FAILURES=2 & blocks runs
     # ------------------------------------------------------------------
@@ -249,8 +294,10 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
         self.assertTrue(st2["circuit_open"])
         self.assertTrue(st2.get("circuit_opened_at"))
 
-        calls_after_open = self._claude_call_count()
+        calls_after_open = self._analyzer_org_call_count()
         self.assertEqual(calls_after_open, 2)
+        # each failing run probed the model once before spending analyzer tokens
+        self.assertEqual(self._probe_call_count(), 2)
 
         # Subsequent normal run without --force -> CIRCUIT_OPEN, rc=0, runner NOT called
         r3 = self._run_always_on()
@@ -259,13 +306,13 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
             "CIRCUIT_OPEN consecutive_failures=2 max=2 last_status=analyzer_failed — fix root cause then run --reset-breaker or --force",
             r3.stdout,
         )
-        self.assertEqual(self._claude_call_count(), calls_after_open)
+        self.assertEqual(self._claude_call_count(), calls_after_open + 2)
 
         # --dry-run while open also prints CIRCUIT_OPEN and exits 0
         r4 = self._run_always_on(["--dry-run"])
         self.assertEqual(r4.returncode, 0, r4.stdout + r4.stderr)
         self.assertIn("CIRCUIT_OPEN consecutive_failures=2 max=2 last_status=analyzer_failed", r4.stdout)
-        self.assertEqual(self._claude_call_count(), calls_after_open)
+        self.assertEqual(self._claude_call_count(), calls_after_open + 2)
 
     # ------------------------------------------------------------------
     # 2. Idle statuses MUST NOT clear consecutive_failures
@@ -423,9 +470,14 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
             s_salv = sub.add_parser("salvage")
             s_salv.add_argument("rest", nargs="*")
 
+            sub.add_parser("stale-active")
+
             args = p.parse_args()
             kb = pathlib.Path(args.kb_dir)
             snap_root = kb / ".dream" / "snapshots"
+
+            if args.cmd == "stale-active":
+                sys.exit(0)  # stub never has stale snapshots
 
             if args.cmd == "snapshot":
                 dst = snap_root / args.run_id
@@ -496,23 +548,26 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
         self.assertIn("governance check-diff blocked and rolled back run", st["message"])
         self.assertEqual(st["consecutive_failures"], 1)
 
-        # Verify exact call sequence: snapshot -> check-diff (--max-shrink-ratio --apply-salvage) -> undo (--force)
+        # Verify exact call sequence:
+        #   stale-active (startup cleanup probe) -> snapshot -> check-diff
+        #   (--max-shrink-ratio --apply-salvage) -> undo (--force)
         calls = [json.loads(ln) for ln in gov_log.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual(len(calls), 3, calls)
-        self.assertIn("snapshot", calls[0])
-        self.assertIn("check-diff", calls[1])
-        self.assertIn("--max-shrink-ratio", calls[1])
-        self.assertIn("0.25", calls[1])
-        self.assertIn("--apply-salvage", calls[1])
-        self.assertIn("undo", calls[2])
-        self.assertIn("--force", calls[2])
+        self.assertEqual(len(calls), 4, calls)
+        self.assertIn("stale-active", calls[0])
+        self.assertIn("snapshot", calls[1])
+        self.assertIn("check-diff", calls[2])
+        self.assertIn("--max-shrink-ratio", calls[2])
+        self.assertIn("0.25", calls[2])
+        self.assertIn("--apply-salvage", calls[2])
+        self.assertIn("undo", calls[3])
+        self.assertIn("--force", calls[3])
 
         # Verify dream_gate.sh forwards history / undo / salvage even WITHOUT state.json
         (self.kb_dir / ".dream" / "state.json").unlink()
         for sub_args, expected in (
             (["history", "--limit", "3"], "HISTORY_OK limit=3"),
             (["salvage", "list"], "SALVAGE_OK list"),
-            (["undo", "--run-id", calls[0][calls[0].index("--run-id") + 1], "--force"], "UNDO_OK"),
+            (["undo", "--run-id", calls[1][calls[1].index("--run-id") + 1], "--force"], "UNDO_OK"),
         ):
             rg = subprocess.run(
                 ["/bin/bash", str(fake_tools / "dream_gate.sh"), *sub_args],
@@ -649,7 +704,9 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
         combined = r.stdout + r.stderr
         self.assertNotEqual(r.returncode, 0, combined)
         self.assertNotIn("unbound variable", combined.lower(), combined)
-        self.assertEqual(self._claude_call_count(), 0)
+        # model preflight ran (claude CLI present) but no analyzer/organizer call
+        # must happen when every pending file is missing on disk
+        self.assertEqual(self._analyzer_org_call_count(), 0)
 
         st = self._read_status()
         self.assertEqual(st["status"], "analyzer_failed")
@@ -657,6 +714,136 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
 
         pending_after = json.loads((self.kb_dir / ".dream" / "pending.json").read_text(encoding="utf-8"))
         self.assertEqual(pending_after, missing_pending)
+
+    # ------------------------------------------------------------------
+    # Model preflight: a dead organizer model must abort BEFORE spending
+    # analyzer tokens / creating a snapshot; pending.json must stay intact.
+    # ------------------------------------------------------------------
+    def _install_mock_claude_probe_fail(self, bad_model: str) -> None:
+        self._install_mock_claude("probe_fail_model")
+        self._probe_fail_model = bad_model
+
+    def test_model_preflight_failure_aborts_before_analyzer_and_counts_toward_breaker(self):
+        self._install_mock_claude("probe_fail_model")
+        r = self._run_always_on(
+            extra_env={
+                "ANALYZER_MODEL": "good-fast",
+                "ORGANIZER_MODEL": "dead-model",
+                "PROBE_FAIL_MODEL": "dead-model",
+            }
+        )
+        combined = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 1, combined)
+        self.assertIn("MODEL_PROBE_FAIL role=organizer model=dead-model", combined)
+        self.assertIn("model preflight failed", combined)
+        # no analyzer / organizer token spent, no snapshot taken
+        self.assertEqual(self._analyzer_org_call_count(), 0)
+        self.assertFalse((self.kb_dir / ".dream" / "history" / "runs").exists() and any((self.kb_dir / ".dream" / "history" / "runs").iterdir()))
+        # pending.json untouched
+        self.assertEqual(json.loads((self.kb_dir / ".dream" / "pending.json").read_text(encoding="utf-8")), [SAMPLE_TRANSCRIPT_NAME])
+        # status records which model failed and counts toward breaker
+        st = self._read_status()
+        self.assertEqual(st["status"], "model_unavailable")
+        self.assertEqual(st["consecutive_failures"], 1)
+        self.assertEqual(st["model_probe"]["organizer"], "fail")
+        self.assertEqual(st["model_probe"]["analyzer"], "ok")
+
+    def test_model_preflight_same_model_is_probed_once_and_success_proceeds(self):
+        self._install_mock_claude("ok")
+        r = self._run_always_on(extra_env={"ANALYZER_MODEL": "same", "ORGANIZER_MODEL": "same"})
+        combined = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, combined)
+        probes = self._probe_lines()
+        self.assertEqual(probes, ["probe:same"], probes)
+        # analyzer + organizer really ran after the probe passed
+        self.assertEqual(self._analyzer_org_call_count(), 2)
+        self.assertEqual(self._read_status()["status"], "success")
+
+    def test_model_preflight_can_be_disabled(self):
+        self._install_mock_claude("ok")
+        r = self._run_always_on(
+            extra_env={
+                "ORGANIZER_MODEL": "dead-model",
+                "PROBE_FAIL_MODEL": "dead-model",
+                "DREAM_PREFLIGHT_MODELS": "0",
+            }
+        )
+        combined = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, combined)
+        self.assertIn("model preflight disabled", combined)
+        self.assertEqual(self._probe_call_count(), 0)
+        self.assertEqual(self._read_status()["status"], "success")
+
+    def test_status_highlights_failed_model_probe(self):
+        self._install_mock_claude("probe_fail_model")
+        self._run_always_on(
+            extra_env={
+                "ORGANIZER_MODEL": "dead-model",
+                "PROBE_FAIL_MODEL": "dead-model",
+            }
+        )
+        r = self._run_always_on(["--status"])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("PREFLIGHT: on", r.stdout)
+        self.assertIn("MODEL_PROBE: analyzer=ok, organizer=fail  <-- FAILED: organizer", r.stdout)
+
+    def test_interrupted_run_snapshot_is_rolled_back_on_next_start(self):
+        """Simulate a run killed externally after snapshot+analyzer but before any
+        write_status: the next start must detect the stale active snapshot, roll it
+        back (restoring the KB), and only then proceed."""
+        self._install_mock_claude("ok")
+        # 1) previous "good" run finishes normally so status timestamp is set
+        r0 = self._run_always_on()
+        self.assertEqual(r0.returncode, 0, r0.stdout + r0.stderr)
+        rules_path = self.kb_dir / "projects" / "demo" / "rules.md"
+        original_rules = rules_path.read_text(encoding="utf-8")
+
+        # 2) simulate an interrupted run: take a snapshot NEWER than status, then
+        #    mutate the KB like a half-finished analyzer would, without writing status
+        time.sleep(1.1)  # status/created_at have 1s resolution: cross a second boundary first
+        run_id = datetime.datetime.now().strftime("%Y-%m-%d-%H%M%S")
+        gov = REAL_GOVERNANCE_PY
+        snap = subprocess.run(
+            ["python3", str(gov), "--kb-dir", str(self.kb_dir), "snapshot", "--run-id", run_id],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(snap.returncode, 0, snap.stdout + snap.stderr)
+        rules_path.write_text(original_rules + "\nHalf-finished analyzer edit.\n", encoding="utf-8")
+        half_note = self.kb_dir / "projects" / "demo" / "half-done.md"
+        half_note.write_text(
+            "---\nname: half-done\ndescription: half\nmetadata:\n  source_document: 2026-12-02-sample.txt\n"
+            "  source_quote: \"Always verify checksums before truncating write-ahead logs.\"\n"
+            "  valid_from: 2026-12-02\n  confidence: high\n---\nHalf done.\n",
+            encoding="utf-8",
+        )
+        stale = subprocess.run(
+            ["python3", str(gov), "--kb-dir", str(self.kb_dir), "stale-active"],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(stale.stdout.split(), [run_id], stale.stdout + stale.stderr)
+
+        # 3) next start: with no pending and no new sessions the run would be IDLE,
+        #    but stale cleanup must still happen BEFORE the idle exit (otherwise a
+        #    half-finished KB could linger forever on a quiet day).
+        self._install_mock_claude("ok")
+        r = self._run_always_on(extra_env={"MIN_HOURS": "0"})
+        combined = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, combined)
+        self.assertIn("Stale snapshot cleanup", combined)
+        self.assertIn(f"run_id={run_id} (rolling back)", combined)
+        self.assertIn("IDLE below-threshold", combined)
+        self.assertEqual(rules_path.read_text(encoding="utf-8"), original_rules)
+        self.assertFalse(half_note.exists())
+        # cleanup on the idle path must not spend any model tokens
+        self.assertEqual(self._probe_call_count(), 1)  # only the r0 probe
+        self.assertEqual(self._analyzer_org_call_count(), 2)  # only r0's analyzer+organizer
+        self.assertEqual(self._read_status()["status"], "idle_below_threshold")
+        self.assertIn(f"stale-cleanup run_id={run_id}", (self.kb_dir / ".dream" / "logs" / "stale-cleanup.log").read_text(encoding="utf-8"))
+
+        # 4) a second start must find nothing stale and do nothing
+        r2 = self._run_always_on(extra_env={"MIN_HOURS": "0"})
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertNotIn("Stale snapshot cleanup", r2.stdout + r2.stderr)
 
 
 if __name__ == "__main__":
