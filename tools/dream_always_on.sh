@@ -104,95 +104,12 @@ write_status() {
   local extra_json="${3:-}"
   if [ -z "$extra_json" ]; then extra_json="{}"; fi
   local newly_opened
-  newly_opened=$(python3 - "$STATUS_FILE" "$st" "$msg" "$extra_json" "$MAX_CONSECUTIVE_FAILURES" << 'PY'
-import datetime, json, os, sys
-
-path, status, msg, extra_raw, max_fail_raw = sys.argv[1:6]
-try:
-    extra = json.loads(extra_raw)
-except Exception:
-    extra = {}
-
-try:
-    max_failures = int(max_fail_raw)
-except Exception:
-    max_failures = 5
-
-prev_failures = 0
-prev_open = False
-prev_opened_at = None
-if os.path.isfile(path):
-    try:
-        with open(path, encoding="utf-8") as f:
-            prev = json.load(f)
-        if isinstance(prev, dict):
-            prev_failures = int(prev.get("consecutive_failures", 0) or 0)
-            prev_open = bool(prev.get("circuit_open", False))
-            prev_opened_at = prev.get("circuit_opened_at") or None
-    except Exception:
-        pass
-
-now_iso = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
-
-SUCCESS_STATUSES = {"success", "partial_success", "breaker_reset"}
-IDLE_STATUSES = {"idle_interval", "idle_below_threshold", "idle_empty_export"}
-FAIL_STATUSES = {
-    "error_no_runner",
-    "model_unavailable",
-    "analyzer_failed",
-    "organizer_failed",
-    "validation_failed",
-    "governance_failed",
-}
-
-newly_opened = False
-if status in SUCCESS_STATUSES:
-    consecutive_failures = 0
-    circuit_open = False
-    circuit_opened_at = None
-elif status in IDLE_STATUSES:
-    consecutive_failures = prev_failures
-    circuit_open = prev_open
-    circuit_opened_at = prev_opened_at if prev_open else None
-elif status in FAIL_STATUSES:
-    consecutive_failures = prev_failures + 1
-    if max_failures > 0 and consecutive_failures >= max_failures:
-        circuit_open = True
-        if not prev_open:
-            newly_opened = True
-            circuit_opened_at = now_iso
-        else:
-            circuit_opened_at = prev_opened_at or now_iso
-    else:
-        circuit_open = prev_open
-        circuit_opened_at = prev_opened_at if prev_open else None
-else:
-    consecutive_failures = prev_failures
-    circuit_open = prev_open
-    circuit_opened_at = prev_opened_at if prev_open else None
-
-payload = {
-    "timestamp": now_iso,
-    "status": status,
-    "message": msg,
-}
-if isinstance(extra, dict):
-    payload.update(extra)
-payload["consecutive_failures"] = consecutive_failures
-payload["circuit_open"] = circuit_open
-if circuit_open and circuit_opened_at:
-    payload["circuit_opened_at"] = circuit_opened_at
-else:
-    payload.pop("circuit_opened_at", None)
-
-tmp = f"{path}.tmp.{os.getpid()}"
-with open(tmp, "w", encoding="utf-8") as f:
-    json.dump(payload, f, ensure_ascii=False, indent=2)
-    f.write("\n")
-os.replace(tmp, path)
-print("1" if newly_opened else "0")
-PY
-  )
+  newly_opened=$(python3 "$SCRIPT_DIR/dream_ledger.py" write-status \
+    --status-file "$STATUS_FILE" \
+    --status "$st" \
+    --message "$msg" \
+    --extra-json "$extra_json" \
+    --max-failures "${MAX_CONSECUTIVE_FAILURES:-5}" 2>/dev/null || echo "0")
   if [ "${newly_opened:-0}" = "1" ] && [ "${DREAM_NOTIFY:-1}" = "1" ] && [ "$(uname -s)" = "Darwin" ] && command -v osascript >/dev/null 2>&1; then
     (
       osascript \
@@ -225,6 +142,7 @@ except Exception:
     max_f = 5
 consec = 0
 is_open = False
+data = None
 try:
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
@@ -235,6 +153,10 @@ except Exception:
     pass
 state = "open" if is_open else "closed"
 print(f"BREAKER: {state} (consecutive_failures={consec}/{max_f})")
+if isinstance(data, dict) and isinstance(data.get("last_success"), dict):
+    ls = data["last_success"]
+    dur = f" {ls['duration_sec']}s" if ls.get("duration_sec") is not None else ""
+    print(f"LAST_OK:  {ls.get('timestamp', '?')} ({ls.get('status', 'success')}{dur}) — {ls.get('message', '')}")
 PY
   python3 "$SCRIPT_DIR/export_sessions.py" --kb-dir "$KB_DIR" --list-pending | tail -n 1
   if [ -f "$STATUS_FILE" ]; then
@@ -366,7 +288,7 @@ PY
   fi
 fi
 LOCAL_SOURCES=""
-for s in claude codex antigravity kimi dsh zcode cursor; do
+for s in alma claude codex antigravity kimi dsh zcode cursor; do
   case ",$DREAM_SOURCES," in
     *,"$s",*) LOCAL_SOURCES="${LOCAL_SOURCES:+$LOCAL_SOURCES,}$s" ;;
   esac
@@ -403,7 +325,7 @@ PREFLIGHT_JSON="{}"
 NEW_SESSIONS=0
 NEW_TOKENS=0
 if [ "$PENDING_COUNT" -eq 0 ] && [ -n "$LOCAL_SOURCES" ]; then
-  PREFLIGHT_JSON=$(python3 "$SCRIPT_DIR/export_sessions.py" \
+  PREFLIGHT_JSON=$(HEARTBEAT_THREAD="${HEARTBEAT_THREAD:-}" python3 "$SCRIPT_DIR/export_sessions.py" \
     --kb-dir "$KB_DIR" \
     --sources "$LOCAL_SOURCES" \
     --dry-run \
@@ -466,8 +388,58 @@ fi
 trap release_lock EXIT
 
 RUN_TS="$(date +%Y-%m-%d-%H%M%S)"
+RUN_START_EPOCH="$(date +%s)"
+T_PREFLIGHT_SEC=0
+T_ANALYZE_SEC=0
+T_ORGANIZE_SEC=0
+T_VALIDATE_SEC=0
+T_GOVERN_SEC=0
+ROLLED_BACK=0
+RUN_TMP_DIR=""
 LOG_FILE="$LOGS_DIR/dream-$RUN_TS.log"
 exec > >(tee -a "$LOG_FILE") 2>&1
+
+record_run_ledger() {
+  local st="$1" msg="$2" a_ok="${3:-0}" a_fail="${4:-0}" v_cnt="${5:-0}" sim_cnt="${6:-0}"
+  [ -f "$SCRIPT_DIR/dream_ledger.py" ] || return 0
+  local now_ep dur rec_json
+  now_ep="$(date +%s)"
+  dur=$((now_ep - RUN_START_EPOCH))
+  [ "$dur" -lt 0 ] && dur=0
+  rec_json=$(python3 - "$RUN_TS" "$st" "$msg" "$dur" \
+    "$RUNNER_ANALYZER" "${ANALYZER_MODEL:-}" "$RUNNER_ORGANIZER" "${ORGANIZER_MODEL:-}" \
+    "$a_ok" "$a_fail" "$v_cnt" "$ROLLED_BACK" "$sim_cnt" "$LOG_FILE" \
+    "$T_PREFLIGHT_SEC" "$T_ANALYZE_SEC" "$T_ORGANIZE_SEC" "$T_VALIDATE_SEC" "$T_GOVERN_SEC" << 'PY'
+import json, sys
+a = sys.argv[1:]
+print(json.dumps({
+    "run_id": a[0],
+    "status": a[1],
+    "message": a[2],
+    "duration_sec": int(a[3]),
+    "analyzer": {"runner": a[4], "model": a[5]},
+    "organizer": {"runner": a[6], "model": a[7]},
+    "analyzed_ok": int(a[8]),
+    "analyzed_fail": int(a[9]),
+    "validated_files": int(a[10]),
+    "rolled_back": bool(int(a[11])),
+    "sim_open": int(a[12]),
+    "log_file": a[13],
+    "stage_sec": {
+        "preflight": int(a[14]),
+        "analyze": int(a[15]),
+        "organize": int(a[16]),
+        "validate": int(a[17]),
+        "govern": int(a[18]),
+    },
+}, ensure_ascii=False))
+PY
+  )
+  python3 "$SCRIPT_DIR/dream_ledger.py" append-run \
+    --kb-dir "$KB_DIR" \
+    --record-json "$rec_json" \
+    --usage-glob "${RUN_TMP_DIR:-}" >/dev/null 2>&1 || true
+}
 
 echo "=== Always-On Dream Wakeup ($RUN_TS) ==="
 echo "analyzer=${RUNNER_ANALYZER}/${ANALYZER_MODEL:-<default>} organizer=${RUNNER_ORGANIZER}/${ORGANIZER_MODEL:-<default>}"
@@ -587,18 +559,23 @@ preflight_models() {
   done
   probe_json+="}"
   if [ "$failed" -ne 0 ]; then
+    T_PREFLIGHT_SEC=$(( $(date +%s) - _t0 ))
     echo "ERROR: model preflight failed; aborting BEFORE export/snapshot/analyzer. pending.json untouched." >&2
+    record_run_ledger "model_unavailable" "model preflight failed; no tokens spent on analyzer" 0 0 0 0
     write_status "model_unavailable" "model preflight failed; no tokens spent on analyzer" "{\"model_probe\":$probe_json}"
     exit 1
   fi
 }
+_t0="$(date +%s)"
 preflight_models
+T_PREFLIGHT_SEC=$(( $(date +%s) - _t0 ))
 
 # ---- 1. 导出增量会话（如无遗留 pending） ----
 if [ "$PENDING_COUNT" -eq 0 ]; then
   KB_DIR="$KB_DIR" \
   MIN_HOURS=0 \
   DREAM_SOURCES="$DREAM_SOURCES" \
+  HEARTBEAT_THREAD="${HEARTBEAT_THREAD:-}" \
   MIN_IDLE_MINUTES="$MIN_IDLE_MINUTES" \
   MAX_LOOKBACK_DAYS="$MAX_LOOKBACK_DAYS" \
   MAX_SESSIONS="$MAX_SESSIONS" \
@@ -641,6 +618,7 @@ rollback_snapshot_if_taken() {
     echo "Rolling back governance snapshot (run_id=$RUN_TS)..." >&2
     python3 "$SCRIPT_DIR/dream_governance.py" --kb-dir "$KB_DIR" undo --run-id "$RUN_TS" --force || true
     SNAPSHOT_TAKEN=0
+    ROLLED_BACK=1
   fi
 }
 
@@ -650,6 +628,7 @@ if [ -f "$SCRIPT_DIR/dream_governance.py" ]; then
   if ! python3 "$SCRIPT_DIR/dream_governance.py" --kb-dir "$KB_DIR" snapshot --run-id "$RUN_TS"; then
     echo "ERROR: Governance snapshot failed for run $RUN_TS; aborting before Analyzer." >&2
     rollback_snapshot_if_taken
+    record_run_ledger "governance_failed" "governance snapshot failed for run $RUN_TS" 0 0 0 0
     write_status "governance_failed" "governance snapshot failed for run $RUN_TS"
     exit 1
   fi
@@ -697,7 +676,11 @@ run_llm_prompt() {
     (cd "$KB_DIR" && "${cmd[@]}")
   elif [ "$runner" = "http" ]; then
     # 沙箱化 5 文件工具 Agent 循环（glob/grep/read_file/edit_file/write_file，严格锁死在 $KB_DIR 内）
-    http_chat "$model" "$prompt_text" 900 --kb-dir "$KB_DIR" --max-turns "${DREAM_HTTP_MAX_TURNS:-36}"
+    local usage_args=()
+    if [ -n "${RUN_TMP_DIR:-}" ] && [ -d "$RUN_TMP_DIR" ]; then
+      usage_args=(--usage-file "$RUN_TMP_DIR/usage-${role}-${JOB_IDX:-0}-${RANDOM}-$$.json")
+    fi
+    http_chat "$model" "$prompt_text" 900 --kb-dir "$KB_DIR" --max-turns "${DREAM_HTTP_MAX_TURNS:-36}" ${usage_args[@]+"${usage_args[@]}"}
   else
     echo "ERROR: unsupported runner '$runner' for role $role" >&2
     return 1
@@ -705,6 +688,7 @@ run_llm_prompt() {
 }
 
 # ---- 2. Analyzer 阶段（轻量模型按并发槽位蒸馏，兼容 macOS Bash 3.2） ----
+_t_an="$(date +%s)"
 ANALYZER_TMPL="$REPO_DIR/prompts/analyzer.zh.md"
 ANALYZED_OK=()
 ANALYZED_FAIL=()
@@ -806,30 +790,43 @@ if [ "$CONC" -gt 1 ] && [ "${#PENDING_FILES[@]}" -gt 1 ] && [ "$JOB_IDX" -gt 0 ]
   done
 fi
 
+T_ANALYZE_SEC=$(( $(date +%s) - _t_an ))
 if [ "${#ANALYZED_OK[@]}" -eq 0 ]; then
   echo "ERROR: All analyzer runs failed; keeping pending.json intact." >&2
   rollback_snapshot_if_taken
+  record_run_ledger "analyzer_failed" "0/${#PENDING_FILES[@]} transcripts analyzed" 0 "${#ANALYZED_FAIL[@]}" 0 0
   write_status "analyzer_failed" "0/${#PENDING_FILES[@]} transcripts analyzed"
   exit 1
 fi
 
 # ---- 3. Organizer 阶段（强模型合并去重 + SIM 提案整理 + _index.md） ----
+_t_org="$(date +%s)"
 echo "--- Organizer ---"
 ORG_TMPL="$REPO_DIR/prompts/organizer.zh.md"
-ORG_PROMPT=$(python3 - "$ORG_TMPL" "$KB_DIR" << 'PY'
-import sys
+# 把本轮 Analyzer 新建/改动的笔记清单附给 Organizer（单写者维护 _index.md 时可直接对照补漏）
+ANALYZER_TOUCHED=$(find "$KB_DIR" -path "$KB_DIR/.dream" -prune -o -type f -name '*.md' ! -name '_index.md' -newer "$MARKER_FILE" -print | sort || true)
+ORG_PROMPT=$(python3 - "$ORG_TMPL" "$KB_DIR" "$ANALYZER_TOUCHED" << 'PY'
+import os, sys
 tmpl = open(sys.argv[1], encoding="utf-8").read()
-out = tmpl.replace("{mem_dir}", sys.argv[2])
-out += f"\n\n现在开始整理共享记忆目录 {sys.argv[2]}。严禁修改知识库目录之外的任何文件。\n"
+kb = sys.argv[2]
+touched = [os.path.relpath(p, kb) for p in sys.argv[3].splitlines() if p.strip()]
+out = tmpl.replace("{mem_dir}", kb)
+if touched:
+    out += "\n\n本轮并发分析员新建/改动的笔记清单（请确保它们均已在 `_index.md` 收录且符合 ≤200 字节指针卡约束）：\n"
+    out += "\n".join(f"- {r}" for r in touched)
+out += f"\n\n现在开始整理共享记忆目录 {kb}。严禁修改知识库目录之外的任何文件。\n"
 print(out)
 PY
 )
 if ! run_llm_prompt "organizer" "$ORGANIZER_MODEL" "$ORGANIZER_MAX_BUDGET_USD" "$ORG_PROMPT"; then
+  T_ORGANIZE_SEC=$(( $(date +%s) - _t_org ))
   echo "ERROR: Organizer failed; keeping pending.json intact." >&2
   rollback_snapshot_if_taken
+  record_run_ledger "organizer_failed" "organizer returned non-zero" "${#ANALYZED_OK[@]}" "${#ANALYZED_FAIL[@]}" 0 0
   write_status "organizer_failed" "organizer returned non-zero"
   exit 1
 fi
+T_ORGANIZE_SEC=$(( $(date +%s) - _t_org ))
 
 # ---- 3z. SIM 提案待闭环提醒（只提醒不阻塞；退出码不变） ----
 # 为什么：sim-proposals.md 的 actual_outcome 设计为"人工采纳后回填"，但没有任何
@@ -845,6 +842,7 @@ if [ -f "$KB_DIR/meta/sim-proposals.md" ]; then
 fi
 
 # ---- 4. 硬闸门校验（针对本轮所有新建/改动笔记 + _index.md） ----
+_t_val="$(date +%s)"
 echo "--- Validate (deep + strict-layout) ---"
 TOUCHED=()
 while IFS= read -r f; do
@@ -871,14 +869,17 @@ if [ "${#TOUCHED[@]}" -gt 0 ]; then
   done
 fi
 
+T_VALIDATE_SEC=$(( $(date +%s) - _t_val ))
 if [ "${#FAILED_FILES[@]}" -gt 0 ]; then
   echo "ERROR: Validation failed on ${#FAILED_FILES[@]} file(s): ${FAILED_FILES[*]}" >&2
   rollback_snapshot_if_taken
+  record_run_ledger "validation_failed" "failed files: ${FAILED_FILES[*]}" "${#ANALYZED_OK[@]}" "${#ANALYZED_FAIL[@]}" "${#TOUCHED[@]}" "$SIM_OPEN_COUNT"
   write_status "validation_failed" "failed files: ${FAILED_FILES[*]}"
   exit 1
 fi
 
 # ---- 4.5. 治理闸门（军规保护 + 萎缩比例 + 遗失块抢救；违规自动回滚） ----
+_t_gov="$(date +%s)"
 if [ -f "$SCRIPT_DIR/dream_governance.py" ]; then
   echo "--- Governance check-diff (run_id=$RUN_TS, max_shrink_ratio=$MAX_SHRINK_RATIO) ---"
   if ! python3 "$SCRIPT_DIR/dream_governance.py" \
@@ -887,12 +888,15 @@ if [ -f "$SCRIPT_DIR/dream_governance.py" ]; then
     --run-id "$RUN_TS" \
     --max-shrink-ratio "$MAX_SHRINK_RATIO" \
     --apply-salvage; then
+    T_GOVERN_SEC=$(( $(date +%s) - _t_gov ))
     echo "ERROR: Governance check-diff blocked run $RUN_TS; rolling back snapshot..." >&2
     rollback_snapshot_if_taken
+    record_run_ledger "governance_failed" "governance check-diff blocked and rolled back run $RUN_TS" "${#ANALYZED_OK[@]}" "${#ANALYZED_FAIL[@]}" "${#TOUCHED[@]}" "$SIM_OPEN_COUNT"
     write_status "governance_failed" "governance check-diff blocked and rolled back run $RUN_TS"
     exit 1
   fi
 fi
+T_GOVERN_SEC=$(( $(date +%s) - _t_gov ))
 
 # ---- 5. 标记完成 + 重建检索索引 + 日志滚动 ----
 if [ "${#ANALYZED_FAIL[@]}" -eq 0 ]; then
@@ -912,20 +916,39 @@ fi
 # 仅保留最近 14 份日志
 find "$LOGS_DIR" -type f -name 'dream-*.log' -mtime +14 -delete 2>/dev/null || true
 
-EXTRA=$(python3 - "${#ANALYZED_OK[@]}" "${#ANALYZED_FAIL[@]}" "${#TOUCHED[@]}" "$LOG_FILE" "$SIM_OPEN_COUNT" << 'PY'
+RUN_DURATION_SEC=$(( $(date +%s) - RUN_START_EPOCH ))
+[ "$RUN_DURATION_SEC" -lt 0 ] && RUN_DURATION_SEC=0
+USAGE_JSON="{}"
+if [ -n "${RUN_TMP_DIR:-}" ] && [ -d "$RUN_TMP_DIR" ] && [ -f "$SCRIPT_DIR/dream_ledger.py" ]; then
+  USAGE_JSON=$(python3 "$SCRIPT_DIR/dream_ledger.py" sum-usage --dir "$RUN_TMP_DIR" 2>/dev/null || echo "{}")
+fi
+EXTRA=$(python3 - "$RUN_TS" "${#ANALYZED_OK[@]}" "${#ANALYZED_FAIL[@]}" "${#TOUCHED[@]}" "$LOG_FILE" "$SIM_OPEN_COUNT" "$RUN_DURATION_SEC" "$USAGE_JSON" << 'PY'
 import json, sys
-print(json.dumps({
-    "analyzed_ok": int(sys.argv[1]),
-    "analyzed_fail": int(sys.argv[2]),
-    "validated_files": int(sys.argv[3]),
-    "log_file": sys.argv[4],
-    "sim_open": int(sys.argv[5]),
-}))
+d = {
+    "run_id": sys.argv[1],
+    "analyzed_ok": int(sys.argv[2]),
+    "analyzed_fail": int(sys.argv[3]),
+    "validated_files": int(sys.argv[4]),
+    "log_file": sys.argv[5],
+    "sim_open": int(sys.argv[6]),
+    "duration_sec": int(sys.argv[7]),
+}
+try:
+    u = json.loads(sys.argv[8])
+    if isinstance(u, dict) and u:
+        d["usage"] = u
+except Exception:
+    pass
+print(json.dumps(d, ensure_ascii=False))
 PY
 )
 if [ "${#ANALYZED_FAIL[@]}" -eq 0 ]; then
-  write_status "success" "distilled ${#ANALYZED_OK[@]} transcript(s), validated ${#TOUCHED[@]} file(s)" "$EXTRA"
+  FINAL_MSG="distilled ${#ANALYZED_OK[@]} transcript(s), validated ${#TOUCHED[@]} file(s)"
+  record_run_ledger "success" "$FINAL_MSG" "${#ANALYZED_OK[@]}" "${#ANALYZED_FAIL[@]}" "${#TOUCHED[@]}" "$SIM_OPEN_COUNT"
+  write_status "success" "$FINAL_MSG" "$EXTRA"
 else
-  write_status "partial_success" "ok=${#ANALYZED_OK[@]} fail=${#ANALYZED_FAIL[@]}, remaining kept in pending.json" "$EXTRA"
+  FINAL_MSG="ok=${#ANALYZED_OK[@]} fail=${#ANALYZED_FAIL[@]}, remaining kept in pending.json"
+  record_run_ledger "partial_success" "$FINAL_MSG" "${#ANALYZED_OK[@]}" "${#ANALYZED_FAIL[@]}" "${#TOUCHED[@]}" "$SIM_OPEN_COUNT"
+  write_status "partial_success" "$FINAL_MSG" "$EXTRA"
 fi
 echo "=== Always-On Dream Complete ==="

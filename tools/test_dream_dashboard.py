@@ -218,6 +218,67 @@ class WriteConfigTestCase(unittest.TestCase):
         self.assertEqual(snap["config"]["analyzer"]["model"], "glm-5.3-flash")
         self.assertEqual(snap["health"]["light"], "gray")  # 无 last-auto-run
 
+    def test_lock_held_last_success_and_runs_jsonl_merge(self) -> None:
+        import dream_ledger
+
+        # 1) .dream/.run.lock 需校验 PID 存活（死 PID 视作残留锁而非正在运行）
+        self.assertFalse(dd._lock_held(self.kb))
+        lock_dir = self.kb / ".dream" / ".run.lock"
+        lock_dir.mkdir()
+        (lock_dir / "pid").write_text(str(os.getpid()), encoding="utf-8")
+        self.assertTrue(dd._lock_held(self.kb))
+        (lock_dir / "pid").write_text("99999999", encoding="utf-8")
+        self.assertFalse(dd._lock_held(self.kb))
+        (lock_dir / "pid").unlink()
+        lock_dir.rmdir()
+
+        # 2) last_success 持久化后，即便当前状态为 idle_interval，_last_productive 仍返回上次成功
+        sp = self.kb / ".dream" / "last-auto-run.json"
+        dream_ledger.write_status(
+            sp,
+            "success",
+            "analyzed 1 file",
+            extra={"run_id": "2026-12-03-010000", "analyzed_ok": 1, "duration_sec": 35, "usage": {"total_tokens": 5000}},
+            now_iso="2026-12-03T01:00:00+08:00",
+        )
+        dream_ledger.write_status(
+            sp,
+            "idle_interval",
+            "hours_since=2 < min=20",
+            now_iso="2026-12-03T03:30:00+08:00",
+        )
+        # 3) runs.jsonl 写入一条成功 + 一条无快照的前置失败（model_unavailable）
+        dream_ledger.append_run(
+            self.kb,
+            {
+                "run_id": "2026-12-03-010000",
+                "status": "success",
+                "duration_sec": 35,
+                "stage_sec": {"preflight": 3, "analyze": 20, "organize": 10, "validate": 1, "govern": 1},
+                "usage": {"total_tokens": 5000, "cost_usd": 0.02},
+                "rolled_back": False,
+            },
+        )
+        dream_ledger.append_run(
+            self.kb,
+            {
+                "run_id": "2026-12-03-040000",
+                "status": "model_unavailable",
+                "duration_sec": 4,
+                "rolled_back": False,
+            },
+        )
+        snap = dd.collect(self.kb)
+        self.assertEqual(snap["last_productive"]["run_id"], "2026-12-03-010000")
+        self.assertEqual(snap["last_productive"]["duration_sec"], 35)
+        self.assertEqual(snap["last_success"]["run_id"], "2026-12-03-010000")
+        run_ids = [r["run_id"] for r in snap["runs"]]
+        self.assertIn("2026-12-03-040000", run_ids)
+        self.assertIn("2026-12-03-010000", run_ids)
+        ok_row = [r for r in snap["runs"] if r["run_id"] == "2026-12-03-010000"][0]
+        self.assertEqual(ok_row["duration_sec"], 35)
+        self.assertEqual(ok_row["usage"]["total_tokens"], 5000)
+
 
 if __name__ == "__main__":
     unittest.main()

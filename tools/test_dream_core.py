@@ -183,9 +183,9 @@ class DreamSimTestCase(unittest.TestCase):
 
 
 class AlmaSourceGateTestCase(unittest.TestCase):
-    """回归：dream_gate.sh 的 alma 源曾因 `cmd | python3 - <<'PY'`（heredoc 覆盖管道）从未导出任何线程。"""
+    """验证 alma 作为 export_sessions.py 一等源接入 dream_gate.sh（过滤/脱敏/trust 边界/默认启用）。"""
 
-    def test_alma_threads_filtered_and_exported_when_opted_in(self) -> None:
+    def test_alma_threads_filtered_redacted_and_exported_first_class(self) -> None:
         import json as _json
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -199,17 +199,60 @@ class AlmaSourceGateTestCase(unittest.TestCase):
             bin_dir = root / "bin"
             bin_dir.mkdir()
             threads = [
-                {"id": "t-new", "updatedAt": "2099-01-01T00:00:00Z"},
-                {"id": "t-old", "updatedAt": "2025-01-01T00:00:00Z"},
-                {"id": "t-heartbeat", "updatedAt": "2099-01-01T00:00:00Z"},
+                {"id": "t-new", "title": "Fix cache bug", "updatedAt": "2026-06-01T00:00:00Z"},
+                {"id": "t-old", "title": "Old thread", "updatedAt": "2025-01-01T00:00:00Z"},
+                {"id": "t-heartbeat", "title": "Routine check", "updatedAt": "2026-06-01T00:00:00Z"},
+                {"id": "t-hb-title", "title": "💓 Heartbeat", "updatedAt": "2026-06-01T00:00:00Z"},
             ]
+            # 拼接假 token 避免源码出现真实密钥前缀触发脱敏扫描
+            fake_pat = "github_pat_" + "A1B2C3D4E5F6G7H8I9J0K1L2"
+            msgs_payload = {
+                "messages": [
+                    {
+                        "id": "m1",
+                        "createdAt": "2026-06-01T00:00:00Z",
+                        "message": {
+                            "role": "user",
+                            "parts": [
+                                {
+                                    "type": "text",
+                                    "text": "Please inspect why the worker timed out after deploying the retry queue fix, "
+                                    + "and make sure we verify the cache invalidation path carefully. " * 3,
+                                }
+                            ],
+                        },
+                    },
+                    {
+                        "id": "m2",
+                        "createdAt": "2026-06-01T00:01:00Z",
+                        "message": {
+                            "role": "assistant",
+                            "parts": [
+                                {"type": "reasoning", "text": "internal chain of thought should be skipped"},
+                                {
+                                    "type": "tool-Bash",
+                                    "input": {"command": "env | grep TOKEN"},
+                                    "output": f"TOKEN={fake_pat}\nstatus=ok",
+                                },
+                                {
+                                    "type": "text",
+                                    "text": "Root cause confirmed: the worker retry loop lacked jitter and exhausted pool slots. "
+                                    + "Added exponential backoff with full jitter and verified under load. " * 3,
+                                },
+                            ],
+                        },
+                    },
+                ],
+                "hasMore": False,
+            }
             fake = bin_dir / "alma"
             fake.write_text(
                 "#!/usr/bin/env python3\nimport sys, json\n"
                 f"THREADS = {_json.dumps(threads)!r}\n"
+                f"MSGS = {_json.dumps(msgs_payload)!r}\n"
                 "a = sys.argv[1:]\n"
                 "if a[:2] == ['threads', '--json']:\n    print(THREADS)\n"
-                "elif a[:2] == ['thread', 'messages']:\n    print('user: hello from ' + a[2] + '\\nEND OF MESSAGE PAGES')\n",
+                "elif a[:2] == ['thread', 'messages']:\n    print(MSGS)\n",
                 encoding="utf-8",
             )
             fake.chmod(0o755)
@@ -221,6 +264,7 @@ class AlmaSourceGateTestCase(unittest.TestCase):
                     "PATH": f"{bin_dir}:{env.get('PATH', '')}",
                     "DREAM_SOURCES": "alma",
                     "MIN_HOURS": "0",
+                    "MIN_IDLE_MINUTES": "0",
                     "MAX_LOOKBACK_DAYS": "0",
                     "HEARTBEAT_THREAD": "t-heartbeat",
                 }
@@ -230,18 +274,103 @@ class AlmaSourceGateTestCase(unittest.TestCase):
                 env=env, capture_output=True, text=True, timeout=60,
             )
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            self.assertIn("EXPORTING [alma]: t-new", r.stdout, r.stdout + r.stderr)
-            self.assertNotIn("t-old", r.stdout)
-            self.assertNotIn("t-heartbeat", r.stdout.split("EXPORTING [alma]:")[1].splitlines()[0])
-            exported = list((kb / ".dream" / "transcripts").glob("*-t-new.txt"))
-            self.assertEqual(len(exported), 1)
-            self.assertIn("hello from t-new", exported[0].read_text(encoding="utf-8"))
+            self.assertIn("exported [alma]", r.stdout, r.stdout + r.stderr)
+            exported = list((kb / ".dream" / "transcripts").glob("*-alma-t-new*.txt"))
+            self.assertEqual(len(exported), 1, list((kb / ".dream" / "transcripts").iterdir()))
+            txt = exported[0].read_text(encoding="utf-8")
+            self.assertIn("[REDACTED:GH_PAT]", txt)
+            self.assertNotIn(fake_pat, txt)
+            self.assertIn("tool_result [trust=tool]", txt)
+            self.assertNotIn("internal chain of thought", txt)
             pending = _json.loads((kb / ".dream" / "pending.json").read_text(encoding="utf-8"))
             self.assertEqual(pending, [exported[0].name])
 
-    def test_alma_not_in_default_sources(self) -> None:
-        # dream.sh 尚无增量/预算/脱敏，默认不得纳入夜间导出
-        self.assertNotIn("alma", dream_config.DEFAULTS["DREAM_SOURCES"].split(","))
+    def test_alma_is_in_default_sources(self) -> None:
+        self.assertIn("alma", dream_config.DEFAULTS["DREAM_SOURCES"].split(","))
+
+
+class DreamLedgerTestCase(unittest.TestCase):
+    def test_write_status_preserves_last_success_and_breaker_semantics(self) -> None:
+        import json as _json
+        import dream_ledger
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = Path(tmp) / "last-auto-run.json"
+            opened = dream_ledger.write_status(
+                sp,
+                "success",
+                "ok 2 files",
+                extra={"run_id": "2026-12-03-010000", "analyzed_ok": 2, "duration_sec": 42},
+                max_failures=2,
+                now_iso="2026-12-03T01:00:00+08:00",
+            )
+            self.assertFalse(opened)
+            st1 = _json.loads(sp.read_text(encoding="utf-8"))
+            self.assertEqual(st1["last_success"]["run_id"], "2026-12-03-010000")
+            self.assertEqual(st1["last_success"]["duration_sec"], 42)
+
+            # idle_interval 不得覆盖 last_success，也不改变连续失败计数
+            dream_ledger.write_status(
+                sp, "idle_interval", "hours_since=2 < min=20", max_failures=2, now_iso="2026-12-03T03:30:00+08:00"
+            )
+            st2 = _json.loads(sp.read_text(encoding="utf-8"))
+            self.assertEqual(st2["status"], "idle_interval")
+            self.assertEqual(st2["last_success"]["run_id"], "2026-12-03-010000")
+
+            # 连续失败达到阈值触发熔断，但 last_success 依旧保留
+            self.assertFalse(dream_ledger.write_status(sp, "analyzer_failed", "err1", max_failures=2))
+            self.assertTrue(dream_ledger.write_status(sp, "model_unavailable", "err2", max_failures=2))
+            st3 = _json.loads(sp.read_text(encoding="utf-8"))
+            self.assertTrue(st3["circuit_open"])
+            self.assertEqual(st3["consecutive_failures"], 2)
+            self.assertEqual(st3["last_success"]["run_id"], "2026-12-03-010000")
+
+            # breaker_reset 清零熔断，保留 last_success
+            dream_ledger.write_status(sp, "breaker_reset", "manual reset", max_failures=2)
+            st4 = _json.loads(sp.read_text(encoding="utf-8"))
+            self.assertFalse(st4["circuit_open"])
+            self.assertEqual(st4["consecutive_failures"], 0)
+            self.assertEqual(st4["last_success"]["run_id"], "2026-12-03-010000")
+
+    def test_append_read_runs_rolling_cap_and_usage_aggregation(self) -> None:
+        import json as _json
+        import dream_ledger
+
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = Path(tmp)
+            for idx in range(5):
+                dream_ledger.append_run(kb, {"run_id": f"r{idx}", "status": "success"}, max_entries=3)
+            # 掺入一行损坏 JSON，read_runs 应容错跳过
+            ledger = kb / ".dream" / "runs.jsonl"
+            ledger.write_text(ledger.read_text(encoding="utf-8") + "{corrupt\n", encoding="utf-8")
+            runs = dream_ledger.read_runs(kb, limit=10)
+            self.assertEqual([r["run_id"] for r in runs], ["r4", "r3", "r2"])
+
+            u1 = kb / "u1.json"
+            u2 = kb / "u2.json"
+            u1.write_text(_json.dumps({"prompt_tokens": 100, "completion_tokens": 20, "turns": 2, "cost_usd": 0.01}), encoding="utf-8")
+            u2.write_text(_json.dumps({"prompt_tokens": 300, "completion_tokens": 50, "turns": 4, "cost_usd": 0.025}), encoding="utf-8")
+            agg = dream_ledger.aggregate_usage_files([u1, u2, kb / "missing.json"])
+            self.assertEqual(agg["prompt_tokens"], 400)
+            self.assertEqual(agg["completion_tokens"], 70)
+            self.assertEqual(agg["total_tokens"], 470)
+            self.assertEqual(agg["turns"], 6)
+            self.assertEqual(agg["calls"], 2)
+            self.assertAlmostEqual(agg["cost_usd"], 0.035, places=6)
+
+            # 非数字 --max-failures 回退到 5，不静默丢弃状态写入
+            sp2 = Path(tmp) / "status-fallback.json"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = dream_ledger.main([
+                    "write-status",
+                    "--status-file", str(sp2),
+                    "--status", "analyzer_failed",
+                    "--message", "err",
+                    "--max-failures", "not-a-number",
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(_json.loads(sp2.read_text(encoding="utf-8"))["consecutive_failures"], 1)
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@
 # 环境变量:
 #   KB_DIR              知识库根目录(默认 ~/knowledge,兼容回退 ~/Documents/Alma/knowledge)
 #   MIN_HOURS           最小间隔小时数(默认 20)
-#   DREAM_SOURCES       导出源列表(默认见 dream_config.py；alma 需显式追加)
+#   DREAM_SOURCES       导出源列表(默认见 dream_config.py，含 alma 及本地 7 源)
 #   HEARTBEAT_THREAD    要排除的 Alma 心跳线程 ID(可选)
 #   MIN_IDLE_MINUTES    活跃会话冷静期分钟数(默认 30)
 #   MAX_LOOKBACK_DAYS   停跑重启最大回看天数(默认 7)
@@ -102,64 +102,18 @@ export)
   if is_due; then
     EXPORTED_ANY=0
 
-    # 1) Alma threads（需显式把 alma 加进 DREAM_SOURCES，且本机装有 alma CLI）
-    #    注意：dream.sh 目前整线程导出，不做增量游标 / Token 预算 / REDACT 脱敏 / trust 头标，
-    #    因此 alma 不在 dream_config.py 的默认源列表里，避免夜间无预算地导出未脱敏的长线程。
-    if has_source "alma" && command -v alma >/dev/null 2>&1; then
-      THREADS=()
-      # 过滤脚本走 -c、线程 JSON 走管道：旧写法 `cmd | python3 - <<'PY'` 里 heredoc 会覆盖管道输入
-      # （shellcheck SC2259），json.load(sys.stdin) 永远读到 EOF，alma 源实际从未导出过任何线程。
-      ALMA_FILTER_PY='
-import datetime, json, sys
-try:
-    ts = json.load(sys.stdin)
-except Exception:
-    sys.exit(0)
-lr = datetime.datetime.fromisoformat(sys.argv[1])
-hb = sys.argv[2]
-lookback = int(sys.argv[3])
-if lookback > 0:
-    floor = datetime.datetime.now().astimezone() - datetime.timedelta(days=lookback)
-    if lr < floor:
-        lr = floor
-for t in ts if isinstance(ts, list) else []:
-    tid = t.get("id", "")
-    if not tid or (hb and tid == hb):
-        continue
-    up = t.get("updatedAt", "")
-    try:
-        u = datetime.datetime.fromisoformat(up.replace("Z", "+00:00")).astimezone()
-    except Exception:
-        continue
-    if u > lr:
-        print(tid)
-'
-      while IFS= read -r tid; do
-        [ -n "$tid" ] && THREADS+=("$tid")
-      done < <( (alma threads --json 2>/dev/null || true) | python3 -c "$ALMA_FILTER_PY" "$last_run" "$HEARTBEAT_THREAD" "$MAX_LOOKBACK_DAYS")
-      if [ "${#THREADS[@]}" -gt 0 ]; then
-        echo "EXPORTING [alma]: ${THREADS[*]}"
-        ALMA_OUT=$("$SCRIPT_DIR/dream.sh" "${THREADS[@]}")
-        printf '%s\n' "$ALMA_OUT"
-        ALMA_FILES=()
-        while IFS= read -r fpath; do
-          [ -n "$fpath" ] && ALMA_FILES+=("$fpath")
-        done < <(printf '%s\n' "$ALMA_OUT" | sed -n 's/^exported: \([^ ]*\) .*/\1/p')
-        if [ "${#ALMA_FILES[@]}" -gt 0 ]; then
-          python3 "$SCRIPT_DIR/export_sessions.py" --kb-dir "$KB_DIR" --add-pending "${ALMA_FILES[@]}" >/dev/null
-          EXPORTED_ANY=1
-        fi
-      fi
-    fi
-
-    # 2) 本地多源会话 (claude / codex / antigravity / kimi / dsh / zcode / cursor)
+    # 统一由 export_sessions.py 导出全部已启用来源（含 alma 与本地 7 源：增量游标/预算/脱敏/trust 边界一致）
     LOCAL_SOURCES=""
-    for s in claude codex antigravity kimi dsh zcode cursor; do
+    for s in alma claude codex antigravity kimi dsh zcode cursor; do
       if has_source "$s"; then
         LOCAL_SOURCES="${LOCAL_SOURCES:+$LOCAL_SOURCES,}$s"
       fi
     done
     if [ -n "$LOCAL_SOURCES" ] && [ -f "$SCRIPT_DIR/export_sessions.py" ]; then
+      EXTRA_ARGS=()
+      if [ -n "$HEARTBEAT_THREAD" ]; then
+        EXTRA_ARGS+=(--exclude "$HEARTBEAT_THREAD")
+      fi
       OUT=$(python3 "$SCRIPT_DIR/export_sessions.py" \
         --kb-dir "$KB_DIR" \
         --sources "$LOCAL_SOURCES" \
@@ -168,7 +122,8 @@ for t in ts if isinstance(ts, list) else []:
         --max-sessions "$MAX_SESSIONS" \
         --max-est-tokens "$MAX_EST_TOKENS" \
         --max-single-session-tokens "$MAX_SINGLE_SESSION_TOKENS" \
-        --max-bytes "$MAX_BYTES")
+        --max-bytes "$MAX_BYTES" \
+        ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"})
       printf '%s\n' "$OUT"
       if ! printf '%s\n' "$OUT" | grep -q '^total: 0 session(s)'; then
         EXPORTED_ANY=1

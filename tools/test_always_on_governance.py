@@ -433,7 +433,7 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
         fake_tools = fake_repo / "tools"
         fake_tools.mkdir(parents=True)
         os.symlink(REPO_DIR / "prompts", fake_repo / "prompts")
-        for fname in ("validate.py", "export_sessions.py", "dream_config.py", "dream_sim.py", "dream_yaml.py", "dream_env.sh"):
+        for fname in ("validate.py", "export_sessions.py", "dream_config.py", "dream_sim.py", "dream_yaml.py", "dream_env.sh", "dream_ledger.py"):
             os.symlink(TOOLS_DIR / fname, fake_tools / fname)
         shutil.copy2(ALWAYS_ON_SH, fake_tools / "dream_always_on.sh")
         shutil.copy2(DREAM_GATE_SH, fake_tools / "dream_gate.sh")
@@ -1080,6 +1080,47 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
         r2 = self._run_always_on(extra_env={"MIN_HOURS": "0"})
         self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
         self.assertNotIn("Stale snapshot cleanup", r2.stdout + r2.stderr)
+
+    # ------------------------------------------------------------------
+    # 13. Phase 2: runs.jsonl ledger + persistent last_success across idle
+    # ------------------------------------------------------------------
+    def test_ledger_runs_jsonl_and_persistent_last_success_across_idle(self):
+        self._install_mock_claude("ok")
+        r_ok = self._run_always_on()
+        self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+
+        st_ok = self._read_status()
+        self.assertEqual(st_ok["status"], "success")
+        self.assertIn("last_success", st_ok)
+        ok_run_id = st_ok["last_success"]["run_id"]
+        self.assertTrue(ok_run_id)
+
+        ledger_path = self.kb_dir / ".dream" / "runs.jsonl"
+        self.assertTrue(ledger_path.is_file(), "runs.jsonl must be created on successful run")
+        rows = [json.loads(ln) for ln in ledger_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "success")
+        self.assertEqual(rows[0]["run_id"], ok_run_id)
+        self.assertFalse(rows[0]["rolled_back"])
+        self.assertIn("stage_sec", rows[0])
+
+        # 随后一次 idle_interval 不得覆盖 last_success，且 --status 展示 LAST_OK
+        r_idle = self._run_always_on(extra_env={"MIN_HOURS": "999"})
+        self.assertEqual(r_idle.returncode, 0, r_idle.stdout + r_idle.stderr)
+        st_idle = self._read_status()
+        self.assertEqual(st_idle["status"], "idle_interval")
+        self.assertEqual(st_idle["last_success"]["run_id"], ok_run_id)
+
+        r_status = self._run_always_on(args=["--status"])
+        self.assertEqual(r_status.returncode, 0, r_status.stdout + r_status.stderr)
+        self.assertIn("LAST_OK:", r_status.stdout)
+        self.assertIn(ok_run_id, r_status.stdout)
+
+        # 空白状态文件下 --status 不得报 NameError 崩溃
+        (self.kb_dir / ".dream" / "last-auto-run.json").unlink()
+        r_fresh = self._run_always_on(args=["--status"])
+        self.assertEqual(r_fresh.returncode, 0, r_fresh.stdout + r_fresh.stderr)
+        self.assertIn("BREAKER: closed", r_fresh.stdout)
 
 
 if __name__ == "__main__":

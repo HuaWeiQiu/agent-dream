@@ -27,7 +27,8 @@ $KB_DIR/                                # 默认 ~/knowledge，可用 KB_DIR 覆
     ├── state.json                      #   全局窗口 + 每会话游标（turn_count + sha256）
     ├── pending.json                    #   待蒸馏队列（部分失败时只重试未完成项）
     ├── always-on.env                   #   可选：Always-On 唤醒阈值、分级模型与可选 Embedding 配置
-    ├── last-auto-run.json              #   最近一次自动唤醒状态报告
+    ├── last-auto-run.json              #   最近一次自动唤醒状态报告（含持久保留的 last_success 与熔断状态）
+    ├── runs.jsonl                      #   结构化运行账本（最近 200 次：分阶段耗时 / usage & cost / 是否回滚）
     ├── projects.json                   #   可选：本地路径 → 标准项目名映射（防串台）
     ├── synonyms.json                   #   可选：Layer A 概念同义词组（零依赖，bootstrap 自动生成起步模板）
     ├── brain.db                        #   SQLite 脑图倒排与邻接索引（O(1) 词元点查，防大规模库退化）
@@ -54,13 +55,14 @@ tools/
   dream_brain_mcp.py       跨 Agent 零依赖 stdio MCP 服务（暴露 brain_recall / brain_read 分级防注入外壳 / brain_stats 含熔断告警 / brain_brief 开工简报 / brain_dashboard 状态快照）
   dream_dashboard.py       状态面板：一份 collect() 三种出口（--json 快照 / --serve 本地 HTTP / MCP brain_dashboard），含可编辑蒸馏配置页（写回 always-on.env，自动备份）
   dream-panel/             macOS WKWebView 原生壳（main.swift + build.sh → /Applications/dream.app）
-  dream_http_chat.py       http runner 的 OpenAI 兼容沙箱工具循环客户端（纯标准库，5 文件工具，analyzer/organizer 通用）
+  dream_http_chat.py       http runner 的 OpenAI 兼容沙箱工具循环客户端（纯标准库，5 文件工具，乐观锁 sha256 + 历史读折叠 + token 统计）
   install_launchd.sh       macOS launchd 定时唤醒一键安装/卸载/状态查询
-  export_sessions.py       多源增量导出器（Claude / Codex / Antigravity / Kimi / DSH / ZCode / Cursor，turn 头标自动注入 [trust=...] 信任层级）
-  dream.sh                 Alma thread 导出器
+  export_sessions.py       多源增量导出器（Alma / Claude / Codex / Antigravity / Kimi / DSH / ZCode / Cursor，turn 头标自动注入 [trust=...] 信任层级）
+  dream.sh                 手动按 thread-id 导出单条 Alma 对话的辅助脚本（日常增量/脱敏导出由 export_sessions.py 统一承接）
   dream_yaml.py            validate.py 与 dream_governance.py 共享的 frontmatter 解析器（唯一真源，两模块只做再导出）
   dream_config.py          导出/唤醒默认值与 KB_DIR 回退顺序的唯一来源（Python import，Bash 用 --kb-dir / --shell）
   dream_env.sh             共享环境加载器：命令行变量 > always-on.env > 默认值（env 文件写成普通赋值也不会覆盖显式传入值）
+  dream_ledger.py          Always-On 状态与结构化账本工具（原子写 last-auto-run.json 保留 last_success、追加 runs.jsonl、聚合 usage）
   dream_sim.py             SIM 提案账本解析与"待闭环"判定唯一实现（always_on / brain_brief / dashboard 共用）
   redact_existing.py       一次性重脱敏脚本（用新版 REDACT_PATTERNS 全量清洗存量 transcripts，--dry-run 预览）
   validate.py              硬闸门：溯源字段 / 跨源原文回查 / 凭证 / 断链 / 目录规范 / 瞬态噪声 / 反僵尸复生 / 陈旧度审计
@@ -99,7 +101,8 @@ prompts/
 * **防半成品**：默认 **30 分钟冷静期**（`MIN_IDLE_MINUTES=30`），正在进行中的活跃会话先不导。
 * **控 Token 与防大长会话饥饿**：停跑很久重启默认最多回看 **7 天**（`MAX_LOOKBACK_DAYS=7`）；单次受 `MAX_SESSIONS=6`、`MAX_EST_TOKENS=100000` 与单会话硬顶 `MAX_SINGLE_SESSION_TOKENS=60000` 预算保护（默认值唯一来源 `tools/dream_config.py`，手动 `dream_gate.sh export` 与夜间 Always-On 同口径，均读取 `always-on.env` 覆盖）；**遇到超大长会话不再整段饿死**，自动按预算滑动游标切出前段完整 turns 导出并停在切点，剩余 turns 下次唤醒无缝续吃；自动跳过过短/纯 429 报错会话；工具输出折叠重复行并截断；超大 transcript 按 turn 边界自动切分为 `.part1ofN`（默认 `MAX_BYTES=120000` 字节/片）。
 * **Always-On 零消耗唤醒 + 并发加速**：`tools/dream_always_on.sh` + `tools/install_launchd.sh` 遵循 Anthropic Always-On 蓝图——平时 0 token 休眠，唤醒后先做零 token 预检（间隔 + 新增会话/token 阈值），未达阈值直接退出；达标后采用分级模型（Analyzer 轻量快模型支持 `ANALYZER_CONCURRENCY=2` 并发槽位 + Organizer 强模型），且 LLM 阶段禁用 Bash 工具防止提示词注入越权。
-* **按角色 runner + 沙箱 HTTP 工具循环**：`ANALYZER_RUNNER` / `ORGANIZER_RUNNER` 可分别为分析员与收尾员指定各自的执行器（`auto | claude | codex | kimi | http`），未设置回落 `DREAM_RUNNER`，老配置无感。选择 `http` 时，[dream_http_chat.py](tools/dream_http_chat.py) 以纯 Python 标准库直连任意 OpenAI 兼容网关（`DREAM_HTTP_URL` / `DREAM_HTTP_KEY`），并向模型提供严格锁死在 `$KB_DIR` 内的 **5 个沙箱文件工具**（`glob` / `grep` / `read_file` / `edit_file` / `write_file`，禁 Bash、禁路径穿越、禁写 `.dream/`、仅允许只读 `.dream/transcripts/`），Analyzer 与 Organizer 均可完全脱离外部 CLI 独立运行。
+* **按角色 runner + 沙箱 HTTP 工具循环**：`ANALYZER_RUNNER` / `ORGANIZER_RUNNER` 可分别为分析员与收尾员指定各自的执行器（`auto | claude | codex | kimi | http`），未设置回落 `DREAM_RUNNER`，老配置无感。选择 `http` 时，[dream_http_chat.py](tools/dream_http_chat.py) 以纯 Python 标准库直连任意 OpenAI 兼容网关（`DREAM_HTTP_URL` / `DREAM_HTTP_KEY`），提供严格锁死在 `$KB_DIR` 内的 **5 个沙箱文件工具**（`glob` / `grep` / `read_file` / `edit_file` / `write_file`，禁 Bash、禁路径穿越、禁写 `.dream/`、仅允许只读 `.dream/transcripts/`），支持 **`read_file` 返回 `sha256` + `write_file` 可选 `expected_sha256` 乐观锁**、**≥2 轮前的大段 `read_file` 输出自动折叠省 token**（`--no-fold-reads` 可关）以及 `--usage-file` 汇总 token/费用。
+* **`_index.md` 单写者 + 结构化运行账本**：并发 Analyzer 阶段仅可只读 `_index.md` 并在 JSON 输出中汇报 `index_entries`，由单线程 Organizer 统一维护 `_index.md`（从根上消除并发竞态覆盖）；每次真实运行均通过 [dream_ledger.py](tools/dream_ledger.py) 向 `.dream/runs.jsonl` 写入分阶段耗时（`preflight / analyze / organize / validate / govern`）、token/费用汇总与回滚标记，并在 `last-auto-run.json` 中持久保留 `last_success`（不被后续 `idle_interval` 覆盖）。
 * **SIM 风格自进化提案账本**：借用 Google《Self-Improvement Memory》的记录格式（假设 → 预期 → 实测结果 → 验证上下文）以便跨模型迁移，但不复刻其自动评估闭环——本项目没有 benchmark，实测结果由人工回填；对反复出现的 Agent 规则/Skill 失效问题仅写入 `meta/sim-proposals.md`（状态 `pending_review`），绝不自动修改全局规则或 Skill，人工审批后再合并并回填验证结果。
 * **安全与重试**：导出期自动掩码 `sk-` / `ghp_` / `AKIA` / `PRIVATE KEY`；待蒸馏文件记入 `.dream/pending.json`，部分失败只重试未完成项。
 * **精准分类**：可选在 `$KB_DIR/.dream/projects.json` 配置路径映射，例如：

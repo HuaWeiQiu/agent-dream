@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# dream.sh — 把 thread 导出成 transcript。
+# dream.sh — 手动按 thread-id 导出单条 Alma 对话为原始 transcript（便捷辅助脚本）。
+# 日常自动/增量/预算/脱敏导出请使用 `export_sessions.py --sources alma` 或 `dream_gate.sh export`。
 # 导出结果不落在仓库里:默认写到知识库的 .dream/transcripts/,可用 KB_DIR 覆盖。
 # 注意:默认不推进 state.json 窗口(防止后续蒸馏/校验失败导致漏算),
 # 请在蒸馏 + validate.py 全过后执行 `dream_gate.sh mark-done`,或显式传 `--advance`。

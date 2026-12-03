@@ -88,27 +88,77 @@ def _sim_open(root: Path) -> Dict[str, Any]:
 def _run_history(kb: Path, limit: int = 10) -> List[Dict[str, Any]]:
     idx = _load_json(kb / ".dream" / "history" / "index.json", {})
     runs = idx.get("runs", []) if isinstance(idx, dict) else []
-    out = []
+    ledger_by_id: Dict[str, Dict[str, Any]] = {}
+    ledger_list: List[Dict[str, Any]] = []
+    try:
+        if str(SCRIPT_DIR) not in sys.path:
+            sys.path.insert(0, str(SCRIPT_DIR))
+        from dream_ledger import read_runs  # 结构化运行账本
+
+        ledger_list = read_runs(kb, limit=max(limit * 2, 20))
+        for lr in ledger_list:
+            rid = lr.get("run_id")
+            if isinstance(rid, str) and rid and rid not in ledger_by_id:
+                ledger_by_id[rid] = lr
+    except Exception:
+        pass
+
+    out: List[Dict[str, Any]] = []
+    seen_ids = {str(r.get("run_id")) for r in runs if isinstance(r, dict) and isinstance(r.get("run_id"), str) and r.get("run_id")}
     for r in runs[-limit:][::-1]:
-        out.append(
-            {
-                "run_id": r.get("run_id"),
-                "created_at": r.get("created_at"),
-                "undone": r.get("undone"),
-                "added": len(r.get("added") or []),
-                "modified": len(r.get("modified") or []),
-                "deleted": len(r.get("deleted") or []),
-                "violations": len(r.get("violations") or []),
-                "salvaged": r.get("salvaged_count"),
-                "files": {
-                    "added": [str(x) for x in (r.get("added") or [])][:30],
-                    "modified": [str(x) for x in (r.get("modified") or [])][:30],
-                    "deleted": [str(x) for x in (r.get("deleted") or [])][:30],
-                    "violations": [str(x) for x in (r.get("violations") or [])][:10],
-                },
-            }
-        )
-    return out
+        rid = r.get("run_id")
+        led = ledger_by_id.get(rid) if isinstance(rid, str) else None
+        entry: Dict[str, Any] = {
+            "run_id": rid,
+            "created_at": r.get("created_at"),
+            "undone": r.get("undone"),
+            "added": len(r.get("added") or []),
+            "modified": len(r.get("modified") or []),
+            "deleted": len(r.get("deleted") or []),
+            "violations": len(r.get("violations") or []),
+            "salvaged": r.get("salvaged_count"),
+            "files": {
+                "added": [str(x) for x in (r.get("added") or [])][:30],
+                "modified": [str(x) for x in (r.get("modified") or [])][:30],
+                "deleted": [str(x) for x in (r.get("deleted") or [])][:30],
+                "violations": [str(x) for x in (r.get("violations") or [])][:10],
+            },
+        }
+        if led:
+            for k in ("status", "duration_sec", "stage_sec", "usage", "rolled_back", "analyzer", "organizer"):
+                if k in led:
+                    entry[k] = led[k]
+        out.append(entry)
+
+    # 补入未建快照即失败的账本记录（如 model_unavailable）
+    for lr in ledger_list:
+        rid = lr.get("run_id")
+        if isinstance(rid, str) and rid:
+            if rid in seen_ids:
+                continue
+            seen_ids.add(rid)
+        row: Dict[str, Any] = {
+            "run_id": rid,
+            "created_at": lr.get("timestamp"),
+            "undone": bool(lr.get("rolled_back")),
+            "status": lr.get("status"),
+            "duration_sec": lr.get("duration_sec"),
+            "stage_sec": lr.get("stage_sec"),
+            "usage": lr.get("usage"),
+            "rolled_back": bool(lr.get("rolled_back")),
+            "added": 0,
+            "modified": 0,
+            "deleted": 0,
+            "violations": 0,
+            "salvaged": 0,
+            "files": {"added": [], "modified": [], "deleted": [], "violations": []},
+        }
+        for k in ("analyzer", "organizer"):
+            if k in lr:
+                row[k] = lr[k]
+        out.append(row)
+    out.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
+    return out[:limit]
 
 
 def _index_entry_lengths(kb: Path) -> Dict[str, Any]:
@@ -170,8 +220,36 @@ def _next_run_minutes() -> Optional[int]:
     return round((nxt - now).total_seconds() / 60)
 
 
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
 def _lock_held(kb: Path) -> bool:
-    return (kb / ".dream" / ".lock").is_dir() or (kb / ".dream" / "lock").is_dir()
+    for name in (".run.lock", ".lock", "lock"):
+        ldir = kb / ".dream" / name
+        if not ldir.is_dir():
+            continue
+        pid_file = ldir / "pid"
+        if pid_file.is_file():
+            try:
+                pid = int(pid_file.read_text(encoding="utf-8").strip())
+            except (OSError, ValueError):
+                return True
+            if _pid_alive(pid):
+                return True
+            continue
+        return True
+    return False
 
 
 def _last_productive(kb: Path) -> Optional[Dict[str, Any]]:
@@ -179,7 +257,29 @@ def _last_productive(kb: Path) -> Optional[Dict[str, Any]]:
     cur = _load_json(kb / ".dream" / "last-auto-run.json", {}) or {}
     if (cur.get("analyzed_ok") or 0) > 0:
         return None  # 当前轮本身就有产出，前端直接用 last_run
-    runs = _run_history(kb, limit=10)
+    runs = _run_history(kb, limit=20)
+    # 优先使用 dream_ledger 持久保留的 last_success（不会被 03:30 的 idle_interval 覆盖）
+    ls = cur.get("last_success")
+    if isinstance(ls, dict) and ls.get("timestamp"):
+        out: Dict[str, Any] = {
+            "run_id": ls.get("run_id"),
+            "created_at": ls.get("timestamp"),
+            "status": ls.get("status"),
+            "message": ls.get("message"),
+            "analyzed_ok": ls.get("analyzed_ok"),
+            "validated_files": ls.get("validated_files"),
+            "duration_sec": ls.get("duration_sec"),
+            "usage": ls.get("usage"),
+            "source": "last_success",
+        }
+        rid = ls.get("run_id")
+        if rid:
+            for r in runs:
+                if r.get("run_id") == rid and not r.get("undone"):
+                    out["added"] = r.get("added")
+                    out["modified"] = r.get("modified")
+                    break
+        return out
     for r in runs:
         if not r.get("undone") and (r.get("added") or r.get("modified")):
             return {"run_id": r.get("run_id"), "created_at": r.get("created_at"),
@@ -405,7 +505,8 @@ def collect(kb_dir: Optional[Path] = None) -> Dict[str, Any]:
         "kb_dir": str(kb),
         "health": {"light": light, "label": label, "status": status, "last_run": last.get("timestamp"), "last_run_age_min": last_age,
                    "consecutive_failures": consecutive, "circuit_open": breaker_open},
-        "last_run": {k: last.get(k) for k in ("status", "message", "analyzed_ok", "analyzed_fail", "validated_files", "sim_open", "log_file")},
+        "last_run": {k: last.get(k) for k in ("status", "message", "analyzed_ok", "analyzed_fail", "validated_files", "sim_open", "log_file", "duration_sec", "usage")},
+        "last_success": last.get("last_success") if isinstance(last.get("last_success"), dict) else None,
         "last_productive": _last_productive(kb),
         "queue": {"pending": len(pending) if isinstance(pending, list) else None, "lock_held": _lock_held(kb)},
         "scheduler": {**_launchd_state(), "next_run_in_min": _next_run_minutes(), "trigger": "daily 03:30"},
@@ -693,8 +794,8 @@ const statusPill = (st) => {
 };
 const kpiCard = (label, big, sub, dim) => `<div class="card kpi${dim?' dim':''}"><div class="lbl">${label}</div><div class="big">${big}</div><div class="s">${sub}</div></div>`;
 
-const prodBig = (L.analyzed_ok||0) ? `${L.analyzed_ok}<small>份</small>` : (LP ? `+${LP.added}<small>笔记</small>` : '0<small>份</small>');
-const prodSub = (L.analyzed_ok||0) ? `${L.validated_files||0} 文件过闸${L.analyzed_fail?` · <span style="color:var(--red)">${L.analyzed_fail} 失败</span>`:''}` : (LP ? `上次产出 ${fmt(LP.created_at)} · ~${LP.modified}` : '暂无产出');
+const prodBig = (L.analyzed_ok||0) ? `${L.analyzed_ok}<small>份</small>` : (LP ? (LP.added!=null ? `+${LP.added}<small>笔记</small>` : `${LP.analyzed_ok||0}<small>份</small>`) : '0<small>份</small>');
+const prodSub = (L.analyzed_ok||0) ? `${L.validated_files||0} 文件过闸${L.analyzed_fail?` · <span style="color:var(--red)">${L.analyzed_fail} 失败</span>`:''}` : (LP ? `上次产出 ${fmt(LP.created_at)}${LP.modified!=null ? ` · ~${LP.modified}` : (LP.validated_files!=null ? ` · ${LP.validated_files} 过闸` : '')}` : '暂无产出');
 $('kpis').innerHTML = [
   `<div class="card kpi" style="display:flex;flex-direction:column;justify-content:space-between"><div class="lbl"><span class="dot ${H.light}"></span>健康</div><div class="big" style="font-size:24px">${H.label}</div><div class="s">${ago(H.last_run_age_min)}</div></div>`,
   kpiCard('待处理', `${Q.pending==null?'—':Q.pending}<small>份</small>`, Q.lock_held?'有进程在跑':'空闲', Q.pending===0),
@@ -736,7 +837,8 @@ $('kbCards').innerHTML = [
 $('kbProjects').innerHTML = K.projects.map(p=>`<div class="card proj" data-p="${p.project}"><div class="name"><span class="ic">${p.project.slice(0,2).toUpperCase()}</span><span class="nm">${p.project}</span><span class="chev">›</span></div><div class="big">${p.notes}<small>篇</small></div><div class="bar"><i style="width:${p.notes/maxN*100}%"></i></div><div class="body"></div></div>`).join('');
 
 
-const runStatus = r => r.undone ? '<span class="pill red">已回滚</span>' : '<span class="pill green">生效</span>';
+const FAIL_RUN_ST = new Set(['analyzer_failed','organizer_failed','validation_failed','governance_failed','model_unavailable','error_no_runner']);
+const runStatus = r => r.undone ? '<span class="pill red">已回滚</span>' : (FAIL_RUN_ST.has(r.status) ? `<span class="pill red">${r.status}</span>` : (r.status==='partial_success' ? '<span class="pill yellow">部分成功</span>' : '<span class="pill green">生效</span>'));
 const fileTags = (r) => {
   const f = r.files||{}; const parts=[];
   if (f.added?.length) parts.push(f.added.map(x=>`<span class="f add">+ ${x.replace(/^projects\\//,'')}</span>`).join(''));

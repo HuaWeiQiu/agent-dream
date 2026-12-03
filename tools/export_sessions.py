@@ -39,7 +39,7 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 from dream_config import default_int, resolve_kb_dir  # noqa: E402  默认值与 KB 路径唯一来源
 
-SUPPORTED_SOURCES = ("claude", "codex", "antigravity", "kimi", "dsh", "zcode", "cursor")
+SUPPORTED_SOURCES = ("alma", "claude", "codex", "antigravity", "kimi", "dsh", "zcode", "cursor")
 DEFAULT_MAX_TOOL_CHARS = 1200
 DEFAULT_MAX_BYTES = default_int("MAX_BYTES")
 DEFAULT_MIN_IDLE_MINUTES = default_int("MIN_IDLE_MINUTES")
@@ -313,7 +313,12 @@ def load_ignore_patterns(kb_dir: Path) -> List[str]:
 def is_ignored(session: SessionRecord, patterns: Sequence[str]) -> bool:
     if not patterns:
         return False
-    haystacks = [session.session_id, session.cwd, str(session.path)]
+    haystacks = [
+        session.session_id,
+        session.cwd,
+        str(session.path),
+        f"{session.source}://{session.session_id}",
+    ]
     for pat in patterns:
         for h in haystacks:
             if not h:
@@ -1002,6 +1007,264 @@ def parse_cursor_session(path: Path, max_tool_chars: int = DEFAULT_MAX_TOOL_CHAR
     )
 
 
+def _alma_thread_mtime(meta: dict) -> Optional[datetime.datetime]:
+    """Parse Alma thread updatedAt/createdAt (ISO-8601 or epoch ms/s) to tz-aware datetime."""
+    for key in ("updatedAt", "createdAt"):
+        raw = meta.get(key)
+        if isinstance(raw, str) and raw.strip():
+            dt = parse_iso_dt(raw.strip())
+            if dt is not None:
+                return dt
+        elif isinstance(raw, (int, float)) and raw > 0:
+            ts = float(raw) / 1000.0 if float(raw) > 1e12 else float(raw)
+            try:
+                return datetime.datetime.fromtimestamp(ts).astimezone()
+            except Exception:
+                continue
+    return None
+
+
+def _is_alma_heartbeat_title(title: str) -> bool:
+    """仅匹配纯心跳线程标题（如 '💓 Heartbeat' / 'Heartbeat'），不误杀 'Fix WebSocket heartbeat timeout'。"""
+    s = (title or "").strip()
+    return bool(s and re.fullmatch(r"[\W_]*heartbeat[\W_]*", s, re.IGNORECASE))
+
+
+def _alma_msg_ts(item: dict) -> str:
+    msg = item.get("message") if isinstance(item.get("message"), dict) else None
+    sources = (item, msg) if msg is not None else (item,)
+    for src in sources:
+        for key in ("createdAt", "updatedAt"):
+            raw = src.get(key)
+            if isinstance(raw, str) and raw.strip():
+                if parse_iso_dt(raw.strip()) is not None:
+                    return raw.strip()
+            elif isinstance(raw, (int, float)) and raw > 0:
+                return _ms_to_iso(raw)
+        ts_raw = src.get("timestamp")
+        if isinstance(ts_raw, (int, float)) and ts_raw > 0:
+            return _ms_to_iso(ts_raw)
+        if isinstance(ts_raw, str) and ts_raw.strip():
+            return ts_raw.strip()
+    return ""
+
+
+def _resolve_alma_bin() -> Optional[str]:
+    env_bin = os.environ.get("ALMA_BIN")
+    if env_bin is not None:
+        env_bin = env_bin.strip()
+        return env_bin or None
+    return shutil.which("alma")
+
+
+def list_alma_threads(timeout: float = 15.0) -> List[dict]:
+    """List Alma threads via `alma threads --json`; returns [] if CLI absent or failing."""
+    alma_bin = _resolve_alma_bin()
+    if not alma_bin:
+        return []
+    try:
+        proc = subprocess.run(
+            [alma_bin, "threads", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return []
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return []
+    if isinstance(data, dict) and isinstance(data.get("threads"), list):
+        data = data["threads"]
+    if not isinstance(data, list):
+        return []
+    return [t for t in data if isinstance(t, dict)]
+
+
+def fetch_alma_messages(
+    thread_id: str,
+    page_size: int = 100,
+    max_pages: int = 50,
+    timeout: float = 20.0,
+) -> List[dict]:
+    """Fetch full active-path message list for an Alma thread with pagination."""
+    alma_bin = _resolve_alma_bin()
+    if not alma_bin or not thread_id:
+        return []
+    out: List[dict] = []
+    offset = 0
+    for _ in range(max_pages):
+        try:
+            proc = subprocess.run(
+                [
+                    alma_bin,
+                    "thread",
+                    "messages",
+                    thread_id,
+                    str(page_size),
+                    "--full",
+                    "--offset",
+                    str(offset),
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return []
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return []
+        try:
+            data = json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            return []
+        if isinstance(data, list):
+            out.extend(m for m in data if isinstance(m, dict))
+            break
+        if not isinstance(data, dict):
+            return []
+        batch = data.get("messages")
+        if not isinstance(batch, list) or not batch:
+            break
+        out.extend(m for m in batch if isinstance(m, dict))
+        if not data.get("hasMore"):
+            break
+        next_off = data.get("nextOffset")
+        if isinstance(next_off, int) and next_off > offset:
+            offset = next_off
+        else:
+            offset += len(batch)
+    return out
+
+
+def parse_alma_messages(
+    thread_meta: dict,
+    raw_messages: Sequence[dict],
+    max_tool_chars: int = DEFAULT_MAX_TOOL_CHARS,
+) -> Optional[SessionRecord]:
+    """Parse Alma thread metadata + Vercel AI SDK v5 message array into SessionRecord."""
+    tid = str(thread_meta.get("id") or "").strip()
+    if not tid:
+        return None
+    mt = _alma_thread_mtime(thread_meta) or datetime.datetime.now().astimezone()
+    # 仅采纳明确目录路径，不把自由对话标题当作 cwd，防止 infer_project_and_target 误造 projects/<title>/
+    cwd = str(thread_meta.get("cwd") or thread_meta.get("workspacePath") or "").strip()
+    forked_from_id = str(thread_meta.get("parentThreadId") or "").strip()
+
+    turns: List[Turn] = []
+    for item in raw_messages:
+        if not isinstance(item, dict):
+            continue
+        msg = item.get("message") if isinstance(item.get("message"), dict) else item
+        role = str(msg.get("role") or "").strip().lower()
+        if role not in ("user", "assistant"):
+            continue
+        ts = _alma_msg_ts(item)
+        parts = msg.get("parts")
+        if isinstance(parts, list) and parts:
+            text_buf: List[str] = []
+
+            def _flush_text() -> None:
+                if text_buf:
+                    joined = "\n".join(text_buf).strip()
+                    if joined:
+                        turns.append(Turn(role=role, sent_at=ts, text=joined))
+                    text_buf.clear()
+
+            for part in parts:
+                if not isinstance(part, dict):
+                    continue
+                ptype = str(part.get("type") or "").strip()
+                if ptype in ("reasoning", "step-start", "step-finish"):
+                    continue
+                if ptype in ("text", "input_text", "output_text"):
+                    t = str(part.get("text") or "").strip()
+                    if t:
+                        text_buf.append(t)
+                elif ptype.startswith("tool-") or ptype in ("tool-invocation", "dynamic-tool", "tool_use"):
+                    _flush_text()
+                    tool_name = (
+                        ptype[5:]
+                        if ptype.startswith("tool-") and ptype != "tool-invocation"
+                        else str(part.get("toolName") or part.get("name") or "tool")
+                    )
+                    inp = part.get("input")
+                    if inp is None:
+                        inp = part.get("rawInput") if part.get("rawInput") is not None else part.get("args")
+                    if inp is not None:
+                        inp_s = inp if isinstance(inp, str) else json.dumps(inp, ensure_ascii=False)
+                        turns.append(
+                            Turn(
+                                role="tool_call",
+                                sent_at=ts,
+                                text=f"[{tool_name}] {truncate(inp_s, 360)}",
+                                trust_override="tool",
+                            )
+                        )
+                    out_pieces: List[str] = []
+                    out_val = part.get("output")
+                    if out_val is None:
+                        out_val = part.get("result")
+                    if out_val is not None and out_val != "":
+                        out_s = out_val if isinstance(out_val, str) else json.dumps(out_val, ensure_ascii=False)
+                        if out_s.strip():
+                            out_pieces.append(out_s.strip())
+                    err_val = part.get("errorText") or part.get("error")
+                    if err_val is not None and str(err_val).strip():
+                        err_s = err_val if isinstance(err_val, str) else json.dumps(err_val, ensure_ascii=False)
+                        if err_s.strip():
+                            out_pieces.append(f"[error] {err_s.strip()}")
+                    if out_pieces:
+                        turns.append(
+                            Turn(
+                                role="tool_result",
+                                sent_at=ts,
+                                text=compress_tool_text("\n".join(out_pieces), max_tool_chars),
+                                trust_override="tool",
+                            )
+                        )
+            _flush_text()
+        else:
+            content = msg.get("content")
+            if isinstance(content, str) and content.strip():
+                turns.append(Turn(role=role, sent_at=ts, text=content.strip()))
+            elif isinstance(content, list):
+                blocks = _extract_typed_blocks(content, max_tool_chars=max_tool_chars, skip_system_reminder=True)
+                if blocks:
+                    _emit_role_turns(turns, role, ts, blocks)
+
+    if not turns:
+        return None
+    return SessionRecord(
+        source="alma",
+        session_id=tid,
+        path=Path(f"alma://{tid}"),
+        mtime=mt,
+        cwd=cwd,
+        turns=turns,
+        forked_from_id=forked_from_id,
+    )
+
+
+def fetch_alma_session(
+    thread_meta: dict,
+    max_tool_chars: int = DEFAULT_MAX_TOOL_CHARS,
+) -> Optional[SessionRecord]:
+    tid = str(thread_meta.get("id") or "").strip()
+    if not tid:
+        return None
+    raw_messages = fetch_alma_messages(tid)
+    if not raw_messages:
+        return None
+    return parse_alma_messages(thread_meta, raw_messages, max_tool_chars=max_tool_chars)
+
+
 def discover_source_files(source: str, roots: Dict[str, Path], include_sidechain: bool = False) -> List[Path]:
     root = roots[source]
     if not root.is_dir():
@@ -1466,12 +1729,39 @@ def export_sessions(
     ignore_patterns = load_ignore_patterns(kb_dir)
     project_map = load_project_map(kb_dir)
     excluded = set(exclude_ids or ())
+    env_hb = (os.environ.get("HEARTBEAT_THREAD") or "").strip()
+    if env_hb:
+        excluded.add(env_hb)
+
+    exported: List[ExportItem] = []
+    skipped: List[Tuple[str, str, str]] = []
+    deferred: List[Tuple[str, str, str]] = []
+    alma_meta: Dict[str, dict] = {}
 
     # Collect candidates sorted newest-first so budget prioritizes freshest work
     # Entry shape: (mtime, source, path_or_none, preloaded_session_or_none, fallback_id)
     candidates: List[Tuple[datetime.datetime, str, Optional[Path], Optional[SessionRecord], str]] = []
     for src in sources:
         if src not in SUPPORTED_SOURCES:
+            continue
+        if src == "alma":
+            for meta in list_alma_threads():
+                tid = str(meta.get("id") or "").strip()
+                if not tid:
+                    continue
+                mt = _alma_thread_mtime(meta)
+                if mt is None:
+                    continue
+                if effective_since is not None and mt <= effective_since:
+                    continue
+                if tid in excluded:
+                    skipped.append(("alma", tid, "excluded"))
+                    continue
+                if _is_alma_heartbeat_title(str(meta.get("title") or "")):
+                    skipped.append(("alma", tid, "heartbeat-thread"))
+                    continue
+                alma_meta[tid] = meta
+                candidates.append((mt, "alma", None, None, tid))
             continue
         if src == "zcode":
             for mt, rec, sid in discover_zcode_sessions(
@@ -1492,9 +1782,6 @@ def export_sessions(
             candidates.append((mt, src, path, None, path.stem))
     candidates.sort(key=lambda x: x[0], reverse=True)
 
-    exported: List[ExportItem] = []
-    skipped: List[Tuple[str, str, str]] = []
-    deferred: List[Tuple[str, str, str]] = []
     used_tokens = 0
     new_pending_files: List[str] = []
 
@@ -1505,7 +1792,21 @@ def export_sessions(
                 skipped.append((src, fallback_id, f"active-cooldown ({int(idle_sec // 60)}m<{min_idle_minutes}m)"))
                 continue
 
-        if src == "zcode":
+        if src == "alma":
+            if fallback_id in excluded:
+                skipped.append((src, fallback_id, "excluded"))
+                continue
+            # 预算已耗尽时直接延后，避免白白拉起 `alma thread messages` 子进程
+            if max_sessions > 0 and len(exported) >= max_sessions:
+                deferred.append((src, fallback_id, f"max-sessions ({max_sessions})"))
+                continue
+            single_cap_pre = max_single_session_tokens if max_single_session_tokens > 0 else max_est_tokens
+            min_slice_floor = min(1000, max_est_tokens, single_cap_pre or max_est_tokens) if max_est_tokens > 0 else 0
+            if max_est_tokens > 0 and used_tokens > 0 and (max_est_tokens - used_tokens) < min_slice_floor:
+                deferred.append((src, fallback_id, f"token-budget ({used_tokens}/{max_est_tokens})"))
+                continue
+            session = fetch_alma_session(alma_meta[fallback_id], max_tool_chars=max_tool_chars)
+        elif src == "zcode":
             session = preloaded
         else:
             assert path is not None
@@ -1658,7 +1959,7 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         description="多源 Agent 会话导出器 v1（防重/增量游标/冷静期/Token 预算/自动分片/脱敏/分类路由）。"
     )
     parser.add_argument("--kb-dir", default=None, help="知识库根目录（默认 KB_DIR 或 ~/knowledge）")
-    parser.add_argument("--sources", default=",".join(SUPPORTED_SOURCES), help="来源列表：claude,codex,antigravity,kimi,dsh,zcode,cursor")
+    parser.add_argument("--sources", default=",".join(SUPPORTED_SOURCES), help="来源列表：alma,claude,codex,antigravity,kimi,dsh,zcode,cursor")
     parser.add_argument("--since", default=None, help="起始时间 ISO-8601 或 'all'（省略则读 state.json）")
     parser.add_argument("--dry-run", action="store_true", help="只预览导出清单与预估 Token，不写文件")
     parser.add_argument("--json-summary", action="store_true", help="以 JSON 格式输出汇总（供定时/阈值唤醒脚本解析）")

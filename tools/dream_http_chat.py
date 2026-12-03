@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -36,6 +37,8 @@ MAX_GREP_SINGLE_FILE_BYTES = 10 * 1024 * 1024
 MAX_GREP_SCAN_FILE_BYTES = 2 * 1024 * 1024
 MAX_TOOL_CALLS_PER_TURN = 16
 MAX_CONTEXT_CHARS = 600000
+FOLD_READ_AFTER_TURNS = 2
+FOLD_READ_MIN_CHARS = 800
 
 
 # ---------------------------------------------------------------------------
@@ -315,16 +318,18 @@ def _tool_read_file(kb_root: Path, args: Dict[str, Any]) -> str:
         limit = 200
 
     try:
-        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+        raw_bytes = target.read_bytes()
+        file_sha = hashlib.sha256(raw_bytes).hexdigest()[:12]
+        lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
     except OSError as exc:
         return f"ERROR: failed to read file: {exc}"
 
     total = len(lines)
     rel_posix = target.relative_to(kb_root).as_posix()
     if total == 0:
-        return f"[file: {rel_posix} | 0 lines (empty)]"
+        return f"[file: {rel_posix} | sha256={file_sha} | 0 lines (empty)]"
     if start_line > total:
-        return f"[file: {rel_posix} | EOF: start_line={start_line} > total_lines={total}]"
+        return f"[file: {rel_posix} | sha256={file_sha} | EOF: start_line={start_line} > total_lines={total}]"
 
     end_idx = min(total, start_line - 1 + limit)
     out_lines: List[str] = []
@@ -344,7 +349,7 @@ def _tool_read_file(kb_root: Path, args: Dict[str, Any]) -> str:
         char_count += len(entry) + 1
         actual_end = i + 1
 
-    header = f"[file: {rel_posix} | lines {start_line}-{actual_end} of {total}]"
+    header = f"[file: {rel_posix} | sha256={file_sha} | lines {start_line}-{actual_end} of {total}]"
     return _truncate(header + "\n" + "\n".join(out_lines), MAX_TOOL_OUTPUT_CHARS)
 
 
@@ -391,6 +396,7 @@ def _tool_edit_file(kb_root: Path, args: Dict[str, Any]) -> str:
 def _tool_write_file(kb_root: Path, args: Dict[str, Any]) -> str:
     raw_path = args.get("path", "")
     content = args.get("content")
+    expected_sha = args.get("expected_sha256")
     if not isinstance(content, str):
         return "ERROR: content must be a string"
 
@@ -399,12 +405,38 @@ def _tool_write_file(kb_root: Path, args: Dict[str, Any]) -> str:
         return f"ERROR: {err}"
 
     existed = target.exists()
+    rel_posix = target.relative_to(kb_root).as_posix()
+
+    # 可选乐观锁：传入 expected_sha256（来自 read_file 头部的 12 位或完整 64 位 hex，或 "NEW" 要求文件尚不存在）
+    if expected_sha is not None and expected_sha != "":
+        if not isinstance(expected_sha, str):
+            return "ERROR: expected_sha256 must be a string"
+        exp = expected_sha.strip()
+        if exp.upper() == "NEW":
+            if existed:
+                return f"ERROR: optimistic lock conflict on {rel_posix}: file already exists (expected NEW); read_file and merge first"
+        else:
+            if not re.fullmatch(r"[0-9a-fA-F]{8,64}", exp):
+                return "ERROR: expected_sha256 must be 8-64 hex chars or 'NEW'"
+            if not existed:
+                return f"ERROR: optimistic lock conflict on {rel_posix}: file does not exist (expected sha256={exp})"
+            try:
+                cur_sha = hashlib.sha256(target.read_bytes()).hexdigest()
+            except OSError as exc:
+                return f"ERROR: failed to hash existing file: {exc}"
+            if not cur_sha.startswith(exp.lower()):
+                return (
+                    f"ERROR: optimistic lock conflict on {rel_posix}: "
+                    f"expected sha256={exp}, actual={cur_sha[:12]}; re-read file and merge before overwriting"
+                )
+
     try:
         _atomic_write_text(target, content)
     except OSError as exc:
         return f"ERROR: failed to write file: {exc}"
+    new_sha = hashlib.sha256(content.encode("utf-8")).hexdigest()[:12]
     action = "overwrote" if existed else "created"
-    return f"OK: {action} {target.relative_to(kb_root).as_posix()} (bytes={len(content.encode('utf-8'))})"
+    return f"OK: {action} {rel_posix} (sha256={new_sha}, bytes={len(content.encode('utf-8'))})"
 
 
 TOOL_SCHEMAS: List[Dict[str, Any]] = [
@@ -482,6 +514,10 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
                 "properties": {
                     "path": {"type": "string", "description": "Target file path inside kb_dir."},
                     "content": {"type": "string", "description": "Full UTF-8 file content."},
+                    "expected_sha256": {
+                        "type": "string",
+                        "description": "Optional optimistic lock: sha256 prefix from read_file header, or 'NEW' to require creating a new file.",
+                    },
                 },
                 "required": ["path", "content"],
             },
@@ -595,6 +631,60 @@ def _estimate_messages_chars(messages: List[Dict[str, Any]]) -> int:
     return total
 
 
+def _accumulate_usage(acc: Dict[str, Any], data: Dict[str, Any]) -> None:
+    acc["turns"] = int(acc.get("turns", 0)) + 1
+    u = data.get("usage")
+    if not isinstance(u, dict):
+        return
+    pt = int(u.get("prompt_tokens") or u.get("input_tokens") or 0)
+    ct = int(u.get("completion_tokens") or u.get("output_tokens") or 0)
+    tt = int(u.get("total_tokens") or (pt + ct))
+    acc["prompt_tokens"] = int(acc.get("prompt_tokens", 0)) + pt
+    acc["completion_tokens"] = int(acc.get("completion_tokens", 0)) + ct
+    acc["total_tokens"] = int(acc.get("total_tokens", 0)) + tt
+    for ck in ("cost_usd", "total_cost_usd", "cost"):
+        if u.get(ck) is not None:
+            try:
+                acc["cost_usd"] = round(float(acc.get("cost_usd", 0.0)) + float(u[ck]), 6)
+            except (TypeError, ValueError):
+                pass
+            break
+
+
+def _fold_old_read_messages(
+    messages: List[Dict[str, Any]],
+    tool_meta: Dict[int, Tuple[int, str]],
+    current_turn: int,
+    *,
+    enabled: bool,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """把距离当前轮 >= FOLD_READ_AFTER_TURNS 的旧大块 read_file 结果折叠成 1 行占位，
+    避免分页通读几百 KB transcript 时上下文按轮次平方级增长。"""
+    if not enabled:
+        return messages, 0
+    out: List[Dict[str, Any]] = []
+    folded = 0
+    for idx, m in enumerate(messages):
+        meta = tool_meta.get(idx)
+        if meta is not None and m.get("role") == "tool":
+            produced_turn, fn_name = meta
+            content = m.get("content")
+            if (
+                fn_name == "read_file"
+                and isinstance(content, str)
+                and (current_turn - produced_turn) >= FOLD_READ_AFTER_TURNS
+                and len(content) > FOLD_READ_MIN_CHARS
+                and content.startswith("[file: ")
+            ):
+                header_line = content.splitlines()[0]
+                placeholder = f"[folded earlier read_file {header_line} ({len(content)} chars); call read_file again if exact lines are needed]"
+                out.append({**m, "content": placeholder})
+                folded += 1
+                continue
+        out.append(m)
+    return out, folded
+
+
 def run_agent_loop(
     *,
     url: str,
@@ -604,6 +694,8 @@ def run_agent_loop(
     kb_dir: Path,
     timeout: float,
     max_turns: int,
+    fold_reads: bool = True,
+    usage_out: Optional[Dict[str, Any]] = None,
 ) -> Tuple[int, str, str]:
     kb_root = kb_dir.expanduser().resolve()
     if not kb_root.is_dir():
@@ -617,11 +709,20 @@ def run_agent_loop(
                 "glob, grep, read_file, edit_file, write_file. "
                 "Use these tools to actually inspect and update the files on disk as instructed; "
                 "do not merely describe edits in plain text. "
+                "When overwriting an existing file with write_file, pass expected_sha256 from read_file to avoid clobbering concurrent edits. "
                 "When all file edits and read-back verifications are complete, reply with your final summary."
             ),
         },
         {"role": "user", "content": prompt},
     ]
+    tool_meta: Dict[int, Tuple[int, str]] = {}
+    usage: Dict[str, Any] = {"turns": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "folded_reads": 0}
+
+    def _finish(rc: int, out_text: str, err_text: str) -> Tuple[int, str, str]:
+        if usage_out is not None:
+            usage_out.clear()
+            usage_out.update(usage)
+        return rc, out_text, err_text
 
     deadline = time.monotonic() + max(timeout, 1.0)
     per_req_cap = min(max(timeout, 1.0), 180.0)
@@ -629,34 +730,37 @@ def run_agent_loop(
     for turn in range(1, max_turns + 1):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return 1, "", f"http agent exceeded total timeout ({timeout}s) at turn {turn}"
-        if _estimate_messages_chars(messages) > MAX_CONTEXT_CHARS:
-            return 1, "", f"http agent exceeded context size cap ({MAX_CONTEXT_CHARS} chars) at turn {turn}"
+            return _finish(1, "", f"http agent exceeded total timeout ({timeout}s) at turn {turn}")
+        req_messages, folded_now = _fold_old_read_messages(messages, tool_meta, turn, enabled=fold_reads)
+        usage["folded_reads"] = max(usage["folded_reads"], folded_now)
+        if _estimate_messages_chars(req_messages) > MAX_CONTEXT_CHARS:
+            return _finish(1, "", f"http agent exceeded context size cap ({MAX_CONTEXT_CHARS} chars) at turn {turn}")
 
         payload: Dict[str, Any] = {
             "model": model,
-            "messages": messages,
+            "messages": req_messages,
             "tools": TOOL_SCHEMAS,
             "tool_choice": "auto",
             "stream": False,
         }
         data, err = _post_chat(url, key, payload, timeout=min(per_req_cap, remaining))
         if err or data is None:
-            return 1, "", err or "empty response"
+            return _finish(1, "", err or "empty response")
+        _accumulate_usage(usage, data)
 
         msg, m_err = _parse_first_message(data)
         if m_err or msg is None:
-            return 1, "", m_err or "malformed message"
+            return _finish(1, "", m_err or "malformed message")
 
         text = _extract_text(msg.get("content"))
         raw_tool_calls = msg.get("tool_calls")
         if raw_tool_calls is not None and not isinstance(raw_tool_calls, list):
-            return 1, "", f"http agent: malformed tool_calls type ({type(raw_tool_calls).__name__})"
+            return _finish(1, "", f"http agent: malformed tool_calls type ({type(raw_tool_calls).__name__})")
 
         if not raw_tool_calls:
             if not text.strip():
-                return 1, "", "http agent: empty content and no tool_calls in response"
-            return 0, text, ""
+                return _finish(1, "", "http agent: empty content and no tool_calls in response")
+            return _finish(0, text, "")
 
         # 规整 tool_calls：过滤非 dict，为缺 id 项补唯一 id，并限制单轮调用上限
         normalized_calls: List[Dict[str, Any]] = []
@@ -689,7 +793,7 @@ def run_agent_loop(
             dispatch_items.append((tc_id, fn_name, fn_args, early_err))
 
         if not normalized_calls:
-            return 1, "", "http agent: tool_calls contained no valid call objects"
+            return _finish(1, "", "http agent: tool_calls contained no valid call objects")
 
         messages.append(
             {
@@ -701,6 +805,7 @@ def run_agent_loop(
 
         for tc_id, fn_name, fn_args, early_err in dispatch_items:
             result = early_err if early_err else _dispatch_tool(kb_root, fn_name, fn_args)
+            tool_meta[len(messages)] = (turn, fn_name)
             messages.append(
                 {
                     "role": "tool",
@@ -709,7 +814,7 @@ def run_agent_loop(
                 }
             )
 
-    return 1, "", f"http agent exceeded max_turns ({max_turns}) without finishing"
+    return _finish(1, "", f"http agent exceeded max_turns ({max_turns}) without finishing")
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -723,6 +828,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--kb-dir", default="", help="Enable sandboxed file-tool agent mode scoped to this directory.")
     ap.add_argument("--max-turns", type=int, default=32, help="Maximum tool-calling turns in agent mode (default 32).")
     ap.add_argument("--probe-tools", action="store_true", help="Attach minimal tools schema in plain probe mode.")
+    ap.add_argument("--no-fold-reads", action="store_true", help="Disable folding of older read_file tool outputs.")
+    ap.add_argument("--usage-file", default="", help="Optional path to write aggregated token usage JSON.")
     a = ap.parse_args(argv)
 
     api_key = a.key or os.environ.get("DREAM_HTTP_KEY", "")
@@ -735,6 +842,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
 
     if a.kb_dir:
+        usage_stats: Dict[str, Any] = {}
         rc, out, err = run_agent_loop(
             url=a.url,
             key=api_key,
@@ -743,7 +851,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             kb_dir=Path(a.kb_dir),
             timeout=a.timeout,
             max_turns=max(1, a.max_turns),
+            fold_reads=not a.no_fold_reads,
+            usage_out=usage_stats,
         )
+        if a.usage_file:
+            try:
+                _atomic_write_text(Path(a.usage_file), json.dumps(usage_stats, ensure_ascii=False) + "\n")
+            except OSError:
+                pass
         if err:
             print(err, file=sys.stderr)
         if out:

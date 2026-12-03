@@ -917,3 +917,138 @@ class ExportSessionsTestCase(unittest.TestCase):
         self.assertEqual(rc2, 0)
         self.assertIn("no changes needed", buf2.getvalue())
 
+    def test_parse_alma_messages_and_paginated_export(self):
+        """验证 Alma 解析器（reasoning 跳过、tool-* 分离为 tool_call/tool_result、标题不污染 cwd）及分页导出。"""
+        meta = {
+            "id": "alma-thread-01",
+            "title": "Arbitrary Chat Title Should Not Become Project",
+            "updatedAt": "2026-06-02T10:00:00Z",
+            "parentThreadId": "alma-parent-00",
+        }
+        raw_msgs = [
+            {
+                "id": "m1",
+                "createdAt": "2026-06-02T09:50:00Z",
+                "message": {
+                    "role": "user",
+                    "parts": [{"type": "text", "text": "Diagnose the sqlite busy lock issue during nightly batch runs."}],
+                },
+            },
+            {
+                "id": "m2",
+                "createdAt": "2026-06-02T09:51:00Z",
+                "message": {
+                    "role": "assistant",
+                    "parts": [
+                        {"type": "step-start"},
+                        {"type": "reasoning", "text": "secret internal reasoning"},
+                        {"type": "text", "text": "Let me inspect busy_timeout first."},
+                        {
+                            "type": "tool-Bash",
+                            "input": {"command": "sqlite3 app.db 'PRAGMA busy_timeout;'"},
+                            "output": "0\n" + ("repeated line\n" * 6),
+                        },
+                        {"type": "text", "text": "Set PRAGMA busy_timeout = 5000 and WAL mode to eliminate lock errors."},
+                    ],
+                },
+            },
+        ]
+        rec = export_sessions.parse_alma_messages(meta, raw_msgs, max_tool_chars=200)
+        self.assertIsNotNone(rec)
+        assert rec is not None
+        self.assertEqual(rec.source, "alma")
+        self.assertEqual(rec.session_id, "alma-thread-01")
+        self.assertEqual(rec.forked_from_id, "alma-parent-00")
+        self.assertEqual(rec.cwd, "")
+        roles = [t.role for t in rec.turns]
+        self.assertEqual(roles, ["user", "assistant", "tool_call", "tool_result", "assistant"])
+        self.assertTrue(all("secret internal reasoning" not in t.text for t in rec.turns))
+        self.assertEqual(rec.turns[3].trust_override, "tool")
+        self.assertIn("previous line repeated", rec.turns[3].text)
+
+        # 端到端分页测试（hasMore=True -> offset 推进）
+        bin_dir = Path(self.tmp.name) / "alma_bin"
+        bin_dir.mkdir(exist_ok=True)
+        fake_alma = bin_dir / "alma"
+        p1 = {
+            "messages": [
+                {
+                    "id": "m1",
+                    "createdAt": "2026-06-02T09:50:00Z",
+                    "message": {"role": "user", "parts": [{"type": "text", "text": "Page 1 user prompt " * 12}]},
+                }
+            ],
+            "hasMore": True,
+            "nextOffset": 1,
+        }
+        p2 = {
+            "messages": [
+                {
+                    "id": "m2",
+                    "createdAt": "2026-06-02T09:51:00Z",
+                    "message": {"role": "assistant", "parts": [{"type": "text", "text": "Page 2 assistant answer " * 12}]},
+                }
+            ],
+            "hasMore": False,
+        }
+        fake_alma.write_text(
+            "#!/usr/bin/env python3\nimport json, sys\n"
+            f"THREADS = {json.dumps([meta, {'id': 'hb1', 'title': '💓 Heartbeat', 'updatedAt': '2026-06-02T10:00:00Z'}])!r}\n"
+            f"P1 = {json.dumps(p1)!r}\n"
+            f"P2 = {json.dumps(p2)!r}\n"
+            "a = sys.argv[1:]\n"
+            "if a[:2] == ['threads', '--json']: print(THREADS)\n"
+            "elif a[:2] == ['thread', 'messages']:\n"
+            "    off = int(a[a.index('--offset') + 1]) if '--offset' in a else 0\n"
+            "    print(P1 if off == 0 else P2)\n",
+            encoding="utf-8",
+        )
+        fake_alma.chmod(0o755)
+        old_bin = os.environ.get("ALMA_BIN")
+        try:
+            os.environ["ALMA_BIN"] = str(fake_alma)
+            rep = export_sessions.export_sessions(
+                kb_dir=self.kb,
+                sources=["alma"],
+                since_arg="all",
+                min_idle_minutes=0,
+                max_lookback_days=0,
+                now=datetime.datetime(2026, 6, 2, 12, 0, tzinfo=datetime.timezone.utc),
+            )
+        finally:
+            if old_bin is None:
+                os.environ.pop("ALMA_BIN", None)
+            else:
+                os.environ["ALMA_BIN"] = old_bin
+        self.assertEqual(len(rep.exported), 1)
+        self.assertEqual(rep.exported[0].target_dir, "lessons/")
+        txt = rep.exported[0].files[0].read_text(encoding="utf-8")
+        self.assertIn("Page 1 user prompt", txt)
+        self.assertIn("Page 2 assistant answer", txt)
+        self.assertIn(("alma", "hb1", "heartbeat-thread"), rep.skipped)
+        # 标题含技术词 heartbeat 不得误杀
+        self.assertTrue(export_sessions._is_alma_heartbeat_title("💓 Heartbeat"))
+        self.assertFalse(export_sessions._is_alma_heartbeat_title("Fix WebSocket heartbeat timeout"))
+
+        # 第 2 页失败必须整体放弃返回 []，防止把半截第 1 页锁定游标
+        fake_fail = bin_dir / "alma_fail"
+        fake_fail.write_text(
+            "#!/usr/bin/env python3\nimport json, sys\n"
+            f"P1 = {json.dumps(p1)!r}\n"
+            "a = sys.argv[1:]\n"
+            "off = int(a[a.index('--offset') + 1]) if '--offset' in a else 0\n"
+            "if off == 0: print(P1)\n"
+            "else: sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        fake_fail.chmod(0o755)
+        try:
+            os.environ["ALMA_BIN"] = str(fake_fail)
+            self.assertEqual(export_sessions.fetch_alma_messages("alma-thread-01"), [])
+        finally:
+            if old_bin is None:
+                os.environ.pop("ALMA_BIN", None)
+            else:
+                os.environ["ALMA_BIN"] = old_bin
+
+

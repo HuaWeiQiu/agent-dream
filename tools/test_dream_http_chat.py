@@ -397,6 +397,166 @@ class DreamHttpChatSandboxTestCase(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(buf.getvalue().strip(), "OK")
 
+    def test_write_file_optimistic_lock_sha256_and_new(self) -> None:
+        import re
+
+        kb = self.kb.resolve()
+        rd = dhc._tool_read_file(kb, {"path": "projects/demo/note-a.md"})
+        m = re.search(r"sha256=([0-9a-f]{12})", rd)
+        self.assertIsNotNone(m, rd)
+        sha = m.group(1)
+
+        # 过期的 expected_sha256 必须拒写，且不修改磁盘内容
+        orig = (kb / "projects" / "demo" / "note-a.md").read_text(encoding="utf-8")
+        conflict = dhc._tool_write_file(
+            kb,
+            {"path": "projects/demo/note-a.md", "content": "overwritten", "expected_sha256": "000000000000"},
+        )
+        self.assertIn("conflict", conflict)
+        self.assertEqual((kb / "projects" / "demo" / "note-a.md").read_text(encoding="utf-8"), orig)
+
+        # 匹配的 sha256 放行
+        ok = dhc._tool_write_file(
+            kb,
+            {"path": "projects/demo/note-a.md", "content": orig + "delta\n", "expected_sha256": sha},
+        )
+        self.assertTrue(ok.startswith("OK: overwrote"), ok)
+
+        # expected_sha256="NEW" 阻止覆写已存在文件，允许新建不存在文件
+        exists_err = dhc._tool_write_file(
+            kb,
+            {"path": "projects/demo/note-a.md", "content": "nope", "expected_sha256": "NEW"},
+        )
+        self.assertIn("conflict", exists_err)
+        created = dhc._tool_write_file(
+            kb,
+            {"path": "lessons/brand-new.md", "content": "# Brand New\n", "expected_sha256": "NEW"},
+        )
+        self.assertTrue(created.startswith("OK: created"), created)
+
+    def test_read_folding_and_usage_file_tracking(self) -> None:
+        long_text = ("This is a detailed log line for read folding verification.\n" * 30)
+        (self.kb / "projects" / "demo" / "big.md").write_text(long_text, encoding="utf-8")
+        seen_payloads: List[Dict[str, Any]] = []
+
+        def handler(payload: Dict[str, Any], step: int) -> Dict[str, Any]:
+            seen_payloads.append(payload)
+            if step == 1:
+                return {
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120, "cost": 0.002},
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "c1",
+                                        "type": "function",
+                                        "function": {"name": "read_file", "arguments": '{"path": "projects/demo/big.md"}'},
+                                    }
+                                ],
+                            }
+                        }
+                    ],
+                }
+            if step == 2:
+                return {
+                    "usage": {"prompt_tokens": 500, "completion_tokens": 30, "total_tokens": 530, "cost": 0.005},
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "c2",
+                                        "type": "function",
+                                        "function": {"name": "glob", "arguments": '{"pattern": "*.md"}'},
+                                    }
+                                ],
+                            }
+                        }
+                    ],
+                }
+            if step == 3:
+                return {
+                    "usage": {"prompt_tokens": 250, "completion_tokens": 15, "total_tokens": 265, "cost": 0.003},
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "c3",
+                                        "type": "function",
+                                        "function": {"name": "glob", "arguments": '{"pattern": "projects/**/*.md"}'},
+                                    }
+                                ],
+                            }
+                        }
+                    ],
+                }
+            return {
+                "usage": {"prompt_tokens": 260, "completion_tokens": 10, "total_tokens": 270, "cost": 0.003},
+                "choices": [{"message": {"content": "DONE"}}],
+            }
+
+        import io
+        from contextlib import redirect_stdout
+
+        usage_file = self.root / "usage.json"
+        with _MockOpenAIServer(handler) as srv:
+            old_stdin = sys.stdin
+            buf = io.StringIO()
+            try:
+                sys.stdin = io.StringIO("inspect big.md")
+                with redirect_stdout(buf):
+                    rc = dhc.main([
+                        "--url", srv.url,
+                        "--model", "test-model",
+                        "--kb-dir", str(self.kb),
+                        "--max-turns", "6",
+                        "--usage-file", str(usage_file),
+                    ])
+            finally:
+                sys.stdin = old_stdin
+        self.assertEqual(rc, 0)
+        self.assertEqual(buf.getvalue().strip(), "DONE")
+        # step 2 (turn 2, 1 turn after read): 仍见完整内容
+        t2_tool = [m for m in seen_payloads[1]["messages"] if m.get("tool_call_id") == "c1"][0]["content"]
+        self.assertIn("detailed log line", t2_tool)
+        # step 4 (turn 4, >=2 turns after read): 已被折叠
+        t4_tool = [m for m in seen_payloads[3]["messages"] if m.get("tool_call_id") == "c1"][0]["content"]
+        self.assertIn("[folded earlier read_file", t4_tool)
+        self.assertNotIn("detailed log line", t4_tool)
+        # usage 文件准确汇总
+        u = json.loads(usage_file.read_text(encoding="utf-8"))
+        self.assertEqual(u["turns"], 4)
+        self.assertEqual(u["prompt_tokens"], 1110)
+        self.assertEqual(u["completion_tokens"], 75)
+        self.assertEqual(u["total_tokens"], 1185)
+        self.assertAlmostEqual(u["cost_usd"], 0.013, places=6)
+        self.assertGreaterEqual(u["folded_reads"], 1)
+
+        # fold_reads=False 时第 4 轮依然保留完整原文
+        seen_payloads.clear()
+        with _MockOpenAIServer(handler) as srv:
+            rc2, _, err2 = dhc.run_agent_loop(
+                url=srv.url,
+                key="",
+                model="test-model",
+                prompt="inspect big.md",
+                kb_dir=self.kb,
+                timeout=30.0,
+                max_turns=6,
+                fold_reads=False,
+            )
+        self.assertEqual(rc2, 0, err2)
+        t4_unfolded = [m for m in seen_payloads[3]["messages"] if m.get("tool_call_id") == "c1"][0]["content"]
+        self.assertIn("detailed log line", t4_unfolded)
+
 
 if __name__ == "__main__":
     unittest.main()
