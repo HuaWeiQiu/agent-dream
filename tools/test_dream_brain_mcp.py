@@ -23,9 +23,56 @@ def _seed_sample_kb(kb: Path) -> None:
     (kb / "projects" / "chat-app").mkdir(parents=True)
     (kb / "projects" / "gateway").mkdir(parents=True)
     (kb / "lessons").mkdir(parents=True)
+    (kb / "meta").mkdir(parents=True)
     (kb / ".dream").mkdir(parents=True)
     (kb / ".dream" / "state.json").write_text('{"secret": "internal-state"}\n', encoding="utf-8")
     (kb / ".dream" / "hidden.md").write_text("# Internal Hidden Note\n", encoding="utf-8")
+
+    (kb / "_index.md").write_text(
+        """# _index
+
+## 项目: chat-app(test project)
+
+- [[mesh-ap-disconnect]] — Office mesh child AP wireless backhaul disconnect diagnosis and channel recovery
+- [[core-router-baseline]] — Core router VLAN policy routing and bridge guard baseline for chat-app lab
+- [[proxy-egress-rule]] — Peak-hour proxy egress congestion isolation rule using dual direct vs proxy checks
+- [[legacy-router-stub]] — moved
+
+## 项目: gateway(test project)
+
+- [[gateway-deploy-rule]] — Gateway container deployment and outbound proxy concurrency limit
+""",
+        encoding="utf-8",
+    )
+
+    (kb / "meta" / "sim-proposals.md").write_text(
+        """---
+name: sim-proposals
+description: test sim ledger
+metadata:
+  type: decision
+---
+
+# SIM ledger
+
+### SIM-2026-12-01-01: Accepted with outcome filled
+- **status**: `accepted` (2026-12-02 human approved)
+- **actual_outcome**: Landed as shared skill; awaiting verification.
+
+### SIM-2026-12-01-02: Proposed without outcome
+- **status**: `proposed`
+- **actual_outcome**:
+
+### SIM-2026-12-01-03: Accepted without outcome
+- **status**: `accepted` (2026-12-03 human approved)
+- **actual_outcome**:
+
+### SIM-2026-12-01-04: Rejected (never counted)
+- **status**: `rejected`
+- **actual_outcome**:
+""",
+        encoding="utf-8",
+    )
 
     (kb / "lessons" / "mesh-ap-disconnect.md").write_text(
         """---
@@ -147,18 +194,21 @@ class DreamBrainMCPUnitTestCase(unittest.TestCase):
         ping_resp = self.server.handle_message({"jsonrpc": "2.0", "id": "p1", "method": "ping"})
         self.assertEqual(ping_resp, {"jsonrpc": "2.0", "id": "p1", "result": {}})
 
-        # 4. tools/list exposes exactly the 3 tools with valid schemas
+        # 4. tools/list exposes exactly the 4 tools with valid schemas
         list_resp = self.server.handle_message(
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
         )
         tools = list_resp["result"]["tools"]
         names = [t["name"] for t in tools]
-        self.assertEqual(names, ["brain_recall", "brain_read", "brain_stats"])
+        self.assertEqual(names, ["brain_recall", "brain_read", "brain_stats", "brain_brief"])
         recall_schema = tools[0]["inputSchema"]
         self.assertEqual(recall_schema["required"], ["query"])
         self.assertIn("cwd", recall_schema["properties"])
         self.assertIn("top_k", recall_schema["properties"])
         self.assertIn("explain", recall_schema["properties"])
+        brief_schema = tools[3]["inputSchema"]
+        self.assertEqual(brief_schema["required"], ["cwd"])
+        self.assertIn("limit", brief_schema["properties"])
 
         # 5. Unknown method with id returns JSON-RPC -32601
         unknown_resp = self.server.handle_message(
@@ -425,7 +475,7 @@ class DreamBrainMCPUnitTestCase(unittest.TestCase):
         )
         self.assertFalse(stats_resp["result"]["isError"])
         text = stats_resp["result"]["content"][0]["text"]
-        self.assertIn("4 living, 1 stubs", text)
+        self.assertIn("5 living, 1 stubs", text)
         self.assertIn("projects/chat-app", text)
         self.assertIn("projects/gateway", text)
         self.assertIn("lessons", text)
@@ -717,6 +767,192 @@ Always verify checksums before promoting artifacts.
             first_line = resp["result"]["content"][0]["text"].splitlines()[0]
             self.assertIn(expected_trust, first_line, f"unexpected trust header for {slug}: {first_line}")
 
+    def _call_brief(self, brief_id, arguments):
+        resp = self.server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": brief_id,
+                "method": "tools/call",
+                "params": {"name": "brain_brief", "arguments": arguments},
+            }
+        )
+        return resp
+
+    @staticmethod
+    def _parse_brief(resp):
+        text = resp["result"]["content"][0]["text"]
+        return json.loads(text)
+
+    def test_brain_brief_project_hit_returns_must_read_recent_changes_and_pointer(self) -> None:
+        # Age the other chat-app notes far beyond the 7-day window so exactly one
+        # note (core-router-baseline, created "now") is fresh and recently changed.
+        import os
+        import time
+
+        stale_ts = time.time() - 30 * 86400  # 30 days ago
+        for stale in (
+            self.kb / "projects" / "chat-app" / "proxy-egress-rule.md",
+            self.kb / "projects" / "chat-app" / "legacy-router-stub.md",
+        ):
+            os.utime(stale, (stale_ts, stale_ts))
+
+        # 1. tools/list now exposes brain_brief with cwd required
+        list_resp = self.server.handle_message(
+            {"jsonrpc": "2.0", "id": 60, "method": "tools/list", "params": {}}
+        )
+        tool_names = [t["name"] for t in list_resp["result"]["tools"]]
+        self.assertIn("brain_brief", tool_names)
+
+        # 2. Project hit: projects.json maps /Users/alice/chat to chat-app
+        (self.kb / ".dream" / "projects.json").write_text(
+            json.dumps({"/Users/alice/chat": "chat-app"}), encoding="utf-8"
+        )
+        resp = self._call_brief(61, {"cwd": "/Users/alice/chat", "limit": 3})
+        self.assertFalse(resp["result"]["isError"])
+        brief = self._parse_brief(resp)
+        self.assertEqual(brief["project"], "chat-app")
+        self.assertTrue(brief["matched"])
+        self.assertEqual(brief["branch"], "projects/chat-app")
+        self.assertEqual(brief["index_pointer"], "_index.md")
+
+        # must_read: sorted by mtime freshness, stubs excluded, limit honored
+        self.assertLessEqual(len(brief["must_read"]), 3)
+        slugs = [m["slug"] for m in brief["must_read"]]
+        self.assertEqual(slugs[0], "core-router-baseline")
+        self.assertNotIn("legacy-router-stub", slugs)
+        top = brief["must_read"][0]
+        self.assertEqual(top["path"], "projects/chat-app/core-router-baseline.md")
+        self.assertIn("Core router VLAN policy routing", top["one_liner"])
+        self.assertTrue(top["mtime"])
+
+        # recent_changes: only files modified in the last 7 days
+        recent_paths = [c["path"] for c in brief["recent_changes"]]
+        self.assertEqual(recent_paths, ["projects/chat-app/core-router-baseline.md"])
+        # Notes seeded at creation time count as recent too; assert ordering newest-first
+        mtimes = [m["mtime"] for m in brief["must_read"]]
+        self.assertEqual(mtimes, sorted(mtimes, reverse=True))
+
+        # 3. open_sim_proposals: only proposed/accepted with empty actual_outcome
+        sim = brief["open_sim_proposals"]
+        self.assertEqual(sim["open_count"], 2)
+        titles = " ".join(sim["titles"])
+        self.assertIn("SIM-2026-12-01-02", titles)
+        self.assertIn("SIM-2026-12-01-03", titles)
+        self.assertNotIn("SIM-2026-12-01-01", titles)  # outcome filled
+        self.assertNotIn("SIM-2026-12-01-04", titles)  # rejected
+        self.assertLessEqual(len(sim["titles"]), 3)
+
+        # 4. No .dream internals ever leak into a brief
+        text = resp["result"]["content"][0]["text"]
+        self.assertNotIn("internal-state", text)
+        self.assertNotIn("secret", text)
+
+    def test_brain_brief_project_miss_falls_back_to_general_lessons(self) -> None:
+        # No projects.json mapping, and no project dir matches this cwd
+        resp = self._call_brief(62, {"cwd": "/Users/alice/unknown-thing"})
+        self.assertFalse(resp["result"]["isError"])
+        brief = self._parse_brief(resp)
+        self.assertEqual(brief["project"], "通用")
+        self.assertFalse(brief["matched"])
+        self.assertEqual(brief["branch"], "lessons")
+        # must_read comes from lessons/ (freshest first), never empty for a seeded KB
+        self.assertGreaterEqual(len(brief["must_read"]), 1)
+        for item in brief["must_read"]:
+            self.assertTrue(item["path"].startswith("lessons/"))
+        # recent_changes likewise scoped to lessons/
+        for change in brief["recent_changes"]:
+            self.assertTrue(change["path"].startswith("lessons/"))
+
+        # Directory-name inference still counts as a hit: gateway appears in cwd
+        resp2 = self._call_brief(63, {"cwd": "/Users/alice/some-gateway-work"})
+        brief2 = self._parse_brief(resp2)
+        self.assertEqual(brief2["project"], "gateway")
+        self.assertTrue(brief2["matched"])
+        self.assertEqual(brief2["branch"], "projects/gateway")
+        gateway_slugs = [m["slug"] for m in brief2["must_read"]]
+        self.assertEqual(gateway_slugs, ["gateway-deploy-rule"])
+
+    def test_brain_brief_argument_validation_and_readonly(self) -> None:
+        # cwd required, non-empty string
+        for bad_args in (
+            {},
+            {"cwd": ""},
+            {"cwd": "   "},
+            {"cwd": 123},
+            {"cwd": None},
+            {"cwd": "/Users/alice/chat", "limit": 0},
+            {"cwd": "/Users/alice/chat", "limit": -1},
+            {"cwd": "/Users/alice/chat", "limit": "five"},
+            {"cwd": "/Users/alice/chat", "limit": True},
+        ):
+            resp = self._call_brief(64, bad_args)
+            self.assertTrue(
+                resp["result"]["isError"],
+                f"Expected isError=True for arguments {bad_args!r}, got {resp}",
+            )
+
+        # Read-only: repeated briefs must not touch .dream internals or create files
+        before = sorted(
+            p.name
+            for p in (self.kb / ".dream").iterdir()
+        )
+        for i in range(3):
+            self._call_brief(65 + i, {"cwd": "/Users/alice/chat"})
+        after = sorted(p.name for p in (self.kb / ".dream").iterdir())
+        self.assertEqual(before, after)
+
+        # Hebbian activity untouched: brief is recall-side, not read-side
+        act = dream_brain.load_activity(self.kb)
+        self.assertEqual(act["nodes"], {})
+        self.assertEqual(act["coactivations"], {})
+
+    def test_brain_brief_sim_ledger_edge_cases(self) -> None:
+        # Rewrite sim ledger with edge cases: whitespace outcome, status outside
+        # backticks, unknown status, missing actual_outcome field entirely.
+        (self.kb / "meta" / "sim-proposals.md").write_text(
+            """# SIM ledger
+
+### SIM-2026-12-02-01: Whitespace outcome counts as empty
+- **status**: `accepted`
+- **actual_outcome**:
+
+### SIM-2026-12-02-02: Status without backticks is ignored
+- **status**: proposed
+- **actual_outcome**:
+
+### SIM-2026-12-02-03: Unknown status ignored
+- **status**: `dreaming`
+- **actual_outcome**:
+
+### SIM-2026-12-02-04: Accepted with no actual_outcome field at all
+- **status**: `accepted`
+
+### SIM-2026-12-02-05: Proposed with real outcome not counted
+- **status**: `proposed`
+- **actual_outcome**: still being evaluated, not empty
+
+Trailing paragraph, no proposal.
+""",
+            encoding="utf-8",
+        )
+        resp = self._call_brief(70, {"cwd": "/Users/alice/unknown-thing"})
+        brief = self._parse_brief(resp)
+        sim = brief["open_sim_proposals"]
+        # 01 (empty outcome) + 04 (missing field) are open; 02/03/05 are not
+        self.assertEqual(sim["open_count"], 2)
+        joined = " ".join(sim["titles"])
+        self.assertIn("SIM-2026-12-02-01", joined)
+        self.assertIn("SIM-2026-12-02-04", joined)
+        self.assertNotIn("SIM-2026-12-02-02", joined)
+        self.assertNotIn("SIM-2026-12-02-03", joined)
+        self.assertNotIn("SIM-2026-12-02-05", joined)
+
+        # Missing sim ledger entirely -> zero open proposals, no error
+        (self.kb / "meta" / "sim-proposals.md").unlink()
+        resp2 = self._call_brief(71, {"cwd": "/Users/alice/unknown-thing"})
+        self.assertFalse(resp2["result"]["isError"])
+        self.assertEqual(self._parse_brief(resp2)["open_sim_proposals"], {"open_count": 0, "titles": []})
+
 
 class DreamBrainMCPSubprocessE2ETestCase(unittest.TestCase):
     def setUp(self) -> None:
@@ -774,6 +1010,15 @@ class DreamBrainMCPSubprocessE2ETestCase(unittest.TestCase):
                 "method": "tools/call",
                 "params": {"name": "brain_stats", "arguments": {}},
             },
+            {
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "brain_brief",
+                    "arguments": {"cwd": "/Users/alice/some-gateway-work", "limit": 2},
+                },
+            },
             {"jsonrpc": "2.0", "id": 9, "method": "nonexistent/method"},
         ]
         stdin_payload = "\n".join(json.dumps(r) for r in requests) + "\n"
@@ -789,16 +1034,19 @@ class DreamBrainMCPSubprocessE2ETestCase(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, f"stderr: {proc.stderr}")
 
         out_lines = [line for line in proc.stdout.splitlines() if line.strip()]
-        # 10 messages sent, 1 notification -> exactly 9 JSON-RPC response lines
-        self.assertEqual(len(out_lines), 9, f"Unexpected stdout lines:\n{proc.stdout}")
+        # 11 messages sent, 1 notification -> exactly 10 JSON-RPC response lines
+        self.assertEqual(len(out_lines), 10, f"Unexpected stdout lines:\n{proc.stdout}")
 
         responses = [json.loads(line) for line in out_lines]
         by_id = {r["id"]: r for r in responses}
-        self.assertEqual(set(by_id.keys()), {1, 2, 3, 4, 5, 6, 7, 8, 9})
+        self.assertEqual(set(by_id.keys()), {1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
 
         self.assertEqual(by_id[1]["result"]["serverInfo"]["name"], "agent-dream-brain")
         self.assertEqual(by_id[2]["result"], {})
-        self.assertEqual([t["name"] for t in by_id[3]["result"]["tools"]], ["brain_recall", "brain_read", "brain_stats"])
+        self.assertEqual(
+            [t["name"] for t in by_id[3]["result"]["tools"]],
+            ["brain_recall", "brain_read", "brain_stats", "brain_brief"],
+        )
 
         recall_text = by_id[4]["result"]["content"][0]["text"]
         self.assertIn("[[mesh-ap-disconnect]]", recall_text)
@@ -813,6 +1061,15 @@ class DreamBrainMCPSubprocessE2ETestCase(unittest.TestCase):
         self.assertTrue(by_id[7]["result"]["isError"])
         self.assertIn("2 reinforced nodes, 1 co-activation pairs", by_id[8]["result"]["content"][0]["text"])
         self.assertEqual(by_id[9]["error"]["code"], -32601)
+
+        # brain_brief over stdio: project inferred from directory name, valid JSON payload
+        brief_text = by_id[10]["result"]["content"][0]["text"]
+        self.assertFalse(by_id[10]["result"]["isError"])
+        brief = json.loads(brief_text)
+        self.assertEqual(brief["project"], "gateway")
+        self.assertEqual(brief["branch"], "projects/gateway")
+        self.assertEqual([m["slug"] for m in brief["must_read"]], ["gateway-deploy-rule"])
+        self.assertNotIn("internal-state", brief_text)  # .dream internals never leak
 
         # Verify persisted Hebbian reinforcement + co-activation edge on disk
         act = dream_brain.load_activity(self.kb)

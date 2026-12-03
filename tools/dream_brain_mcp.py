@@ -9,6 +9,7 @@ Tools exposed:
   - brain_recall: Spreading-activation recall returning pointer cards + propagation paths.
   - brain_read:   Safe note reader inside $KB_DIR with automatic Hebbian reinforcement.
   - brain_stats:  Brain graph topology and Hebbian activity summary.
+  - brain_brief:  One-shot project kickoff brief (must-read notes, recent changes, open SIM proposals).
 
 Usage:
   python3 tools/dream_brain_mcp.py [--kb-dir ~/knowledge]
@@ -18,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import datetime
 import json
 import re
 import sys
@@ -37,6 +39,7 @@ from dream_brain import (  # noqa: E402
     recall_memories,
     reinforce_memories,
 )
+import export_sessions  # noqa: E402
 
 SERVER_NAME = "agent-dream-brain"
 SERVER_VERSION = "1.0.0"
@@ -132,6 +135,34 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "brain_brief",
+        "description": (
+            "One-shot project kickoff brief for an agent starting work in a directory. "
+            "Infers the knowledge-base project from cwd (path -> project mapping), then returns: "
+            "must-read notes for the project (top-N by freshness), files changed in the project "
+            "directory over the last 7 days, open SIM self-evolution proposals awaiting outcomes, "
+            "and the index pointer. Read-only."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cwd": {
+                    "type": "string",
+                    "description": "Current working directory to infer the project from (required).",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum number of must-read entries to return (default 5).",
+                    "default": 5,
+                    "minimum": 1,
+                    "maximum": 20,
+                },
+            },
+            "required": ["cwd"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -142,6 +173,143 @@ def _is_within(path: Path, root: Path) -> bool:
         return True
     except ValueError:
         return False
+
+
+BRIEF_RECENT_DAYS = 7
+SIM_OPEN_STATUSES = ("proposed", "accepted")
+SIM_MAX_TITLES = 3
+BRIEF_MAX_LIMIT = 20
+
+# Parsed from _index.md lines like: `- [[slug]] — one liner`
+_INDEX_ENTRY_RE = re.compile(r"^\s*-\s*\[\[([^\]|#]+?)(?:\]\]|#|\|)")
+
+
+def _parse_index_one_liners(kb_root: Path) -> Dict[str, str]:
+    """Parse _index.md entry lines into {slug: one_liner} (line text after the wiki link).
+
+    Deliberately line/mtime-based (not frontmatter-parsed): _index entries carry no
+    frontmatter and the em-dash separator makes a regex per line the most robust parse
+    (never parsed here as YAML to avoid the known YAML edge-case traps).
+    """
+    index_path = kb_root / "_index.md"
+    one_liners: Dict[str, str] = {}
+    try:
+        text = index_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return one_liners
+    for line in text.splitlines():
+        m = _INDEX_ENTRY_RE.match(line)
+        if not m:
+            continue
+        slug = m.group(1).strip()
+        rest = line[m.end():]
+        rest = rest.lstrip("]").lstrip()
+        one_liner = rest[1:].strip() if rest.startswith("—") else rest.strip()
+        if slug and slug not in one_liners:
+            one_liners[slug] = one_liner
+    return one_liners
+
+
+def _parse_sim_proposals(kb_root: Path) -> List[Dict[str, str]]:
+    """Parse meta/sim-proposals.md into proposal dicts (id, title, status, has_outcome).
+
+    A proposal is open iff its status backtick value is proposed/accepted AND its
+    actual_outcome value is empty (missing field or empty content).
+    """
+    sim_path = kb_root / "meta" / "sim-proposals.md"
+    proposals: List[Dict[str, str]] = []
+    try:
+        text = sim_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return proposals
+
+    current: Optional[Dict[str, str]] = None
+    for line in text.splitlines():
+        heading = re.match(r"^###\s+(SIM-[0-9A-Za-z-]+)\s*:?\s*(.*)$", line)
+        if heading:
+            if current is not None:
+                proposals.append(current)
+            current = {
+                "id": heading.group(1),
+                "title": heading.group(2).strip(),
+                "status": "",
+                "actual_outcome": None,
+            }
+            continue
+        if current is None:
+            continue
+        status_m = re.match(r"^\s*-\s*\*{0,2}status\*{0,2}\s*:?\s*`([^`]+)`", line)
+        if status_m:
+            current["status"] = status_m.group(1).strip().lower()
+            continue
+        outcome_m = re.match(r"^\s*-\s*\*{0,2}actual_outcome\*{0,2}\s*:?\s*(.*)$", line)
+        if outcome_m:
+            current["actual_outcome"] = outcome_m.group(1).strip()
+    if current is not None:
+        proposals.append(current)
+    return proposals
+
+
+def _iter_project_md_files(kb_root: Path, branch: str) -> List[Path]:
+    """List markdown files under a tree branch (e.g. 'projects/kt-signal' or 'lessons').
+
+    Walks the live filesystem instead of the graph cache so freshly added (not yet
+    indexed) notes are included. Hidden directories and .dream/ are excluded.
+    """
+    branch_dir = kb_root / branch
+    if not branch_dir.is_dir():
+        return []
+    out: List[Path] = []
+    try:
+        for md_path in branch_dir.rglob("*.md"):
+            try:
+                rel_parts = md_path.relative_to(kb_root).parts
+            except ValueError:
+                continue
+            if any(p == ".dream" or p.startswith(".") for p in rel_parts):
+                continue
+            out.append(md_path)
+    except OSError:
+        return []
+    return out
+
+
+def _is_stub_md(path: Path) -> bool:
+    """Cheap stub (MOVED TO) detector: body below 400 chars matches the stub pattern."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    if len(text) > 400:
+        return False
+    body = text.split("---", 2)[-1] if text.startswith("---") else text
+    return re.search(r"MOVED\s+TO\s+\[\[", body, re.IGNORECASE) is not None
+
+
+def _mtime_iso(path: Path) -> str:
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        return ""
+    return datetime.datetime.fromtimestamp(mtime).astimezone().isoformat(timespec="seconds")
+
+
+def _mtime_ts(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _safe_rel(path: Path, kb_root: Path) -> str:
+    """KB-relative posix path, but never leak absolute paths if resolution escapes root."""
+    try:
+        resolved = path.resolve()
+        if _is_within(resolved, kb_root):
+            return resolved.relative_to(kb_root).as_posix()
+    except OSError:
+        pass
+    return path.name
 
 
 def _tool_result(text: str, is_error: bool = False) -> Dict[str, Any]:
@@ -456,6 +624,130 @@ class DreamBrainMCPServer:
             lines.append(f"- Top hubs: {hubs_str}")
         return _tool_result("\n".join(lines), is_error=False)
 
+    def _infer_project(self, norm_cwd: str, proj_map: Dict[str, str]) -> Tuple[str, bool]:
+        """Infer (project, matched) for cwd, strictly hit-based.
+
+        Sources (same as brain_recall tree-scope biasing): explicit .dream/projects.json
+        mapping (longest key wins), then existing directory names under projects/.
+        Unlike export_sessions.infer_project_and_target, no leaf-directory guess:
+        an unmatched cwd returns ("通用", False) so callers fall back to lessons/.
+        """
+        if norm_cwd:
+            # 1. Explicit mapping from .dream/projects.json (longest key wins)
+            for key in sorted(proj_map.keys(), key=len, reverse=True):
+                expanded = str(Path(key).expanduser()) if key.startswith("~") else key
+                dash_form = expanded.lstrip("/").replace("/", "-")
+                if expanded in norm_cwd or key in norm_cwd or (dash_form and dash_form in norm_cwd):
+                    return export_sessions.safe_slug(proj_map[key], max_len=48), True
+
+            # 2. Match against existing folder names in $KB_DIR/projects/
+            projects_dir = self.kb_dir / "projects"
+            if projects_dir.is_dir():
+                existing = sorted(
+                    (p.name for p in projects_dir.iterdir() if p.is_dir() and not p.name.startswith(".")),
+                    key=len,
+                    reverse=True,
+                )
+                low_cwd = norm_cwd.lower()
+                for name in existing:
+                    if name.lower() in low_cwd:
+                        return name, True
+        return "通用", False
+
+    def _brief_must_read(self, kb_root: Path, branch: str, limit: int) -> List[Dict[str, Any]]:
+        """Top-N living notes in a tree branch, freshest first (file mtime, stubs excluded)."""
+        one_liners = _parse_index_one_liners(kb_root)
+        entries: List[Tuple[float, Dict[str, Any]]] = []
+        for md_path in _iter_project_md_files(kb_root, branch):
+            if _is_stub_md(md_path):
+                continue
+            rel = _safe_rel(md_path, kb_root)
+            slug = md_path.stem
+            ts = _mtime_ts(md_path)
+            entries.append(
+                (
+                    ts,
+                    {
+                        "slug": slug,
+                        "path": rel,
+                        "one_liner": one_liners.get(slug, ""),
+                        "mtime": _mtime_iso(md_path),
+                    },
+                )
+            )
+        entries.sort(key=lambda e: e[0], reverse=True)
+        return [item for _, item in entries[:limit]]
+
+    def _brief_recent_changes(self, kb_root: Path, branch: str) -> List[Dict[str, str]]:
+        """Files under the project branch modified within the last 7 days (newest first)."""
+        cutoff = datetime.datetime.now().astimezone() - datetime.timedelta(days=BRIEF_RECENT_DAYS)
+        changed: List[Tuple[float, str]] = []
+        for path in _iter_project_md_files(kb_root, branch):
+            try:
+                mtime = datetime.datetime.fromtimestamp(path.stat().st_mtime).astimezone()
+            except OSError:
+                continue
+            if mtime >= cutoff:
+                changed.append((mtime.timestamp(), _safe_rel(path, kb_root)))
+        changed.sort(reverse=True)
+        return [{"path": rel} for _, rel in changed]
+
+    def _tool_brain_brief(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        cwd = args.get("cwd")
+        if not isinstance(cwd, str) or not cwd.strip():
+            return _tool_result(
+                "Invalid argument 'cwd': must be a non-empty string.", is_error=True
+            )
+
+        raw_limit = args.get("limit", 5)
+        if raw_limit is None:
+            raw_limit = 5
+        if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 1:
+            return _tool_result(
+                "Invalid argument 'limit': must be a positive integer.", is_error=True
+            )
+        limit = min(BRIEF_MAX_LIMIT, raw_limit)
+
+        kb_root = self.kb_dir.resolve()
+
+        # Project inference: same data sources as brain_recall's tree-scope biasing
+        # (.dream/projects.json path->project map + existing projects/ directories),
+        # but strictly hit-based: when neither source matches we fall back to "通用"
+        # and surface freshest lessons/ notes instead of guessing a project name.
+        norm_cwd = cwd.strip()
+        proj_map = export_sessions.load_project_map(self.kb_dir)
+        project, matched = self._infer_project(norm_cwd, proj_map)
+        branch = f"projects/{project}" if matched else "lessons"
+
+        must_read = self._brief_must_read(kb_root, branch, limit)
+        recent_changes = self._brief_recent_changes(kb_root, branch)
+
+        # Open SIM proposals: status proposed/accepted with empty actual_outcome.
+        open_proposals = [
+            p
+            for p in _parse_sim_proposals(kb_root)
+            if p["status"] in SIM_OPEN_STATUSES and not (p["actual_outcome"] or "").strip()
+        ]
+        open_sim = {
+            "open_count": len(open_proposals),
+            "titles": [f"{p['id']}: {p['title']}".strip(": ") for p in open_proposals[:SIM_MAX_TITLES]],
+        }
+
+        payload: Dict[str, Any] = {
+            "project": project,
+            "branch": branch,
+            "matched": matched,
+            "must_read": must_read,
+            "recent_changes": recent_changes,
+            "open_sim_proposals": open_sim,
+            "index_pointer": "_index.md",
+            "note": (
+                "must_read sorted by file freshness; entries typed military-rule are binding rules. "
+                "Use brain_read(slug) to load a note; _index.md lists the full project section."
+            ),
+        }
+        return _tool_result(json.dumps(payload, ensure_ascii=False, indent=2), is_error=False)
+
     def handle_message(self, msg: Any) -> Optional[Dict[str, Any]]:
         """Process one decoded JSON-RPC message. Returns response dict or None for notifications."""
         if not isinstance(msg, dict):
@@ -523,6 +815,8 @@ class DreamBrainMCPServer:
                         result = self._tool_brain_read(tool_args)
                     elif tool_name == "brain_stats":
                         result = self._tool_brain_stats(tool_args)
+                    elif tool_name == "brain_brief":
+                        result = self._tool_brain_brief(tool_args)
                     else:
                         result = _tool_result(f"Unknown tool: {tool_name}", is_error=True)
                 except Exception as exc:  # pragma: no cover - defensive fallback
