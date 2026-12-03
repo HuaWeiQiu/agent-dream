@@ -100,6 +100,12 @@ def _run_history(kb: Path, limit: int = 10) -> List[Dict[str, Any]]:
                 "deleted": len(r.get("deleted") or []),
                 "violations": len(r.get("violations") or []),
                 "salvaged": r.get("salvaged_count"),
+                "files": {
+                    "added": [str(x) for x in (r.get("added") or [])][:30],
+                    "modified": [str(x) for x in (r.get("modified") or [])][:30],
+                    "deleted": [str(x) for x in (r.get("deleted") or [])][:30],
+                    "violations": [str(x) for x in (r.get("violations") or [])][:10],
+                },
             }
         )
     return out
@@ -469,10 +475,27 @@ h2 .r{margin-left:auto;font-weight:400;font-size:11px}
 .run .m .l{font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.07em;margin-top:4px;font-weight:600}
 
 /* 项目网格:每项一张卡 */
-.grid3{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px}
+.grid3{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px;align-items:start}
 .proj{padding:14px 16px;cursor:pointer;transition:border-color .12s,transform .12s}
-.proj:hover{border-color:var(--line-2);transform:translateY(-1px)}
+.proj:hover{border-color:var(--line-2);transform:translateY(-1px);background:var(--panel-2)}
 .proj.on{border-color:var(--accent-2)}
+.proj .chev{margin-left:auto;color:var(--muted);font-size:11px;transition:transform .15s;flex-shrink:0}
+.proj.open .chev{transform:rotate(90deg)}
+.proj .body{display:none;margin-top:12px;padding-top:10px;border-top:1px solid var(--line);max-height:240px;overflow:auto}
+.proj.open .body{display:block}
+.kpi{transition:background .12s,transform .12s}
+.kpi:hover{background:var(--panel-2);transform:translateY(-1px)}
+.seg{display:inline-flex;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:2px;gap:2px}
+.seg span{padding:4px 11px;border-radius:6px;font-size:12px;color:var(--muted);cursor:pointer;font-weight:500}
+.seg span.on{background:var(--panel-3);color:var(--fg)}
+.seg span:hover:not(.on){color:var(--fg-2)}
+.runrow{cursor:pointer}
+.runrow .chev{display:inline-block;color:var(--muted);font-size:10px;transition:transform .15s;margin-right:6px}
+.runrow.open .chev{transform:rotate(90deg)}
+.rundetail td{background:var(--bg);padding:10px 15px 12px 38px;font-size:12px;color:var(--muted)}
+.rundetail .f,.proj .body .f{display:inline-block;margin:2px 8px 2px 0;font-family:ui-monospace,Menlo,monospace;font-size:11px;color:var(--fg-2);line-height:1.6}
+.proj .body .f{display:block;margin:1px 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rundetail .f.add{color:var(--green)}.rundetail .f.del{color:var(--red)}.rundetail .f.mod{color:var(--yellow)}
 .proj .name{display:flex;align-items:center;gap:9px;font-weight:600;font-size:13px;margin-bottom:11px;min-width:0}
 .proj .name .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .proj .name .r{flex-shrink:0}
@@ -546,19 +569,19 @@ tr:hover td{background:var(--panel-2)}
     <div class="card run"><div class="bd" id="lastRun"></div></div>
     <h2>知识库 <span class="r" id="kbTotal"></span></h2>
     <div class="grid3" id="projects"></div>
-    <div class="note-list card" id="notes" style="margin-top:12px;padding:6px 16px;display:none"></div>
   </div>
 
   <div class="section" id="s-kb">
     <div class="kpis" id="kbCards"></div>
     <h2>项目</h2>
     <div class="grid3" id="kbProjects"></div>
-    <div class="note-list card" id="kbNotes" style="margin-top:12px;padding:6px 16px;display:none"></div>
   </div>
 
   <div class="section" id="s-runs">
-    <h2 style="margin-top:0">运行历史 <span class="r">来自 history/index.json,每轮蒸馏前建快照,违规自动回滚</span></h2>
-    <table><thead><tr><th>run_id</th><th>状态</th><th class="num">+增</th><th class="num">~改</th><th class="num">−删</th><th class="num">违规</th><th class="num">打捞</th></tr></thead><tbody id="runs"></tbody></table>
+    <h2 style="margin-top:0">运行历史 <span class="r">来自 history/index.json,每轮蒸馏前建快照,违规自动回滚</span>
+      <span class="seg" style="margin-left:12px"><span class="on" data-v="table">表格</span><span data-v="cards">卡片</span></span></h2>
+    <div id="runsTable"><table><thead><tr><th>run_id</th><th>状态</th><th class="num">+增</th><th class="num">~改</th><th class="num">−删</th><th class="num">违规</th><th class="num">打捞</th></tr></thead><tbody id="runs"></tbody></table></div>
+    <div id="runsCards" class="grid3" style="display:none"></div>
   </div>
 
   <div class="section" id="s-sim">
@@ -642,14 +665,24 @@ $('lastRun').innerHTML = `<div><div class="st">${statusPill(L.status)} <span sty
 
 $('kbTotal').textContent = `${K.notes_total} 篇 · ${I.entries||0} 条索引`;
 const maxN = Math.max(1,...K.projects.map(p=>p.notes));
-$('projects').innerHTML = K.projects.map(p=>`<div class="card proj" data-p="${p.project}"><div class="name"><span class="ic">${p.project.slice(0,2).toUpperCase()}</span><span class="nm">${p.project}</span><span class="r">${(p.notes/K.notes_total*100).toFixed(0)}%</span></div><div class="big">${p.notes}<small>篇</small></div><div class="bar"><i style="width:${p.notes/maxN*100}%"></i></div></div>`).join('');
-document.querySelectorAll('.proj').forEach(el => el.onclick = () => {
-  document.querySelectorAll('.proj').forEach(x=>x.classList.remove('on')); el.classList.add('on');
-  fetch('/api/notes?project='+encodeURIComponent(el.dataset.p)).then(r=>r.json()).then(n=>{
-    const box=$('notes'); box.style.display='block'; box.innerHTML = n.length ? n.map(x=>`<div class="note"><b>${x.slug}</b><span>${x.one_liner}</span></div>`).join('') : '<div class="empty">无</div>';
-    box.scrollIntoView({behavior:'smooth',block:'nearest'});
+$('projects').innerHTML = K.projects.map(p=>`<div class="card proj" data-p="${p.project}"><div class="name"><span class="ic">${p.project.slice(0,2).toUpperCase()}</span><span class="nm">${p.project}</span><span class="r">${(p.notes/K.notes_total*100).toFixed(0)}%</span><span class="chev">›</span></div><div class="big">${p.notes}<small>篇</small></div><div class="bar"><i style="width:${p.notes/maxN*100}%"></i></div><div class="body"></div></div>`).join('');
+const noteCache = {};
+function toggleProj(el, listSel) {
+  const wasOpen = el.classList.contains('open');
+  document.querySelectorAll(listSel+' .proj').forEach(x=>{x.classList.remove('open','on')});
+  if (wasOpen) return;
+  el.classList.add('open','on');
+  const body = el.querySelector('.body');
+  const key = el.dataset.p;
+  if (noteCache[key]) { body.innerHTML = noteCache[key]; return; }
+  body.innerHTML = '<div class="empty">加载中…</div>';
+  fetch('/api/notes?project='+encodeURIComponent(key)).then(r=>r.json()).then(n=>{
+    const html = n.length ? n.map(x=>`<div class="note"><b>${x.slug}</b><span>${x.one_liner}</span></div>`).join('') : '<div class="empty">该项目在 _index.md 里没有条目</div>';
+    noteCache[key] = html; body.innerHTML = html;
   });
-});
+}
+document.querySelectorAll('#projects .proj').forEach(el => el.onclick = () => toggleProj(el, '#projects'));
+document.querySelectorAll('#kbProjects .proj').forEach(el => el.onclick = () => toggleProj(el, '#kbProjects'));
 
 $('kbCards').innerHTML = [
   kpiCard('笔记', K.notes_total, 'projects + lessons + meta'),
@@ -657,15 +690,32 @@ $('kbCards').innerHTML = [
   kpiCard('索引纪律', I.exists?(I.over_200_bytes?`<span style="color:var(--red)">${I.over_200_bytes}</span>`:'<span style="color:var(--green)">全合规</span>'):'—', '≤200 字节/条', false),
   kpiCard('追踪会话', K.sessions_tracked==null?'—':K.sessions_tracked, 'state.json 游标'),
 ].join('');
-$('kbProjects').innerHTML = K.projects.map(p=>`<div class="card proj" data-p="${p.project}"><div class="name"><span class="ic">${p.project.slice(0,2).toUpperCase()}</span><span class="nm">${p.project}</span></div><div class="big">${p.notes}<small>篇</small></div><div class="bar"><i style="width:${p.notes/maxN*100}%"></i></div></div>`).join('');
-document.querySelectorAll('#kbProjects .proj').forEach(el => el.onclick = () => {
-  document.querySelectorAll('#kbProjects .proj').forEach(x=>x.classList.remove('on')); el.classList.add('on');
-  fetch('/api/notes?project='+encodeURIComponent(el.dataset.p)).then(r=>r.json()).then(n=>{
-    const box=$('kbNotes'); box.style.display='block'; box.innerHTML = n.length ? n.map(x=>`<div class="note"><b>${x.slug}</b><span>${x.one_liner}</span></div>`).join('') : '<div class="empty">无</div>';
-  });
-});
+$('kbProjects').innerHTML = K.projects.map(p=>`<div class="card proj" data-p="${p.project}"><div class="name"><span class="ic">${p.project.slice(0,2).toUpperCase()}</span><span class="nm">${p.project}</span><span class="chev">›</span></div><div class="big">${p.notes}<small>篇</small></div><div class="bar"><i style="width:${p.notes/maxN*100}%"></i></div><div class="body"></div></div>`).join('');
 
-$('runs').innerHTML = D.runs.map(r=>`<tr><td class="mono">${r.run_id||''}</td><td>${r.undone?'<span class="pill red">已回滚</span>':'<span class="pill green">生效</span>'}</td><td class="num">${r.added}</td><td class="num">${r.modified}</td><td class="num">${r.deleted}</td><td class="num">${r.violations?`<span style="color:var(--red)">${r.violations}</span>`:0}</td><td class="num">${r.salvaged||0}</td></tr>`).join('') || '<tr><td colspan="7" class="empty">暂无</td></tr>';
+
+const runStatus = r => r.undone ? '<span class="pill red">已回滚</span>' : '<span class="pill green">生效</span>';
+const fileTags = (r) => {
+  const f = r.files||{}; const parts=[];
+  if (f.added?.length) parts.push(f.added.map(x=>`<span class="f add">+ ${x.replace(/^projects\\//,'')}</span>`).join(''));
+  if (f.modified?.length) parts.push(f.modified.map(x=>`<span class="f mod">~ ${x.replace(/^projects\\//,'')}</span>`).join(''));
+  if (f.deleted?.length) parts.push(f.deleted.map(x=>`<span class="f del">− ${x.replace(/^projects\\//,'')}</span>`).join(''));
+  if (f.violations?.length) parts.push(f.violations.map(x=>`<span class="f del">! ${x}</span>`).join(''));
+  return parts.length ? parts.join('') : '<span style="color:var(--muted)">本轮无文件改动</span>';
+};
+$('runs').innerHTML = D.runs.map((r,i)=>`<tr class="runrow" data-i="${i}"><td class="mono"><span class="chev">›</span>${r.run_id||''}</td><td>${runStatus(r)}</td><td class="num">${r.added}</td><td class="num">${r.modified}</td><td class="num">${r.deleted}</td><td class="num">${r.violations?`<span style="color:var(--red)">${r.violations}</span>`:0}</td><td class="num">${r.salvaged||0}</td></tr><tr class="rundetail" data-d="${i}" style="display:none"><td colspan="7">${fileTags(r)}</td></tr>`).join('') || '<tr><td colspan="7" class="empty">暂无</td></tr>';
+document.querySelectorAll('.runrow').forEach(tr => tr.onclick = () => {
+  const d = document.querySelector(`.rundetail[data-d="${tr.dataset.i}"]`);
+  const open = d.style.display !== 'none';
+  document.querySelectorAll('.rundetail').forEach(x=>x.style.display='none');
+  document.querySelectorAll('.runrow').forEach(x=>x.classList.remove('open'));
+  if (!open) { d.style.display=''; tr.classList.add('open'); }
+});
+$('runsCards').innerHTML = D.runs.map(r=>`<div class="card proj" style="cursor:default"><div class="name"><span class="ic">${(r.run_id||'').slice(11,13)}${(r.run_id||'').slice(13,15)}</span><span class="nm mono">${(r.run_id||'').slice(0,10)} ${(r.run_id||'').slice(11,13)}:${(r.run_id||'').slice(13,15)}</span>${runStatus(r)}</div><div class="big" style="font-size:20px">+${r.added} <small>~${r.modified} −${r.deleted}</small></div><div class="body" style="display:block;max-height:none;border-top:none;padding-top:6px;margin-top:6px">${fileTags(r)}</div></div>`).join('') || '<div class="empty">暂无</div>';
+document.querySelectorAll('#s-runs .seg span').forEach(sp => sp.onclick = () => {
+  document.querySelectorAll('#s-runs .seg span').forEach(x=>x.classList.remove('on')); sp.classList.add('on');
+  $('runsTable').style.display = sp.dataset.v==='table' ? '' : 'none';
+  $('runsCards').style.display = sp.dataset.v==='cards' ? 'grid' : 'none';
+});
 
 const so = D.sim.open_count||0;
 $('simBadge').textContent = so; $('simBadge').className = 'badge'+(so?'':' zero');
