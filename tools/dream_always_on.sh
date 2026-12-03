@@ -754,6 +754,51 @@ if ! run_llm_prompt "organizer" "$ORGANIZER_MODEL" "$ORGANIZER_MAX_BUDGET_USD" "
   exit 1
 fi
 
+# ---- 3z. SIM 提案待闭环提醒（只提醒不阻塞；退出码不变） ----
+# 为什么：sim-proposals.md 的 actual_outcome 设计为"人工采纳后回填"，但没有任何
+# 触发点提醒人去回填，账本会停在 hypothesis 没有 observed——这恰是 SIM 论文里
+# 被 Full SIM 击败的 Problem-Only 基线。这里在 organizer 之后扫一遍，把待闭环
+# 条目亮出来，条数写进 status 的 sim_open 字段供 --status / 监控读取。
+SIM_OPEN_COUNT=0
+if [ -f "$KB_DIR/meta/sim-proposals.md" ]; then
+  SIM_OPEN_COUNT=$(python3 - "$KB_DIR/meta/sim-proposals.md" << 'PY'
+import re, sys
+try:
+    text = open(sys.argv[1], encoding="utf-8").read()
+except Exception:
+    print(0); sys.exit(0)
+# 按 "### SIM-" 分块；每块取 status 与 actual_outcome
+blocks = re.split(r"^### SIM-", text, flags=re.M)[1:]
+open_cnt = 0
+rows = []
+PLACEHOLDER = re.compile(r"(待|尚未|TBD|TODO|pending|未实测|未回填)", re.I)
+for b in blocks:
+    title = b.split("\n", 1)[0].strip()
+    m_st = re.search(r"\*\*status\*\*:\s*`?([a-z_]+)`?\s*\(?\s*([0-9]{4}-[0-9]{2}-[0-9]{2})?", b)
+    if not m_st:
+        continue
+    status = m_st.group(1).lower()
+    date = m_st.group(2) or ""
+    if status not in ("accepted", "proposed"):
+        continue
+    m_ao = re.search(r"\*\*actual_outcome\*\*:\s*(.*)", b)
+    ao = (m_ao.group(1).strip() if m_ao else "")
+    # 空 / 占位词 开头 或 整句都是占位 → 视为未闭环
+    if not ao or PLACEHOLDER.search(ao):
+        open_cnt += 1
+        rows.append((title, status, date, ao[:60]))
+if rows:
+    print("--- SIM 提案待闭环 ---", file=sys.stderr)
+    for t, s, d, a in rows:
+        print(f"  - {t}  [{s} {d}]  actual_outcome: {a or '(空)'}", file=sys.stderr)
+    print(f"  共 {open_cnt} 条 accepted/proposed 未回填 actual_outcome", file=sys.stderr)
+print(open_cnt)
+PY
+)
+  SIM_OPEN_COUNT="${SIM_OPEN_COUNT##*$'\n'}"
+  case "$SIM_OPEN_COUNT" in ''|*[!0-9]*) SIM_OPEN_COUNT=0 ;; esac
+fi
+
 # ---- 4. 硬闸门校验（针对本轮所有新建/改动笔记 + _index.md） ----
 echo "--- Validate (deep + strict-layout) ---"
 TOUCHED=()
@@ -822,13 +867,14 @@ fi
 # 仅保留最近 14 份日志
 find "$LOGS_DIR" -type f -name 'dream-*.log' -mtime +14 -delete 2>/dev/null || true
 
-EXTRA=$(python3 - "${#ANALYZED_OK[@]}" "${#ANALYZED_FAIL[@]}" "${#TOUCHED[@]}" "$LOG_FILE" << 'PY'
+EXTRA=$(python3 - "${#ANALYZED_OK[@]}" "${#ANALYZED_FAIL[@]}" "${#TOUCHED[@]}" "$LOG_FILE" "$SIM_OPEN_COUNT" << 'PY'
 import json, sys
 print(json.dumps({
     "analyzed_ok": int(sys.argv[1]),
     "analyzed_fail": int(sys.argv[2]),
     "validated_files": int(sys.argv[3]),
     "log_file": sys.argv[4],
+    "sim_open": int(sys.argv[5]),
 }))
 PY
 )
