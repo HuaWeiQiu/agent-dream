@@ -172,8 +172,8 @@ class DreamSimTestCase(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(buf_out.getvalue().strip(), "3")
         self.assertIn("共 3 条", buf_err.getvalue())
-        src = (TOOLS / "dream_always_on.sh").read_text(encoding="utf-8")
-        self.assertIn("dream_sim.py", src)
+        src = (TOOLS / "dream_run.py").read_text(encoding="utf-8")
+        self.assertIn("import dream_sim", src)
         self.assertNotIn("PLACEHOLDER = re.compile", src)
 
     def test_missing_ledger_is_zero(self) -> None:
