@@ -41,6 +41,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from dream_yaml import _line_indent, _starts_unclosed_quote  # 共享解析器唯一真源
 
 # ---------------------------------------------------------------------------
 # 常量
@@ -84,6 +85,13 @@ LARGE_FILE_LIMIT = 80 * 1024
 # 但 deep 模式下仍检查它的链接（它是全库最容易断链的地方）。
 INDEX_NAME = "_index.md"
 
+# _index.md 索引条目长度硬顶：索引是"指针卡"，新 agent 开工先读它。
+# 条目 = 从行首 `[[` 起到行尾整条（含 [[slug]] 与描述）。按 UTF-8 字节计
+# （中文一字算约 3 字节），≤200 字节必然 ≤200 字符，是更严的一侧口径。
+# 触发条件：--mode deep + --strict-layout（与 always_on 流水线一致）。
+INDEX_ENTRY_MAX_BYTES = 200
+INDEX_ENTRY_RE = re.compile(r"^\s*-\s*(\[\[[^\]]*\]\].*)$")
+
 MODES = ("lightweight", "deep", "disabled")
 
 
@@ -120,52 +128,8 @@ def is_block_scalar(val: str) -> bool:
     return val in BLOCK_SCALAR_MARKS or bool(BLOCK_SCALAR_RE.match(val))
 
 
-def _line_indent(raw: str) -> int:
-    expanded = raw.expandtabs(4)
-    return len(expanded) - len(expanded.lstrip())
 
 
-def _starts_unclosed_quote(val: str) -> Optional[str]:
-    """判断值是否以"未闭合的引号字符串"开头，返回引号字符或 None。
-
-    与 dream_governance._starts_unclosed_quote 保持逐字一致（两处为同一解析器的
-    副本；governance 为底层被本模块 import，不能反向引用）。
-
-    关键区分（回归修复）：`key: "foo"bar` 与 `key: 'foo'bar` 是本库手写实践中
-    常见的"裸标量内含引号字符"——引号在其中间已闭合、后面紧跟正文。
-    这种形态不是多行引号字符串，不得进入续行模式；否则后续整段缩进子键
-    （source_quote / valid_from / confidence 等）会被吞成续行，
-    导致合法笔记被硬闸门误杀。
-    真正未闭合的 `key: "foo` 仍返回引号，保留多行引号续行能力。
-    """
-    v = val.strip()
-    if len(v) < 1 or v[0] not in ('"', "'"):
-        return None
-    q = v[0]
-    if len(v) == 1:
-        return q
-    if q == '"':
-        escaped = False
-        for i in range(1, len(v)):
-            ch = v[i]
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                # 真正闭合（后为空/注释）与"闭合后紧跟正文"（裸标量含引号）
-                # 都不是多行引号串；只有扫到末尾仍未闭合才返回引号。
-                return None
-        return '"'
-    i = 1
-    while i < len(v):
-        if v[i] == "'":
-            if i + 1 < len(v) and v[i + 1] == "'":
-                i += 2
-                continue
-            return None  # 同上：闭合或闭合后接正文，均非多行引号串
-        i += 1
-    return "'"
 
 
 def _closes_quote(line_stripped: str, quote_char: str) -> bool:
@@ -1217,6 +1181,7 @@ class Report:
     index_failed: bool = False
     deep_checked: bool = False
     supersedes_checked: bool = False
+    index_long_entries: List[Tuple[int, str, int]] = field(default_factory=list)
 
     # -- 计数 ------------------------------------------------------------
 
@@ -1228,6 +1193,9 @@ class Report:
         failed.update(rel for rel, _ in self.unreadable)
         if self.strict_layout:
             failed.update(self.misplaced_files)
+            # 索引超长条目与目录散落同属 strict-layout 管的"库形状"问题
+            if self.index_long_entries:
+                failed.add(INDEX_NAME)
         if self.strict_readd:
             failed.update(rel for rel, _, _, _ in self.readd_hits)
         return failed
@@ -1242,6 +1210,34 @@ class Report:
     def stub_fail(self) -> int:
         failed = self.fail_files()
         return sum(1 for n in self.stubs if n.rel in failed)
+
+
+def check_index_entry_lengths(index_note: Note) -> List[Tuple[int, str, int]]:
+    """strict-layout 档索引条目长度检查。
+
+    _index.md 是新 agent 开工先读的指针卡：条目只该是"是什么 + 何时读"，
+    不该是摘要。条目定义 = 列表行从 `[[` 起到行尾整条（含 [[slug]] 与描述），
+    按 UTF-8 字节计长（中文一字算约 3 字节，≤200 字节必然 ≤200 字符，
+    取更严一侧口径）。超过 INDEX_ENTRY_MAX_BYTES 的条目在此返回
+    [(行号, 该条目, 字节数)]。
+
+    只认列表行（`- [[...`）：章节引言的普通段落不是条目，不检查；
+    行内代码里的字面 `[[slug]]` 示例同样不算（与 iter_body_links 同一理由）。
+    """
+    hits: List[Tuple[int, str, int]] = []
+    for i, line in enumerate(index_note.body.splitlines(), 1):
+        stripped = line.lstrip()
+        if not stripped.startswith("- "):
+            continue
+        cleaned = INLINE_CODE_RE.sub("", stripped[2:])
+        m = INDEX_ENTRY_RE.match("- " + cleaned)
+        if not m:
+            continue
+        entry = m.group(1)
+        size = len(entry.encode("utf-8"))
+        if size > INDEX_ENTRY_MAX_BYTES:
+            hits.append((i, entry, size))
+    return hits
 
 
 def build_report(args, root: Path, notes: List[Note]) -> Report:
@@ -1444,6 +1440,10 @@ def build_report(args, root: Path, notes: List[Note]) -> Report:
         }:
             report.index_failed = True
 
+        # strict-layout 档：索引条目超长（指针卡纪律，≤200 字节/条）
+        if index_note is not None and getattr(args, "strict_layout", False):
+            report.index_long_entries = check_index_entry_lengths(index_note)
+
     return report
 
 
@@ -1481,6 +1481,16 @@ def print_report(report: Report, audit: bool) -> None:
         print(f"[FAIL] {len(report.broken_links)} 处断链:")
         for rel, target in report.broken_links:
             print(f"  - {rel}: [[{target}]]")
+
+    # -- FAIL: 索引超长条目（strict-layout）--
+    if report.strict_layout and report.index_long_entries:
+        print(
+            f"[FAIL] {len(report.index_long_entries)} 条 _index.md 条目超 "
+            f"{INDEX_ENTRY_MAX_BYTES} 字节（索引是指针卡，只写是什么+何时读）:"
+        )
+        for line_no, entry, size in report.index_long_entries:
+            slug = entry.split("]]", 1)[0].lstrip("[")
+            print(f"  - {INDEX_NAME}:{line_no} [[{slug}]] ({size} 字节)")
 
     # -- FAIL: 读不了的文件 --
     if report.unreadable:
