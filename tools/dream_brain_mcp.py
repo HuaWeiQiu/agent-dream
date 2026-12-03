@@ -136,6 +136,19 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "brain_dashboard",
+        "description": (
+            "Return the always-on dream pipeline health snapshot: last run status/age, pending queue, "
+            "circuit breaker, launchd scheduler state, KB size per project, _index discipline, open SIM "
+            "proposals, and the last 10 runs with rollback flags. Same data the web panel shows; read-only."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "brain_brief",
         "description": (
             "One-shot project kickoff brief for an agent starting work in a directory. "
@@ -595,6 +608,31 @@ class DreamBrainMCPServer:
             )
         return _tool_result(header + content, is_error=False)
 
+    def _tool_brain_dashboard(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        """与 tools/dream_dashboard.py 同一份 collect()，只读。"""
+        try:
+            import importlib
+
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            dash = importlib.import_module("dream_dashboard")
+            snap = dash.collect(self.kb_dir)
+        except Exception as exc:  # pragma: no cover
+            return _tool_result(f"dashboard collect failed: {exc}", is_error=True)
+        h, L, S = snap["health"], snap["last_run"], snap["scheduler"]
+        lines = [
+            f"dream: {h['light']} {h['label']} | last_run={L.get('status')} ({h.get('last_run_age_min')} min ago) "
+            f"failures={h['consecutive_failures']} breaker_open={h['circuit_open']}",
+            f"queue: pending={snap['queue']['pending']} lock_held={snap['queue']['lock_held']} | "
+            f"scheduler: launchd_loaded={S['loaded']} last_exit={S.get('last_exit')} next_in={S.get('next_run_in_min')} min",
+            f"kb: notes={snap['kb']['notes_total']} projects={len(snap['kb']['projects'])} "
+            f"index_entries={snap['kb']['index'].get('entries')} over_200B={snap['kb']['index'].get('over_200_bytes')}",
+            f"sim_open={snap['sim'].get('open_count')}",
+            "runs: " + ", ".join(
+                f"{r['run_id']}{'(undone)' if r['undone'] else ''}+{r['added']}~{r['modified']}" for r in snap["runs"][:5]
+            ),
+        ]
+        return _tool_result("\n".join(lines))
+
     def _tool_brain_stats(self, args: Dict[str, Any]) -> Dict[str, Any]:
         _ = args
         graph = load_or_build_graph(self.kb_dir)
@@ -831,6 +869,8 @@ class DreamBrainMCPServer:
                         result = self._tool_brain_read(tool_args)
                     elif tool_name == "brain_stats":
                         result = self._tool_brain_stats(tool_args)
+                    elif tool_name == "brain_dashboard":
+                        result = self._tool_brain_dashboard(tool_args)
                     elif tool_name == "brain_brief":
                         result = self._tool_brain_brief(tool_args)
                     else:

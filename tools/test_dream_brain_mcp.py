@@ -200,13 +200,13 @@ class DreamBrainMCPUnitTestCase(unittest.TestCase):
         )
         tools = list_resp["result"]["tools"]
         names = [t["name"] for t in tools]
-        self.assertEqual(names, ["brain_recall", "brain_read", "brain_stats", "brain_brief"])
+        self.assertEqual(names, ["brain_recall", "brain_read", "brain_stats", "brain_dashboard", "brain_brief"])
         recall_schema = tools[0]["inputSchema"]
         self.assertEqual(recall_schema["required"], ["query"])
         self.assertIn("cwd", recall_schema["properties"])
         self.assertIn("top_k", recall_schema["properties"])
         self.assertIn("explain", recall_schema["properties"])
-        brief_schema = tools[3]["inputSchema"]
+        brief_schema = next(t for t in tools if t["name"] == "brain_brief")["inputSchema"]
         self.assertEqual(brief_schema["required"], ["cwd"])
         self.assertIn("limit", brief_schema["properties"])
 
@@ -982,6 +982,21 @@ Trailing paragraph, no proposal.
         self.assertIn("SIM-2026-12-03-02", joined)
         self.assertNotIn("SIM-2026-12-03-03", joined)
 
+    def test_brain_dashboard_snapshot_is_readonly_and_consistent(self) -> None:
+        # brain_dashboard 必须与 dream_dashboard.collect() 同口径,且只读(调用前后 KB 文件 mtime 不变)
+        before = sorted((p, p.stat().st_mtime_ns) for p in self.kb.rglob("*") if p.is_file())
+        resp = self.server.handle_message({
+            "jsonrpc": "2.0", "id": 73, "method": "tools/call",
+            "params": {"name": "brain_dashboard", "arguments": {}},
+        })
+        self.assertFalse(resp["result"]["isError"])
+        text = resp["result"]["content"][0]["text"]
+        self.assertIn("dream:", text)
+        self.assertIn("launchd_loaded=", text)
+        self.assertIn("sim_open=", text)
+        after = sorted((p, p.stat().st_mtime_ns) for p in self.kb.rglob("*") if p.is_file())
+        self.assertEqual(before, after)
+
 
 class DreamBrainMCPSubprocessE2ETestCase(unittest.TestCase):
     def setUp(self) -> None:
@@ -1074,7 +1089,7 @@ class DreamBrainMCPSubprocessE2ETestCase(unittest.TestCase):
         self.assertEqual(by_id[2]["result"], {})
         self.assertEqual(
             [t["name"] for t in by_id[3]["result"]["tools"]],
-            ["brain_recall", "brain_read", "brain_stats", "brain_brief"],
+            ["brain_recall", "brain_read", "brain_stats", "brain_dashboard", "brain_brief"],
         )
 
         recall_text = by_id[4]["result"]["content"][0]["text"]
