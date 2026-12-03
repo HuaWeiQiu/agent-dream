@@ -2,7 +2,7 @@
 
 [中文](README.md) | [English](README.en.md)
 
-A **zero-dependency, multi-agent global memory distillation and associative recall system**. It continuously distills local coding/work sessions across all your AI agents (**Claude Code, Codex, Antigravity, Cursor, Kimi Code, DeepSeek Harness, ZCode, Alma**) into a single, structured, source-grounded, non-rotting Markdown knowledge base — and generates auditable self-improvement proposals inspired by Google DeepMind's **SIM (Self-Improvement Memory)**.
+A **zero-dependency, multi-agent global memory distillation and associative recall system**. It continuously distills local coding/work sessions across all your AI agents (**Claude Code, Codex, Antigravity, Cursor, Kimi Code, DeepSeek Harness, ZCode, Alma**) into a single, structured, source-grounded, non-rotting Markdown knowledge base — and maintains an auditable self-improvement **proposal ledger** that follows the record schema of Google's **SIM (Self-Improvement Memory, arXiv:2611.18856)** — proposals only, human-approved, no automated evaluation loop.
 
 The goal is simple: **every new agent session starts knowing your project decisions, pitfalls, and hard rules; idle at 0 tokens 99% of the time, waking up only when new work crosses a threshold — without duplicates, runaway spend, secret leaks, or silent memory rot.**
 
@@ -21,7 +21,7 @@ $KB_DIR/                                # Default: ~/knowledge (override via KB_
 │   ├── <project-a>/                    #   Project A notes (prefixed by project)
 │   └── <project-b>/                    #   Project B notes
 ├── lessons/                            # Cross-project engineering lessons, rules, debugging playbooks
-├── meta/                               # Meta-memory & self-improvement ledger (Google RSI/SIM)
+├── meta/                               # Meta-memory & self-improvement proposal ledger (Google SIM record schema)
 │   └── sim-proposals.md                #   Rule/Skill evolution proposals (propose-only, human-approved)
 └── .dream/                             # Runtime state (excluded from knowledge search)
     ├── state.json                      #   Global window + per-session cursors (turn_count + sha256)
@@ -139,7 +139,7 @@ python3 -m unittest discover -s tools -p 'test_*.py' -v
 
 ## Design Credits
 
-Prompts and distillation discipline are adapted from Anthropic's [CMA dreaming cookbook](https://github.com/anthropics/claude-cookbooks) (MIT) and Always-On zero-idle agent blueprint; provenance fields draw from [Cognee](https://github.com/topoteretes/cognee) and [Graphiti](https://github.com/getzep/graphiti); cross-model provenance and rule evolution ledger follow Google DeepMind's *Self-Improvement Memory Enables Continual Recursive Self-Improvement* (arXiv:2611.18856); query-time SQL dynamic entity hyperedges are inspired by Zleap SAG 2.0; long-running anti-rot governance (anti-zombie re-add, salvage, circuit breaker, trust boundaries) draws inspiration from [Orca](https://github.com/stablyai/orca)'s bot memory engineering.
+Prompts and distillation discipline are adapted from Anthropic's [CMA dreaming cookbook](https://github.com/anthropics/claude-cookbooks) (MIT) and Always-On zero-idle agent blueprint; provenance fields draw from [Cognee](https://github.com/topoteretes/cognee) and [Graphiti](https://github.com/getzep/graphiti); cross-model provenance and the rule-evolution proposal ledger's record schema follow Google's (Cloud AI-led, DeepMind contributing) *Self-Improvement Memory Enables Continual Recursive Self-Improvement* (arXiv:2611.18856) — schema borrowed, automated loop not; query-time SQL dynamic entity hyperedges are inspired by Zleap SAG 2.0; long-running anti-rot governance (anti-zombie re-add, salvage, circuit breaker, trust boundaries) draws inspiration from [Orca](https://github.com/stablyai/orca)'s bot memory engineering.
 
 ## License
 

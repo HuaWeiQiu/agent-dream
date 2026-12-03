@@ -2,7 +2,7 @@
 
 [中文](README.md) | [English](README.en.md)
 
-面向**多 Agent 协作的全局记忆蒸馏机制**：把本机所有 AI Agent（Alma / Claude Code / Codex / Antigravity / Kimi Code / DeepSeek Harness / ZCode / Cursor 等）干活的过程，自动蒸馏成一份**分类清晰、不会过期、可溯源、所有 Agent 共读**的项目知识库，并基于 Google DeepMind **SIM（Self-Improvement Memory）** 思路持续产出可审计的规则/Skill 自进化提案。
+面向**多 Agent 协作的全局记忆蒸馏机制**：把本机所有 AI Agent（Alma / Claude Code / Codex / Antigravity / Kimi Code / DeepSeek Harness / ZCode / Cursor 等）干活的过程，自动蒸馏成一份**分类清晰、不会过期、可溯源、所有 Agent 共读**的项目知识库，并参照 Google **SIM（Self-Improvement Memory, arXiv:2611.18856）** 的记录格式维护一本可审计的规则/Skill 自进化**提案账本**（只提案、人工审批、不自动闭环）。
 
 目标很简单：**让每个新开的 Agent 开工前读一遍全局库就知道当前项目现状、决策理由和踩过的坑；平时 0 token 休眠，攒够新会话或到点自动唤醒增量沉淀，不重复、不烧钱、不泄密、不越权。**
 
@@ -21,7 +21,7 @@ $KB_DIR/                                # 默认 ~/knowledge，可用 KB_DIR 覆
 │   ├── <project-a>/                    #   项目 A 笔记（带项目前缀）
 │   └── <project-b>/                    #   项目 B 笔记
 ├── lessons/                            # 跨项目通用经验 / 工程军规 / 排障方法
-├── meta/                               # 元记忆与自进化账本（Google RSI/SIM）
+├── meta/                               # 元记忆与自进化提案账本（参照 Google SIM 记录格式）
 │   └── sim-proposals.md                #   规则/Skill 自进化提案（只提案，人工审核合并）
 └── .dream/                             # 机制运行态（不入知识检索）
     ├── state.json                      #   全局窗口 + 每会话游标（turn_count + sha256）
@@ -88,7 +88,7 @@ prompts/
 * **防半成品**：默认 **30 分钟冷静期**（`MIN_IDLE_MINUTES=30`），正在进行中的活跃会话先不导。
 * **控 Token 与防大长会话饥饿**：停跑很久重启默认最多回看 **7 天**（`MAX_LOOKBACK_DAYS=7`）；单次受 `MAX_SESSIONS=15`、`MAX_EST_TOKENS=250000` 与单会话硬顶 `MAX_SINGLE_SESSION_TOKENS` 预算保护；**遇到超大长会话不再整段饿死**，自动按预算滑动游标切出前段完整 turns 导出并停在切点，剩余 turns 下次唤醒无缝续吃；自动跳过过短/纯 429 报错会话；工具输出折叠重复行并截断；超大 transcript 按 turn 边界自动切分为 `.part1ofN`（默认 `150KB`/片）。
 * **Always-On 零消耗唤醒 + 并发加速**：`tools/dream_always_on.sh` + `tools/install_launchd.sh` 遵循 Anthropic Always-On 蓝图——平时 0 token 休眠，唤醒后先做零 token 预检（间隔 + 新增会话/token 阈值），未达阈值直接退出；达标后采用分级模型（Analyzer 轻量快模型支持 `ANALYZER_CONCURRENCY=2` 并发槽位 + Organizer 强模型），且 LLM 阶段禁用 Bash 工具防止提示词注入越权。
-* **Google RSI / SIM 自进化提案**：借鉴 DeepMind《Self-Improvement Memory》思路，笔记鼓励记录「假设 → 预期 → 实测结果 → 验证上下文」以便跨模型迁移；对反复出现的 Agent 规则/Skill 失效问题仅写入 `meta/sim-proposals.md`（状态 `pending_review`），绝不自动修改全局规则或 Skill，人工审批后再合并并回填验证结果。
+* **SIM 风格自进化提案账本**：借用 Google《Self-Improvement Memory》的记录格式（假设 → 预期 → 实测结果 → 验证上下文）以便跨模型迁移，但不复刻其自动评估闭环——本项目没有 benchmark，实测结果由人工回填；对反复出现的 Agent 规则/Skill 失效问题仅写入 `meta/sim-proposals.md`（状态 `pending_review`），绝不自动修改全局规则或 Skill，人工审批后再合并并回填验证结果。
 * **安全与重试**：导出期自动掩码 `sk-` / `ghp_` / `AKIA` / `PRIVATE KEY`；待蒸馏文件记入 `.dream/pending.json`，部分失败只重试未完成项。
 * **精准分类**：可选在 `$KB_DIR/.dream/projects.json` 配置路径映射，例如：
   ```json
@@ -173,7 +173,7 @@ python3 -m unittest discover -s tools -p 'test_*.py' -v
 
 ## 设计来源
 
-提示词与纪律改编自 Anthropic 的 [CMA dreaming cookbook](https://github.com/anthropics/claude-cookbooks)（MIT）与 Always-On Agent 零消耗待机蓝图；溯源字段参考 [Cognee](https://github.com/topoteretes/cognee) 与 [Graphiti](https://github.com/getzep/graphiti)；跨模型可迁移溯源与规则自进化账本参考 Google DeepMind《Self-Improvement Memory Enables Continual Recursive Self-Improvement》(arXiv:2611.18856)；查询期 SQL 动态实体超边受 Zleap SAG 2.0 启发；长期运行防退化治理（反僵尸复生、误杀打捞、连续失败熔断与信任边界隔离）参考 [Orca](https://github.com/stablyai/orca) Bot 记忆工程实践。
+提示词与纪律改编自 Anthropic 的 [CMA dreaming cookbook](https://github.com/anthropics/claude-cookbooks)（MIT）与 Always-On Agent 零消耗待机蓝图；溯源字段参考 [Cognee](https://github.com/topoteretes/cognee) 与 [Graphiti](https://github.com/getzep/graphiti)；跨模型可迁移溯源与规则自进化提案账本的记录格式参考 Google（Cloud AI 为主、DeepMind 参与）《Self-Improvement Memory Enables Continual Recursive Self-Improvement》(arXiv:2611.18856)，仅借 schema 不借自动闭环；查询期 SQL 动态实体超边受 Zleap SAG 2.0 启发；长期运行防退化治理（反僵尸复生、误杀打捞、连续失败熔断与信任边界隔离）参考 [Orca](https://github.com/stablyai/orca) Bot 记忆工程实践。
 
 ## License
 
