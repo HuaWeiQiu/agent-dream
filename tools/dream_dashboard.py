@@ -387,188 +387,292 @@ HTML = """<!doctype html>
 <title>dream</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
-:root{--bg:#f5f5f3;--panel:#ffffff;--side:#ecebe8;--fg:#1d1d1b;--muted:#7a7a74;--line:#e2e1dd;
---accent:#2f6f5e;--green:#2e9e6a;--yellow:#c9961a;--red:#c8433a;--gray:#a3a39c}
+:root{
+--bg:#1b1b1d;--panel:#242427;--panel-2:#2c2c30;--panel-3:#333338;
+--fg:#f2f2f4;--fg-2:#c8c8cc;--muted:#8a8a92;--line:#2e2e33;--line-2:#404046;
+--accent:#5bb8a0;--accent-2:#3d8f7a;
+--green:#4cc38a;--green-soft:rgba(76,195,138,.14);
+--yellow:#e0a72e;--yellow-soft:rgba(224,167,46,.14);
+--red:#e5635a;--red-soft:rgba(229,99,90,.14);
+--gray:#6e6e76;--gray-soft:rgba(110,110,118,.18);
+--blue:#7c9cf5;--purple:#a78bfa;
+}
 *{box-sizing:border-box;-webkit-font-smoothing:antialiased}
 html,body{height:100%;margin:0}
-body{display:flex;background:var(--bg);color:var(--fg);font:13px/1.5 -apple-system,"PingFang SC","Helvetica Neue",sans-serif;user-select:none}
-aside{width:190px;background:var(--side);border-right:1px solid var(--line);padding:14px 10px;display:flex;flex-direction:column;gap:2px}
-.brand{display:flex;align-items:center;gap:8px;padding:6px 10px 14px;font-weight:600;font-size:14px}
-.brand .dot{width:9px;height:9px;border-radius:50%;background:var(--gray)}
-.dot.green{background:var(--green)}.dot.yellow{background:var(--yellow)}.dot.red{background:var(--red)}
-.nav{padding:7px 10px;border-radius:7px;cursor:pointer;color:var(--fg);display:flex;gap:9px;align-items:center}
-.nav:hover{background:rgba(0,0,0,.05)}
-.nav.on{background:var(--panel);box-shadow:0 1px 2px rgba(0,0,0,.06)}
-.nav svg{width:15px;height:15px;stroke:var(--muted);fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
-.nav.on svg{stroke:var(--fg)}
-.side-foot{margin-top:auto;padding:8px 10px;font-size:11px;color:var(--muted);line-height:1.6;user-select:text}
-main{flex:1;display:flex;flex-direction:column;min-width:0}
-.top{height:44px;display:flex;align-items:center;padding:0 18px;border-bottom:1px solid var(--line);background:var(--bg);gap:4px}
-.tab{padding:5px 12px;border-radius:6px;cursor:pointer;color:var(--muted);font-size:13px}
-.tab:hover{color:var(--fg)}
-.tab.on{background:var(--panel);color:var(--fg);box-shadow:0 1px 2px rgba(0,0,0,.06)}
-.top .right{margin-left:auto;color:var(--muted);font-size:12px}
-.content{flex:1;overflow:auto;padding:18px}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin-bottom:18px}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:14px 16px}
-.card .k{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.05em;margin-bottom:6px}
-.card .v{font-size:24px;font-weight:600;letter-spacing:-.02em}
-.card .s{color:var(--muted);font-size:12px;margin-top:4px}
-h2{font-size:12px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.06em;margin:22px 0 9px 2px}
-table{width:100%;border-collapse:separate;border-spacing:0;background:var(--panel);border:1px solid var(--line);border-radius:9px;overflow:hidden}
-th,td{text-align:left;padding:9px 14px;border-bottom:1px solid var(--line);font-size:13px}
-th{color:var(--muted);font-weight:500;font-size:11px;text-transform:uppercase;letter-spacing:.05em}
-tr:last-child td{border-bottom:0}
-.mono{font-family:ui-monospace,Menlo,monospace;font-size:12px;user-select:text}
-.bar{height:6px;background:var(--line);border-radius:3px;overflow:hidden;min-width:80px;flex:1}
-.bar>i{display:block;height:100%;background:var(--accent);border-radius:3px}
-ul{margin:0;padding-left:18px}
-.pill{display:inline-block;padding:1px 8px;border-radius:10px;font-size:11px;background:var(--line);color:var(--muted)}
-.pill.red{background:#fbe9e7;color:var(--red)}.pill.green{background:#e6f4ee;color:var(--green)}
-.pill.yellow{background:#fbf3dc;color:var(--yellow)}
-.row{display:flex;align-items:center;gap:10px}
+body{background:var(--bg);color:var(--fg);font:13px/1.5 -apple-system,"PingFang SC","Helvetica Neue",sans-serif;user-select:none;display:flex;flex-direction:column}
+::selection{background:var(--accent-2);color:#fff}
+.mono,kbd{font-family:ui-monospace,Menlo,monospace;font-size:12px;user-select:text}
+kbd{background:var(--panel-3);border-radius:5px;padding:1px 6px}
+
+/* 顶部:标题 + 主导航 + 右侧工具 */
+header{height:52px;display:flex;align-items:center;padding:0 18px;gap:14px;border-bottom:1px solid var(--line);background:var(--bg);position:sticky;top:0;z-index:5}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:15px;letter-spacing:-.01em}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--gray);box-shadow:0 0 0 3px var(--gray-soft)}
+.dot.green{background:var(--green);box-shadow:0 0 0 3px var(--green-soft)}
+.dot.yellow{background:var(--yellow);box-shadow:0 0 0 3px var(--yellow-soft)}
+.dot.red{background:var(--red);box-shadow:0 0 0 3px var(--red-soft)}
+nav{display:flex;gap:4px;margin-left:10px}
+.nav{padding:6px 13px;border-radius:8px;cursor:pointer;color:var(--muted);font-size:13px;font-weight:500;display:flex;align-items:center;gap:7px}
+.nav:hover{color:var(--fg-2);background:var(--panel)}
+.nav.on{color:var(--fg);background:var(--panel-3)}
+.nav svg{width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.nav .badge{font-size:10px;font-weight:700;padding:1px 7px;border-radius:10px;background:var(--yellow-soft);color:var(--yellow)}
+.nav .badge.zero{background:var(--green-soft);color:var(--green)}
+.tools{margin-left:auto;display:flex;gap:6px;align-items:center;color:var(--muted);font-size:12px}
+.tools .ic{width:28px;height:28px;border-radius:7px;display:flex;align-items:center;justify-content:center;cursor:pointer}
+.tools .ic:hover{background:var(--panel-2);color:var(--fg)}
+.tools .ic svg{width:15px;height:15px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+
+main{flex:1;overflow:auto;padding:18px 18px 40px}
+h2{font-size:12px;font-weight:600;color:var(--muted);margin:22px 0 10px 2px;display:flex;align-items:center;gap:8px}
+h2 .r{margin-left:auto;font-weight:400;font-size:11px}
 .section{display:none}.section.on{display:block}
-.empty{color:var(--muted);padding:14px}
-.proj-row{cursor:pointer}.proj-row:hover td{background:rgba(0,0,0,.025)}
-.note-list{margin-top:10px}
-.note{padding:6px 2px;border-bottom:1px solid var(--line);font-size:12px;user-select:text}
+
+/* 卡片容器 */
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:inset 0 1px 0 rgba(255,255,255,.025)}
+.card .hd{display:flex;align-items:center;gap:10px;padding:13px 16px 0}
+.card .hd .t{font-weight:600;font-size:13px}
+.card .hd .sub{color:var(--muted);font-size:11px}
+.card .hd .r{margin-left:auto;display:flex;gap:8px;align-items:center;color:var(--muted);font-size:11px}
+.card .bd{padding:12px 16px 14px}
+.card .ft{border-top:1px solid var(--line);padding:9px 16px;display:flex;gap:16px;color:var(--muted);font-size:11px}
+.card .ft b{color:var(--fg-2);font-weight:600}
+
+/* 大数字 */
+.big{font-size:34px;font-weight:800;letter-spacing:-.035em;line-height:1;font-variant-numeric:tabular-nums}
+.big small{font-size:13px;font-weight:500;color:var(--muted);margin-left:4px;letter-spacing:0}
+.lbl{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.07em;font-weight:600}
+
+/* 进度条 */
+.bar{height:5px;background:var(--panel-3);border-radius:3px;overflow:hidden}
+.bar>i{display:block;height:100%;background:var(--accent);border-radius:3px}
+.bar>i.green{background:var(--green)}.bar>i.yellow{background:var(--yellow)}.bar>i.red{background:var(--red)}.bar>i.blue{background:var(--blue)}.bar>i.purple{background:var(--purple)}
+
+/* 状态 pill */
+.pill{display:inline-flex;align-items:center;gap:5px;padding:2px 9px;border-radius:20px;font-size:11px;font-weight:600;background:var(--gray-soft);color:var(--muted)}
+.pill.green{background:var(--green-soft);color:var(--green)}.pill.red{background:var(--red-soft);color:var(--red)}.pill.yellow{background:var(--yellow-soft);color:var(--yellow)}.pill.blue{background:rgba(124,156,245,.14);color:var(--blue)}
+
+/* KPI 网格 */
+.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
+.kpi{padding:14px 16px 13px}
+.kpi .lbl{display:flex;align-items:center;gap:7px;margin-bottom:9px}
+.kpi .big{margin-bottom:7px;font-size:36px}
+.kpi .s{color:var(--muted);font-size:12px}
+.kpi.dim .big{color:var(--muted)}
+
+/* 运行卡 */
+.run .bd{display:grid;grid-template-columns:1fr auto;gap:16px;align-items:center}
+.run .st{font-weight:600;font-size:14px;display:flex;align-items:center;gap:8px;margin-bottom:4px}
+.run .msg{color:var(--muted);font-size:12px}
+.run .m{display:flex;gap:22px}
+.run .m .n{font-size:26px;font-weight:800;letter-spacing:-.02em;font-variant-numeric:tabular-nums;line-height:1}
+.run .m .l{font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.07em;margin-top:4px;font-weight:600}
+
+/* 项目网格:每项一张卡 */
+.grid3{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px}
+.proj{padding:14px 16px;cursor:pointer;transition:border-color .12s,transform .12s}
+.proj:hover{border-color:var(--line-2);transform:translateY(-1px)}
+.proj.on{border-color:var(--accent-2)}
+.proj .name{display:flex;align-items:center;gap:9px;font-weight:600;font-size:13px;margin-bottom:11px;min-width:0}
+.proj .name .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.proj .name .r{flex-shrink:0}
+.proj .name .ic{width:26px;height:26px;border-radius:7px;background:var(--panel-3);display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:800;color:var(--accent);letter-spacing:-.02em}
+.proj .name .r{margin-left:auto;color:var(--muted);font-weight:400;font-size:11px}
+.proj .big{font-size:30px}
+.proj .bar{margin-top:10px}
+
+/* 表格 */
+table{width:100%;border-collapse:separate;border-spacing:0;background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+th,td{text-align:left;padding:10px 15px;border-bottom:1px solid var(--line);font-size:13px}
+th{color:var(--muted);font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.07em}
+tr:last-child td{border-bottom:0}
+tr:hover td{background:var(--panel-2)}
+.num{font-variant-numeric:tabular-nums;text-align:right}
+
+/* 列表行(单元卡) */
+.rowlist{display:flex;flex-direction:column;gap:8px}
+.rowitem{display:grid;grid-template-columns:auto 1fr auto;gap:14px;align-items:center;padding:11px 15px;transition:border-color .12s}
+.rowitem:hover{border-color:var(--line-2)}
+.rowitem .ic{width:32px;height:32px;border-radius:8px;background:var(--panel-3);display:flex;align-items:center;justify-content:center;font-weight:800;font-size:12px;color:var(--accent)}
+.rowitem .t{font-weight:600;font-size:13px;display:flex;align-items:center;gap:8px}
+.rowitem .s{color:var(--muted);font-size:11px;margin-top:2px}
+.rowitem .r{display:flex;gap:14px;align-items:center;color:var(--muted);font-size:12px}
+
+.empty{color:var(--muted);padding:18px;text-align:center;font-size:12px}
+.note-list{margin-top:12px}
+.note{padding:8px 4px;border-bottom:1px solid var(--line);font-size:12px;user-select:text;display:flex;gap:8px}
 .note:last-child{border-bottom:0}
-.note b{font-weight:500}
-.note span{color:var(--muted)}
-kbd{font-family:inherit;background:var(--line);border-radius:4px;padding:0 5px;font-size:11px}
-.field{display:grid;grid-template-columns:120px 1fr;gap:10px;align-items:center;margin-bottom:10px}
+.note b{font-weight:600;color:var(--fg-2)}
+.note span{color:var(--muted);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* 表单 */
+.field{display:grid;grid-template-columns:130px 1fr;gap:10px;align-items:center;margin-bottom:11px}
 .field label{color:var(--muted);font-size:12px}
-.field select,.field input{font:inherit;font-size:13px;padding:5px 9px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);width:100%;user-select:text}
-.field select:focus,.field input:focus{outline:2px solid var(--accent);outline-offset:-1px}
+.field select,.field input{font:inherit;font-size:13px;padding:7px 11px;border:1px solid var(--line-2);border-radius:8px;background:var(--bg);color:var(--fg);width:100%;user-select:text}
+.field select:focus,.field input:focus{outline:2px solid var(--accent-2);outline-offset:-1px}
 .field input[type=number]{width:110px}
-.btn{font:inherit;font-size:13px;padding:6px 14px;white-space:nowrap;flex-shrink:0;border-radius:7px;border:1px solid var(--line);background:var(--panel);cursor:pointer;color:var(--fg)}
-.btn:hover{background:var(--bg)}
-.btn.primary{background:var(--accent);color:#fff;border-color:var(--accent)}
+.btn{font:inherit;font-size:13px;padding:7px 15px;white-space:nowrap;flex-shrink:0;border-radius:8px;border:1px solid var(--line-2);background:var(--panel-2);cursor:pointer;color:var(--fg);font-weight:500}
+.btn:hover{background:var(--panel-3)}
+.btn.primary{background:var(--accent);color:#0e1a16;border-color:var(--accent);font-weight:600}
 .btn.primary:hover{filter:brightness(1.08)}
 .btn:disabled{opacity:.5;cursor:default}
-.toast{position:fixed;bottom:22px;right:22px;background:var(--fg);color:var(--bg);padding:9px 16px;border-radius:8px;font-size:12px;opacity:0;transition:opacity .2s;pointer-events:none}
+.hint{font-size:11px;color:var(--muted);margin-top:4px;grid-column:2;line-height:1.5}
+.toast{position:fixed;bottom:24px;right:24px;background:var(--panel-3);color:var(--fg);padding:10px 18px;border-radius:10px;font-size:12px;font-weight:500;opacity:0;transition:opacity .2s;pointer-events:none;border:1px solid var(--line-2);box-shadow:0 10px 30px rgba(0,0,0,.4)}
 .toast.on{opacity:1}
-.hint{font-size:11px;color:var(--muted);margin-top:3px;grid-column:2}
+.toggle{width:36px;height:20px;border-radius:12px;background:var(--panel-3);position:relative;cursor:pointer;transition:background .15s}
+.toggle.on{background:var(--accent)}
+.toggle::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#fff;transition:left .15s}
+.toggle.on::after{left:18px}
 </style></head><body>
-<aside>
+<header>
   <div class="brand"><span class="dot" id="light"></span>dream</div>
-  <div class="nav on" data-s="overview"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>总览</div>
-  <div class="nav" data-s="runs"><svg viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>运行历史</div>
-  <div class="nav" data-s="kb"><svg viewBox="0 0 24 24"><path d="M4 4h7v16H4zM13 4h7v7h-7zM13 13h7v7h-7z"/></svg>知识库</div>
-  <div class="nav" data-s="sim"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>SIM 提案 <span id="simBadge" class="pill" style="margin-left:auto"></span></div>
-  <div class="nav" data-s="config"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>蒸馏配置</div>
-  <div class="side-foot" id="foot"></div>
-</aside>
+  <nav>
+    <div class="nav on" data-s="overview"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>总览</div>
+    <div class="nav" data-s="kb"><svg viewBox="0 0 24 24"><path d="M4 4h7v16H4zM13 4h7v7h-7zM13 13h7v7h-7z"/></svg>知识库</div>
+    <div class="nav" data-s="runs"><svg viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>运行历史</div>
+    <div class="nav" data-s="sim"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>SIM 提案 <span id="simBadge" class="badge"></span></div>
+    <div class="nav" data-s="config"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/></svg>蒸馏配置</div>
+  </nav>
+  <div class="tools">
+    <span id="sub"></span>
+    <div class="ic" id="refresh" title="刷新"><svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.6-6.4M21 3v6h-6"/></svg></div>
+  </div>
+</header>
 <main>
-  <div class="top"><div class="tab on">状态</div><div class="right" id="sub"></div></div>
-  <div class="content">
 
-    <div class="section on" id="s-overview">
-      <div class="grid" id="cards"></div>
-      <h2>最近一次运行</h2>
-      <div class="card" id="lastRun"></div>
-      <h2>项目分布</h2>
-      <table><thead><tr><th>项目</th><th style="width:42%">笔记</th></tr></thead><tbody id="projects"></tbody></table>
+  <div class="section on" id="s-overview">
+    <div class="kpis" id="kpis"></div>
+    <h2>最近一次运行 <span class="r" id="runAge"></span></h2>
+    <div class="card run"><div class="bd" id="lastRun"></div></div>
+    <h2>知识库 <span class="r" id="kbTotal"></span></h2>
+    <div class="grid3" id="projects"></div>
+    <div class="note-list card" id="notes" style="margin-top:12px;padding:6px 16px;display:none"></div>
+  </div>
+
+  <div class="section" id="s-kb">
+    <div class="kpis" id="kbCards"></div>
+    <h2>项目</h2>
+    <div class="grid3" id="kbProjects"></div>
+    <div class="note-list card" id="kbNotes" style="margin-top:12px;padding:6px 16px;display:none"></div>
+  </div>
+
+  <div class="section" id="s-runs">
+    <h2 style="margin-top:0">运行历史 <span class="r">来自 history/index.json,每轮蒸馏前建快照,违规自动回滚</span></h2>
+    <table><thead><tr><th>run_id</th><th>状态</th><th class="num">+增</th><th class="num">~改</th><th class="num">−删</th><th class="num">违规</th><th class="num">打捞</th></tr></thead><tbody id="runs"></tbody></table>
+  </div>
+
+  <div class="section" id="s-sim">
+    <div class="card"><div class="hd"><div class="t">SIM 提案账本</div><div class="sub">meta/sim-proposals.md</div><div class="r" id="simR"></div></div>
+      <div class="bd" id="simCard"></div>
+      <div class="ft"><span>status 为 accepted/proposed 且 actual_outcome 为空或"待…回填"的算待闭环</span><span>always_on 第 3z 段每轮提醒</span><span>brain_brief 同口径</span></div>
     </div>
+  </div>
 
-    <div class="section" id="s-runs">
-      <h2 style="margin-top:0">运行历史（最近 10 轮，来自 history/index.json）</h2>
-      <table><thead><tr><th>run_id</th><th>状态</th><th>+增</th><th>~改</th><th>−删</th><th>违规</th><th>打捞</th></tr></thead><tbody id="runs"></tbody></table>
-      <div class="empty" style="margin-top:10px">每轮蒸馏前建快照，违规/失败自动回滚；"已回滚"=该轮改动已撤销。</div>
-    </div>
-
-    <div class="section" id="s-kb">
-      <div class="grid" id="kbCards"></div>
-      <h2>按项目</h2>
-      <table><thead><tr><th>项目</th><th>笔记</th><th style="width:30%"></th></tr></thead><tbody id="kbProjects"></tbody></table>
-      <div class="note-list" id="notes"></div>
-    </div>
-
-    <div class="section" id="s-sim">
-      <div class="card" id="simCard"></div>
-      <div class="empty" style="margin-top:10px">提案账本：<kbd>meta/sim-proposals.md</kbd>。status 为 accepted/proposed 且 actual_outcome 为空或"待…回填"的，算待闭环。always_on 第 3z 段每轮提醒，brain_brief 也返回同口径计数。</div>
-    </div>
-
-    <div class="section" id="s-config">
-      <div class="card" style="max-width:640px">
+  <div class="section" id="s-config">
+    <div class="card" style="max-width:680px"><div class="hd"><div class="t">蒸馏配置</div><div class="sub">写回 ~/knowledge/.dream/always-on.env,自动备份 5 份</div></div>
+      <div class="bd">
         <div class="field"><label>DREAM_RUNNER</label><select id="f_DREAM_RUNNER">
           <option value="auto">auto（claude &gt; codex &gt; kimi）</option><option value="claude">claude</option><option value="codex">codex</option><option value="kimi">kimi</option></select>
           <div class="hint">两角色未单独设置时的默认</div></div>
-        <h2 style="margin:16px 0 8px">Analyzer</h2>
+        <h2 style="margin:14px 0 8px">Analyzer</h2>
         <div class="field"><label>runner</label><select id="f_ANALYZER_RUNNER">
           <option value="">（同默认）</option><option value="claude">claude</option><option value="codex">codex</option><option value="kimi">kimi</option></select>
-          <div class="hint">必须有文件工具，不能 http</div></div>
+          <div class="hint">必须有文件工具,不能 http</div></div>
         <div class="field"><label>model</label><div style="display:flex;gap:8px"><input id="f_ANALYZER_MODEL" list="modelList" placeholder="留空=CLI 默认"><button class="btn" data-pick="f_ANALYZER_MODEL">拉取</button></div>
-          <div class="hint">claude 用 CLI 模型 id；kimi 用 config.toml 别名；留空=默认</div></div>
-        <h2 style="margin:16px 0 8px">Organizer</h2>
+          <div class="hint">claude 用 CLI 模型 id;kimi 用 config.toml 别名</div></div>
+        <h2 style="margin:14px 0 8px">Organizer</h2>
         <div class="field"><label>runner</label><select id="f_ORGANIZER_RUNNER">
           <option value="">（同默认）</option><option value="claude">claude</option><option value="codex">codex</option><option value="kimi">kimi</option><option value="http">http（magpie）</option></select>
-          <div class="hint">http 直接打 OpenAI 兼容端点，不经过 agent</div></div>
+          <div class="hint">http 直接打 OpenAI 兼容端点</div></div>
         <div class="field"><label>model</label><div style="display:flex;gap:8px"><input id="f_ORGANIZER_MODEL" list="modelList" placeholder="http 必填"><button class="btn" data-pick="f_ORGANIZER_MODEL">拉取</button></div>
           <div class="hint">http 用 magpie raw id（如 auto/glm-5.3）</div></div>
         <datalist id="modelList"></datalist>
-        <h2 style="margin:16px 0 8px">预算与节奏</h2>
+        <h2 style="margin:14px 0 8px">预算与节奏</h2>
         <div class="field"><label>并发路数</label><input id="f_ANALYZER_CONCURRENCY" type="number" min="1" max="8"></div>
-        <div class="field"><label>analyzer 预算</label><input id="f_ANALYZER_MAX_BUDGET_USD" type="number" min="0" step="0.5"> <span class="hint" style="grid-column:auto">USD / 阶段</span></div>
+        <div class="field"><label>analyzer 预算</label><div style="display:flex;gap:10px;align-items:center"><input id="f_ANALYZER_MAX_BUDGET_USD" type="number" min="0" step="0.5"><span class="hint" style="margin:0">USD / 阶段</span></div></div>
         <div class="field"><label>organizer 预算</label><input id="f_ORGANIZER_MAX_BUDGET_USD" type="number" min="0" step="0.5"></div>
-        <div class="field"><label>唤醒间隔</label><input id="f_MIN_HOURS" type="number" min="1" max="168"> <span class="hint" style="grid-column:auto">小时</span></div>
-        <div class="field"><label>冷静期</label><input id="f_MIN_IDLE_MINUTES" type="number" min="0" max="240"> <span class="hint" style="grid-column:auto">分钟，会话静默多久才算结束</span></div>
+        <div class="field"><label>唤醒间隔</label><div style="display:flex;gap:10px;align-items:center"><input id="f_MIN_HOURS" type="number" min="1" max="168"><span class="hint" style="margin:0">小时</span></div></div>
+        <div class="field"><label>冷静期</label><div style="display:flex;gap:10px;align-items:center"><input id="f_MIN_IDLE_MINUTES" type="number" min="0" max="240"><span class="hint" style="margin:0">分钟</span></div></div>
         <div style="display:flex;gap:10px;align-items:center;margin-top:18px">
           <button class="btn primary" id="saveCfg">保存</button>
           <button class="btn" id="resetCfg">撤销修改</button>
           <span class="hint" id="cfgStatus" style="margin:0"></span>
         </div>
-        <div class="hint" style="margin-top:12px">写回 <kbd>~/knowledge/.dream/always-on.env</kbd>，自动备份最近 5 份。下班 launchd 自动用新值；要立即生效 <kbd>dream_always_on.sh --force</kbd>。</div>
       </div>
+      <div class="ft"><span>下班 launchd 自动用新值</span><span>立即生效 <kbd>dream_always_on.sh --force</kbd></span></div>
     </div>
-</div>
-
   </div>
+
 </main>
 <script>
 const D = __DATA__;
 const $ = id => document.getElementById(id);
-$('light').className = 'dot ' + D.health.light;
-$('sub').textContent = '生成于 ' + D.generated_at.replace('T',' ').slice(5,16) + ' · 下次 03:30 还有 ' + D.scheduler.next_run_in_min + ' 分钟';
-$('foot').innerHTML = '<span class="mono">' + D.kb_dir.replace(/^\\/Users\\/[^/]+/, '~') + '</span><br>launchd ' + (D.scheduler.loaded?'已加载':'<b style="color:var(--red)">未加载</b>') + (D.scheduler.last_exit!=null?' · exit '+D.scheduler.last_exit:'');
+const ago = m => m==null ? '—' : m>=60 ? (m/60).toFixed(1)+'h 前' : Math.round(m)+'m 前';
+const fmt = t => (t||'').replace('T',' ').slice(5,16);
 
+$('light').className = 'dot ' + D.health.light;
+$('sub').textContent = '生成于 ' + fmt(D.generated_at) + ' · 下次 03:30 还有 ' + D.scheduler.next_run_in_min + ' 分钟';
+$('refresh').onclick = () => location.reload();
 document.querySelectorAll('.nav').forEach(n => n.onclick = () => {
   document.querySelectorAll('.nav').forEach(x=>x.classList.remove('on'));
   document.querySelectorAll('.section').forEach(x=>x.classList.remove('on'));
   n.classList.add('on'); $('s-'+n.dataset.s).classList.add('on');
 });
 
-const H=D.health, L=D.last_run, Q=D.queue, S=D.scheduler, K=D.kb, I=K.index;
-const ago = H.last_run_age_min!=null ? (H.last_run_age_min>=60 ? Math.round(H.last_run_age_min/60*10)/10+'h 前' : Math.round(H.last_run_age_min)+'m 前') : '—';
-$('cards').innerHTML = [
-  ['健康', H.label, ago],
-  ['待处理', Q.pending==null?'—':Q.pending+' 份', Q.lock_held?'有进程在跑':'空闲'],
-  ['本轮产出', (L.analyzed_ok||0)+' 份', (L.analyzed_ok||0) ? ((L.validated_files||0)+' 文件过闸'+(L.analyzed_fail?' · <span style="color:var(--red)">'+L.analyzed_fail+' 失败</span>':'')) : (D.last_productive ? '上次产出 '+String(D.last_productive.created_at||'').slice(5,16)+' · +'+D.last_productive.added+' ~'+D.last_productive.modified : '暂无')],
-  ['笔记总数', K.notes_total, K.projects.length+' 个项目'],
-].map(c=>`<div class="card"><div class="k">${c[0]}</div><div class="v">${c[1]}</div><div class="s">${c[2]}</div></div>`).join('');
-$('lastRun').innerHTML = `<div class="row" style="justify-content:space-between"><div><b>${L.status||'—'}</b> <span style="color:var(--muted)">${L.message||''}</span></div><span class="mono" style="color:var(--muted)">${(H.last_run||'').replace('T',' ').slice(0,16)}</span></div>` + (L.log_file?`<div class="mono" style="color:var(--muted);margin-top:6px;font-size:11px">${L.log_file.replace(/^\\/Users\\/[^/]+/, '~')}</div>`:'');
-const maxN = Math.max(1,...K.projects.map(p=>p.notes));
-$('projects').innerHTML = K.projects.map(p=>`<tr><td>${p.project}</td><td><div class="row"><div class="bar"><i style="width:${p.notes/maxN*100}%"></i></div><span class="mono">${p.notes}</span></div></td></tr>`).join('');
+const H=D.health, L=D.last_run, Q=D.queue, S=D.scheduler, K=D.kb, I=K.index, LP=D.last_productive;
+const statusPill = (st) => {
+  const m = {success:'green', partial_success:'yellow', idle_interval:'blue', idle_below_threshold:'blue', idle_empty_export:'blue',
+             analyzer_failed:'red', organizer_failed:'red', validation_failed:'red', governance_failed:'red', model_unavailable:'red', error_no_runner:'red'};
+  return `<span class="pill ${m[st]||''}">${st||'—'}</span>`;
+};
+const kpiCard = (label, big, sub, dim) => `<div class="card kpi${dim?' dim':''}"><div class="lbl">${label}</div><div class="big">${big}</div><div class="s">${sub}</div></div>`;
 
-$('runs').innerHTML = D.runs.map(r=>`<tr><td class="mono">${r.run_id||''}</td><td>${r.undone?'<span class="pill red">已回滚</span>':'<span class="pill green">生效</span>'}</td><td>${r.added}</td><td>${r.modified}</td><td>${r.deleted}</td><td>${r.violations?'<span style="color:var(--red)">'+r.violations+'</span>':0}</td><td>${r.salvaged||0}</td></tr>`).join('') || '<tr><td colspan="7" class="empty">暂无</td></tr>';
+const prodBig = (L.analyzed_ok||0) ? `${L.analyzed_ok}<small>份</small>` : (LP ? `+${LP.added}<small>笔记</small>` : '0<small>份</small>');
+const prodSub = (L.analyzed_ok||0) ? `${L.validated_files||0} 文件过闸${L.analyzed_fail?` · <span style="color:var(--red)">${L.analyzed_fail} 失败</span>`:''}` : (LP ? `上次产出 ${fmt(LP.created_at)} · ~${LP.modified}` : '暂无产出');
+$('kpis').innerHTML = [
+  `<div class="card kpi" style="display:flex;flex-direction:column;justify-content:space-between"><div class="lbl"><span class="dot ${H.light}"></span>健康</div><div class="big" style="font-size:24px">${H.label}</div><div class="s">${ago(H.last_run_age_min)}</div></div>`,
+  kpiCard('待处理', `${Q.pending==null?'—':Q.pending}<small>份</small>`, Q.lock_held?'有进程在跑':'空闲', Q.pending===0),
+  kpiCard('本轮产出', prodBig, prodSub, !(L.analyzed_ok||0) && !LP),
+  kpiCard('笔记总数', `${K.notes_total}`, `${K.projects.length} 个项目`),
+].join('');
+
+$('runAge').textContent = H.last_run ? fmt(H.last_run) : '';
+$('lastRun').innerHTML = `<div><div class="st">${statusPill(L.status)} <span style="color:var(--muted);font-weight:400;font-size:12px">${L.message||''}</span></div><div class="msg">${(L.log_file||'').replace(/^\\/Users\\/[^/]+/,'~')}</div></div>
+  <div class="m"><div><div class="n">${L.analyzed_ok||0}</div><div class="l">分析</div></div><div><div class="n">${L.validated_files||0}</div><div class="l">过闸</div></div><div><div class="n">${L.analyzed_fail||0}</div><div class="l">失败</div></div><div><div class="n">${L.sim_open!=null?L.sim_open:'—'}</div><div class="l">SIM 待闭环</div></div></div>`;
+
+$('kbTotal').textContent = `${K.notes_total} 篇 · ${I.entries||0} 条索引`;
+const maxN = Math.max(1,...K.projects.map(p=>p.notes));
+$('projects').innerHTML = K.projects.map(p=>`<div class="card proj" data-p="${p.project}"><div class="name"><span class="ic">${p.project.slice(0,2).toUpperCase()}</span><span class="nm">${p.project}</span><span class="r">${(p.notes/K.notes_total*100).toFixed(0)}%</span></div><div class="big">${p.notes}<small>篇</small></div><div class="bar"><i style="width:${p.notes/maxN*100}%"></i></div></div>`).join('');
+document.querySelectorAll('.proj').forEach(el => el.onclick = () => {
+  document.querySelectorAll('.proj').forEach(x=>x.classList.remove('on')); el.classList.add('on');
+  fetch('/api/notes?project='+encodeURIComponent(el.dataset.p)).then(r=>r.json()).then(n=>{
+    const box=$('notes'); box.style.display='block'; box.innerHTML = n.length ? n.map(x=>`<div class="note"><b>${x.slug}</b><span>${x.one_liner}</span></div>`).join('') : '<div class="empty">无</div>';
+    box.scrollIntoView({behavior:'smooth',block:'nearest'});
+  });
+});
 
 $('kbCards').innerHTML = [
-  ['笔记', K.notes_total, 'projects + lessons + meta'],
-  ['_index 条目', I.exists?I.entries:'—', I.exists?I.bytes.toLocaleString()+' 字节 · 最长 '+I.longest_bytes+'B':'无'],
-  ['索引纪律', I.exists?(I.over_200_bytes?'<span style="color:var(--red)">'+I.over_200_bytes+' 超限</span>':'<span style="color:var(--green)">全合规</span>'):'—', '≤200 字节/条'],
-  ['追踪会话', K.sessions_tracked==null?'—':K.sessions_tracked, 'state.json 游标'],
-].map(c=>`<div class="card"><div class="k">${c[0]}</div><div class="v">${c[1]}</div><div class="s">${c[2]}</div></div>`).join('');
-$('kbProjects').innerHTML = K.projects.map((p,i)=>`<tr class="proj-row" data-p="${p.project}"><td>${p.project}</td><td class="mono">${p.notes}</td><td><div class="bar"><i style="width:${p.notes/maxN*100}%"></i></div></td></tr>`).join('');
-document.querySelectorAll('.proj-row').forEach(r => r.onclick = () => showNotes(r.dataset.p));
-
-function showNotes(p){
-  document.querySelectorAll('.proj-row').forEach(x=>x.style.background='');
-  event.currentTarget.style.background='rgba(47,111,94,.08)';
-  fetch('/api/notes?project='+encodeURIComponent(p)).then(r=>r.json()).then(n=>{
-    $('notes').innerHTML = n.map(x=>`<div class="note"><b>${x.slug}</b> <span>— ${x.one_liner}</span></div>`).join('') || '<div class="empty">无</div>';
+  kpiCard('笔记', K.notes_total, 'projects + lessons + meta'),
+  kpiCard('_index 条目', I.entries||'—', `${(I.bytes||0).toLocaleString()} 字节`),
+  kpiCard('索引纪律', I.exists?(I.over_200_bytes?`<span style="color:var(--red)">${I.over_200_bytes}</span>`:'<span style="color:var(--green)">全合规</span>'):'—', '≤200 字节/条', false),
+  kpiCard('追踪会话', K.sessions_tracked==null?'—':K.sessions_tracked, 'state.json 游标'),
+].join('');
+$('kbProjects').innerHTML = K.projects.map(p=>`<div class="card proj" data-p="${p.project}"><div class="name"><span class="ic">${p.project.slice(0,2).toUpperCase()}</span><span class="nm">${p.project}</span></div><div class="big">${p.notes}<small>篇</small></div><div class="bar"><i style="width:${p.notes/maxN*100}%"></i></div></div>`).join('');
+document.querySelectorAll('#kbProjects .proj').forEach(el => el.onclick = () => {
+  document.querySelectorAll('#kbProjects .proj').forEach(x=>x.classList.remove('on')); el.classList.add('on');
+  fetch('/api/notes?project='+encodeURIComponent(el.dataset.p)).then(r=>r.json()).then(n=>{
+    const box=$('kbNotes'); box.style.display='block'; box.innerHTML = n.length ? n.map(x=>`<div class="note"><b>${x.slug}</b><span>${x.one_liner}</span></div>`).join('') : '<div class="empty">无</div>';
   });
-}
+});
 
+$('runs').innerHTML = D.runs.map(r=>`<tr><td class="mono">${r.run_id||''}</td><td>${r.undone?'<span class="pill red">已回滚</span>':'<span class="pill green">生效</span>'}</td><td class="num">${r.added}</td><td class="num">${r.modified}</td><td class="num">${r.deleted}</td><td class="num">${r.violations?`<span style="color:var(--red)">${r.violations}</span>`:0}</td><td class="num">${r.salvaged||0}</td></tr>`).join('') || '<tr><td colspan="7" class="empty">暂无</td></tr>';
+
+const so = D.sim.open_count||0;
+$('simBadge').textContent = so; $('simBadge').className = 'badge'+(so?'':' zero');
+$('simR').innerHTML = `<span class="pill ${so?'yellow':'green'}">${so?so+' 条待闭环':'全部已闭环'}</span>`;
+$('simCard').innerHTML = D.sim.exists ? (so ? `<div class="rowlist">${D.sim.titles.map(t=>`<div class="card rowitem"><div class="ic">◈</div><div><div class="t">${t.split(': ')[0]}</div><div class="s">${t.split(': ').slice(1).join(': ')}</div></div><div class="r"><span class="pill yellow">待回填</span></div></div>`).join('')}</div>` : '<div class="empty">所有提案都已回填 actual_outcome</div>') : '<div class="empty">meta/sim-proposals.md 不存在</div>';
+
+// ---- 配置表单 ----
 const C0 = D.config || {};
 const setV = (id, v) => { const el = $(id); if (el) el.value = (v==null) ? '' : String(v); };
 setV('f_DREAM_RUNNER', C0.default_runner || 'auto');
@@ -582,32 +686,23 @@ setV('f_ORGANIZER_MAX_BUDGET_USD', (C0.budget_usd||{}).organizer); setV('f_MIN_H
 let modelCache = null;
 document.querySelectorAll('[data-pick]').forEach(b => b.onclick = async () => {
   if (!modelCache) { $('cfgStatus').textContent = '拉取模型列表…'; modelCache = await (await fetch('/api/models')).json(); $('modelList').innerHTML = modelCache.map(m=>`<option value="${m}">`).join(''); }
-  const inp = $(b.dataset.pick); const cur = inp.value; inp.focus();
-  if (!cur && modelCache.length) { inp.value = modelCache[0]; }
-  $('cfgStatus').textContent = modelCache.length ? modelCache.length+' 个模型，输入框可下拉/手输' : 'magpie 不可达，手输模型 id';
+  const inp = $(b.dataset.pick); inp.focus();
+  if (!inp.value && modelCache.length) inp.value = modelCache[0];
+  $('cfgStatus').textContent = modelCache.length ? modelCache.length+' 个模型,可下拉/手输' : 'magpie 不可达,手输模型 id';
 });
 $('saveCfg').onclick = async () => {
-  const g = id => { const v = $(id).value.trim(); return v; };
+  const g = id => $(id).value.trim();
   const patch = {};
-  const dr = g('f_DREAM_RUNNER'); if (dr) patch.DREAM_RUNNER = dr;
-  const ar = g('f_ANALYZER_RUNNER'); if (ar) patch.ANALYZER_RUNNER = ar;
-  const orr = g('f_ORGANIZER_RUNNER'); if (orr) patch.ORGANIZER_RUNNER = orr;
-  const am = g('f_ANALYZER_MODEL'); if (am) patch.ANALYZER_MODEL = am;
-  const om = g('f_ORGANIZER_MODEL'); if (om) patch.ORGANIZER_MODEL = om;
-  for (const [id,k] of [['f_ANALYZER_CONCURRENCY','ANALYZER_CONCURRENCY'],['f_ANALYZER_MAX_BUDGET_USD','ANALYZER_MAX_BUDGET_USD'],['f_ORGANIZER_MAX_BUDGET_USD','ORGANIZER_MAX_BUDGET_USD'],['f_MIN_HOURS','MIN_HOURS'],['f_MIN_IDLE_MINUTES','MIN_IDLE_MINUTES']]) { const v = g(id); if (v) patch[k] = v; }
+  const pairs = [['f_DREAM_RUNNER','DREAM_RUNNER'],['f_ANALYZER_RUNNER','ANALYZER_RUNNER'],['f_ORGANIZER_RUNNER','ORGANIZER_RUNNER'],['f_ANALYZER_MODEL','ANALYZER_MODEL'],['f_ORGANIZER_MODEL','ORGANIZER_MODEL'],['f_ANALYZER_CONCURRENCY','ANALYZER_CONCURRENCY'],['f_ANALYZER_MAX_BUDGET_USD','ANALYZER_MAX_BUDGET_USD'],['f_ORGANIZER_MAX_BUDGET_USD','ORGANIZER_MAX_BUDGET_USD'],['f_MIN_HOURS','MIN_HOURS'],['f_MIN_IDLE_MINUTES','MIN_IDLE_MINUTES']];
+  for (const [id,k] of pairs) { const v = g(id); if (v) patch[k] = v; }
   $('saveCfg').disabled = true; $('cfgStatus').textContent = '保存中…';
   const r = await (await fetch('/api/config', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(patch)})).json();
   $('saveCfg').disabled = false;
-  $('cfgStatus').textContent = r.error ? '失败：'+r.error : `已保存 ${r.changed.length} 项${r.skipped.length?`，跳过 ${r.skipped.join(',')}`:''}`;
+  $('cfgStatus').textContent = r.error ? '失败:'+r.error : `已保存 ${r.changed.length} 项${r.skipped.length?`,跳过 ${r.skipped.join(',')}`:''}`;
   toast(r.error ? '保存失败' : '配置已写入 always-on.env');
 };
 $('resetCfg').onclick = () => location.reload();
-
 function toast(msg){ const t=document.createElement('div'); t.className='toast on'; t.textContent=msg; document.body.appendChild(t); setTimeout(()=>{t.classList.remove('on'); setTimeout(()=>t.remove(),300)},1800); }
-
-$('simBadge').textContent = D.sim.open_count||0; $('simBadge').className = 'pill '+(D.sim.open_count?'yellow':'green');
-$('simBadge').style.marginLeft='auto';
-$('simCard').innerHTML = D.sim.exists ? (D.sim.open_count ? `<div><b style="font-size:20px">${D.sim.open_count}</b> <span style="color:var(--muted)">条提案未回填 actual_outcome</span></div><ul style="margin-top:10px">${D.sim.titles.map(t=>`<li style="padding:3px 0">${t}</li>`).join('')}</ul>` : '<span class="pill green">全部已闭环</span>') : '<span style="color:var(--muted)">meta/sim-proposals.md 不存在</span>';
 </script></body></html>"""
 
 
