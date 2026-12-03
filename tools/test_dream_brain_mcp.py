@@ -953,6 +953,35 @@ Trailing paragraph, no proposal.
         self.assertFalse(resp2["result"]["isError"])
         self.assertEqual(self._parse_brief(resp2)["open_sim_proposals"], {"open_count": 0, "titles": []})
 
+    def test_brain_brief_sim_placeholder_outcome_still_open(self) -> None:
+        # Regression: "已于…落地，待实测后回填" is a placeholder, not an observed
+        # outcome. Must count as open so brain_brief agrees with the step-3z scan
+        # in dream_always_on.sh (both use the same placeholder word list).
+        (self.kb / "meta" / "sim-proposals.md").write_text(
+            """# SIM ledger
+
+### SIM-2026-12-03-01: Landed but awaiting real-world verification
+- **status**: `accepted`
+- **actual_outcome**: 已于 2026-12-02 落地为共享 Skill，待下次任务实测后回填效果。
+
+### SIM-2026-12-03-02: Placeholder in English
+- **status**: `proposed`
+- **actual_outcome**: TBD after next release
+
+### SIM-2026-12-03-03: Genuinely closed with observed numbers
+- **status**: `accepted`
+- **actual_outcome**: 12 CUA sessions since 12-02, zero blind-retry loops; avg turns 7→3.
+""",
+            encoding="utf-8",
+        )
+        resp = self._call_brief(72, {"cwd": "/Users/alice/unknown-thing"})
+        sim = self._parse_brief(resp)["open_sim_proposals"]
+        self.assertEqual(sim["open_count"], 2)
+        joined = " ".join(sim["titles"])
+        self.assertIn("SIM-2026-12-03-01", joined)
+        self.assertIn("SIM-2026-12-03-02", joined)
+        self.assertNotIn("SIM-2026-12-03-03", joined)
+
 
 class DreamBrainMCPSubprocessE2ETestCase(unittest.TestCase):
     def setUp(self) -> None:

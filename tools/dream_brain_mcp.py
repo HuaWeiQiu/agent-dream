@@ -178,6 +178,8 @@ def _is_within(path: Path, root: Path) -> bool:
 BRIEF_RECENT_DAYS = 7
 SIM_OPEN_STATUSES = ("proposed", "accepted")
 SIM_MAX_TITLES = 3
+# 与 dream_always_on.sh 第 3z 段同一套占位词；两边必须同步改。
+SIM_PLACEHOLDER_RE = re.compile(r"(待|尚未|TBD|TODO|pending|未实测|未回填)", re.I)
 BRIEF_MAX_LIMIT = 20
 
 # Parsed from _index.md lines like: `- [[slug]] — one liner`
@@ -208,6 +210,18 @@ def _parse_index_one_liners(kb_root: Path) -> Dict[str, str]:
         if slug and slug not in one_liners:
             one_liners[slug] = one_liner
     return one_liners
+
+
+def _is_placeholder_outcome(value: Optional[str]) -> bool:
+    """True if actual_outcome is missing, empty, or still a placeholder.
+
+    Mirrors the step-3z scan in dream_always_on.sh: a proposal is open until a
+    real observed outcome is written. "已于…落地，待实测后回填" is NOT closed.
+    """
+    v = (value or "").strip()
+    if not v:
+        return True
+    return bool(SIM_PLACEHOLDER_RE.search(v))
 
 
 def _parse_sim_proposals(kb_root: Path) -> List[Dict[str, str]]:
@@ -722,11 +736,13 @@ class DreamBrainMCPServer:
         must_read = self._brief_must_read(kb_root, branch, limit)
         recent_changes = self._brief_recent_changes(kb_root, branch)
 
-        # Open SIM proposals: status proposed/accepted with empty actual_outcome.
+        # Open SIM proposals: status proposed/accepted AND actual_outcome is empty
+        # or still a placeholder ("待…回填" / "尚未实测" / TBD). Same rule as the
+        # step-3z scan in dream_always_on.sh so the two counters never disagree.
         open_proposals = [
             p
             for p in _parse_sim_proposals(kb_root)
-            if p["status"] in SIM_OPEN_STATUSES and not (p["actual_outcome"] or "").strip()
+            if p["status"] in SIM_OPEN_STATUSES and _is_placeholder_outcome(p["actual_outcome"])
         ]
         open_sim = {
             "open_count": len(open_proposals),
