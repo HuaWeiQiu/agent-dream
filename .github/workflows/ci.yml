@@ -1,0 +1,44 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+        python: ["3.9", "3.12"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Bash syntax (system bash; macOS ships 3.2)
+        run: |
+          for f in tools/*.sh tools/dream-panel/build.sh; do bash -n "$f"; done
+      - name: Python compile
+        run: python -m compileall -q tools
+      - name: Unit tests (stdlib only, no network)
+        env:
+          DREAM_NOTIFY: "0"
+        run: python -m unittest discover -s tools -p 'test_*.py' -v
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck (errors only)
+        run: shellcheck -S error tools/*.sh tools/dream-panel/build.sh
+      - name: Public-repo hygiene (no local absolute paths committed)
+        run: |
+          if git grep -n -E '/Users/[a-z][a-z0-9_-]+/(Projects|knowledge|Library)' -- ':!*.md' ':!tools/test_*.py'; then
+            echo "Found machine-specific absolute paths"; exit 1
+          fi

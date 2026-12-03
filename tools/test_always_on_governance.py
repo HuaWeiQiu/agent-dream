@@ -433,7 +433,7 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
         fake_tools = fake_repo / "tools"
         fake_tools.mkdir(parents=True)
         os.symlink(REPO_DIR / "prompts", fake_repo / "prompts")
-        for fname in ("validate.py", "export_sessions.py"):
+        for fname in ("validate.py", "export_sessions.py", "dream_config.py", "dream_sim.py", "dream_yaml.py", "dream_env.sh"):
             os.symlink(TOOLS_DIR / fname, fake_tools / fname)
         shutil.copy2(ALWAYS_ON_SH, fake_tools / "dream_always_on.sh")
         shutil.copy2(DREAM_GATE_SH, fake_tools / "dream_gate.sh")

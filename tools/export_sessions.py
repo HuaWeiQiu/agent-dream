@@ -34,14 +34,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+from dream_config import default_int, resolve_kb_dir  # noqa: E402  默认值与 KB 路径唯一来源
+
 SUPPORTED_SOURCES = ("claude", "codex", "antigravity", "kimi", "dsh", "zcode", "cursor")
 DEFAULT_MAX_TOOL_CHARS = 1200
-DEFAULT_MAX_BYTES = 150_000
-DEFAULT_MIN_IDLE_MINUTES = 30
-DEFAULT_MAX_LOOKBACK_DAYS = 7
-DEFAULT_MAX_SESSIONS = 15
-DEFAULT_MAX_EST_TOKENS = 250_000
-DEFAULT_MAX_SINGLE_SESSION_TOKENS = 0
+DEFAULT_MAX_BYTES = default_int("MAX_BYTES")
+DEFAULT_MIN_IDLE_MINUTES = default_int("MIN_IDLE_MINUTES")
+DEFAULT_MAX_LOOKBACK_DAYS = default_int("MAX_LOOKBACK_DAYS")
+DEFAULT_MAX_SESSIONS = default_int("MAX_SESSIONS")
+DEFAULT_MAX_EST_TOKENS = default_int("MAX_EST_TOKENS")
+DEFAULT_MAX_SINGLE_SESSION_TOKENS = default_int("MAX_SINGLE_SESSION_TOKENS")
 DEFAULT_MIN_TURNS = 2
 DEFAULT_MIN_CHARS = 300
 DEFAULT_CONTEXT_OVERLAP = 1
@@ -198,16 +203,7 @@ class ExportReport:
 # ---------------------------------------------------------------------------
 
 def default_kb_dir() -> Path:
-    env = os.environ.get("KB_DIR")
-    if env:
-        return Path(env).expanduser()
-    primary = Path.home() / "knowledge"
-    if primary.is_dir():
-        return primary
-    legacy = Path.home() / "Documents" / "Alma" / "knowledge"
-    if legacy.is_dir():
-        return legacy
-    return primary
+    return resolve_kb_dir()
 
 
 def default_source_roots() -> Dict[str, Path]:

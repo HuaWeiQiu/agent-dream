@@ -71,17 +71,17 @@ def _sim_open(root: Path) -> Dict[str, Any]:
     if not sim.is_file():
         return {"exists": False, "open_count": 0, "titles": []}
     try:
-        sys.path.insert(0, str(SCRIPT_DIR))
-        from dream_brain_mcp import _parse_sim_proposals, _is_placeholder_outcome  # type: ignore
+        if str(SCRIPT_DIR) not in sys.path:
+            sys.path.insert(0, str(SCRIPT_DIR))
+        from dream_sim import open_sim_proposals  # 与 always_on / brain_brief 同一实现
 
-        props = _parse_sim_proposals(root)
-        open_p = [p for p in props if p["status"] in ("proposed", "accepted") and _is_placeholder_outcome(p["actual_outcome"])]
+        open_p = open_sim_proposals(root)
         return {
             "exists": True,
             "open_count": len(open_p),
             "titles": [f"{p['id']}: {p['title']}"[:80] for p in open_p[:5]],
         }
-    except Exception as e:  # MCP 模块导入失败不该拖垮 dashboard
+    except Exception as e:  # 解析失败不该拖垮 dashboard
         return {"exists": True, "open_count": None, "titles": [], "error": str(e)[:80]}
 
 
@@ -366,8 +366,16 @@ def notes_of(kb: Path, project: str, limit: int = 200) -> List[Dict[str, str]]:
     return out
 
 
+def _resolve_kb_dir() -> Path:
+    if str(SCRIPT_DIR) not in sys.path:
+        sys.path.insert(0, str(SCRIPT_DIR))
+    from dream_config import resolve_kb_dir  # KB 路径回退顺序唯一来源
+
+    return resolve_kb_dir()
+
+
 def collect(kb_dir: Optional[Path] = None) -> Dict[str, Any]:
-    kb = Path(kb_dir or os.environ.get("KB_DIR") or Path.home() / "knowledge").expanduser()
+    kb = Path(kb_dir).expanduser() if kb_dir else _resolve_kb_dir()
     dream = kb / ".dream"
     last = _load_json(dream / "last-auto-run.json", {}) or {}
     pending = _load_json(dream / "pending.json", []) or []
@@ -914,7 +922,7 @@ def _serve(kb: Optional[Path], port: int, open_browser: bool) -> int:
 
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="agent-dream 状态层（只读）")
-    ap.add_argument("--kb-dir", default=os.environ.get("KB_DIR") or str(Path.home() / "knowledge"))
+    ap.add_argument("--kb-dir", default=str(_resolve_kb_dir()))
     ap.add_argument("--json", action="store_true", help="输出状态快照 JSON")
     ap.add_argument("--serve", nargs="?", const=8765, type=int, default=None, metavar="PORT", help="本地 HTTP 服务（默认 8765）")
     ap.add_argument("--no-browser", action="store_true", help="--serve 时不自动开浏览器")

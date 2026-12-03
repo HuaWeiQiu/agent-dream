@@ -58,11 +58,15 @@ tools/
   install_launchd.sh           macOS launchd daily wakeup installer/uninstaller/status helper
   export_sessions.py           Multi-source delta exporter (Claude / Codex / Antigravity / Kimi / DSH / ZCode / Cursor) with [trust=...] turn headers
   dream.sh                     Alma thread exporter
-  dream_yaml.py                Shared frontmatter parser for validate.py & dream_governance.py (single source of truth, replacing per-module copies)
+  dream_yaml.py                Shared frontmatter parser for validate.py & dream_governance.py (single source of truth; both modules only re-export)
+  dream_config.py              Single source for export/wakeup defaults and KB_DIR fallback order (Python import; Bash via --kb-dir / --shell)
+  dream_env.sh                 Shared env loader: command-line vars > always-on.env > defaults (plain assignments in the env file cannot clobber explicit values)
+  dream_sim.py                 Single implementation of SIM ledger parsing and the "open proposal" rule (shared by always_on / brain_brief / dashboard)
   redact_existing.py           One-shot re-redaction script (re-scans existing transcripts with the expanded REDACT_PATTERNS, --dry-run preview)
   validate.py                  Hard validation gate: provenance / verbatim quote grep / secrets / broken links / layout / transient noise / anti-zombie / staleness
   test_dream_brain.py          Unit tests for brain graph, hybrid seed, spreading activation, SAG 2.0, inhibition & Hebbian
   test_dream_brain_mcp.py      Unit & subprocess E2E tests for stdio MCP server & frontmatter trust framing
+  test_dream_core.py           Consistency tests for dream_config / dream_sim / single-source parser
   test_dream_dashboard.py      Unit tests for the status panel (collect read-only / config write whitelist & injection rejection)
   test_dream_governance.py     Unit & adversarial regression tests for governance engine
   test_dream_http_chat.py      Unit & mock-server E2E tests for sandboxed HTTP 5-tool agent loop

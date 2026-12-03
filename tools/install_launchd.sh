@@ -16,13 +16,7 @@ LABEL="com.agent-dream.always-on"
 PLIST="$HOME/Library/LaunchAgents/${LABEL}.plist"
 UID_NUM="$(id -u)"
 
-if [ -n "${KB_DIR:-}" ]; then
-  KB="$KB_DIR"
-elif [ -d "$HOME/knowledge" ]; then
-  KB="$HOME/knowledge"
-else
-  KB="$HOME/knowledge"
-fi
+KB="$(python3 "$SCRIPT_DIR/dream_config.py" --kb-dir)"
 LOG_DIR="$KB/.dream/logs"
 
 case "$CMD" in

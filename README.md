@@ -58,11 +58,15 @@ tools/
   install_launchd.sh       macOS launchd 定时唤醒一键安装/卸载/状态查询
   export_sessions.py       多源增量导出器（Claude / Codex / Antigravity / Kimi / DSH / ZCode / Cursor，turn 头标自动注入 [trust=...] 信任层级）
   dream.sh                 Alma thread 导出器
-  dream_yaml.py            validate.py 与 dream_governance.py 共享的 frontmatter 解析器（唯一真源，取代两模块各自的内置副本）
+  dream_yaml.py            validate.py 与 dream_governance.py 共享的 frontmatter 解析器（唯一真源，两模块只做再导出）
+  dream_config.py          导出/唤醒默认值与 KB_DIR 回退顺序的唯一来源（Python import，Bash 用 --kb-dir / --shell）
+  dream_env.sh             共享环境加载器：命令行变量 > always-on.env > 默认值（env 文件写成普通赋值也不会覆盖显式传入值）
+  dream_sim.py             SIM 提案账本解析与"待闭环"判定唯一实现（always_on / brain_brief / dashboard 共用）
   redact_existing.py       一次性重脱敏脚本（用新版 REDACT_PATTERNS 全量清洗存量 transcripts，--dry-run 预览）
   validate.py              硬闸门：溯源字段 / 跨源原文回查 / 凭证 / 断链 / 目录规范 / 瞬态噪声 / 反僵尸复生 / 陈旧度审计
   test_dream_brain.py      图谱构建/混合点火/激活扩散/抑制/赫布强化单测
   test_dream_brain_mcp.py  零依赖 stdio MCP 协议与端到端单测
+  test_dream_core.py       dream_config / dream_sim / 解析器单一真源的一致性单测
   test_dream_dashboard.py  状态面板单测（collect 只读性 / 配置写回白名单与注入拒绝）
   test_dream_governance.py 防退化治理引擎（snapshot/check-diff/undo/salvage/瞬态噪声/反僵尸复生）单测
   test_dream_http_chat.py  沙箱 HTTP 工具循环客户端单测（5 工具 / 路径防穿越与 .dream 隔离 / tool_calls 循环）
@@ -93,7 +97,7 @@ prompts/
 
 * **防重复**：`state.json` 记录每个会话的 `turn_count + sha256`——内容未变直接跳过；长会话跨天续聊**只导出新增轮次**（`.turnsN-M.txt`，附 1 轮前文锚点）；自动跳过自蒸馏会话、Claude `isSidechain` 子代理与 Codex `forked_from_id` 已蒸馏父前缀。
 * **防半成品**：默认 **30 分钟冷静期**（`MIN_IDLE_MINUTES=30`），正在进行中的活跃会话先不导。
-* **控 Token 与防大长会话饥饿**：停跑很久重启默认最多回看 **7 天**（`MAX_LOOKBACK_DAYS=7`）；单次受 `MAX_SESSIONS=15`、`MAX_EST_TOKENS=250000` 与单会话硬顶 `MAX_SINGLE_SESSION_TOKENS` 预算保护；**遇到超大长会话不再整段饿死**，自动按预算滑动游标切出前段完整 turns 导出并停在切点，剩余 turns 下次唤醒无缝续吃；自动跳过过短/纯 429 报错会话；工具输出折叠重复行并截断；超大 transcript 按 turn 边界自动切分为 `.part1ofN`（默认 `150KB`/片）。
+* **控 Token 与防大长会话饥饿**：停跑很久重启默认最多回看 **7 天**（`MAX_LOOKBACK_DAYS=7`）；单次受 `MAX_SESSIONS=6`、`MAX_EST_TOKENS=100000` 与单会话硬顶 `MAX_SINGLE_SESSION_TOKENS=60000` 预算保护（默认值唯一来源 `tools/dream_config.py`，手动 `dream_gate.sh export` 与夜间 Always-On 同口径，均读取 `always-on.env` 覆盖）；**遇到超大长会话不再整段饿死**，自动按预算滑动游标切出前段完整 turns 导出并停在切点，剩余 turns 下次唤醒无缝续吃；自动跳过过短/纯 429 报错会话；工具输出折叠重复行并截断；超大 transcript 按 turn 边界自动切分为 `.part1ofN`（默认 `MAX_BYTES=120000` 字节/片）。
 * **Always-On 零消耗唤醒 + 并发加速**：`tools/dream_always_on.sh` + `tools/install_launchd.sh` 遵循 Anthropic Always-On 蓝图——平时 0 token 休眠，唤醒后先做零 token 预检（间隔 + 新增会话/token 阈值），未达阈值直接退出；达标后采用分级模型（Analyzer 轻量快模型支持 `ANALYZER_CONCURRENCY=2` 并发槽位 + Organizer 强模型），且 LLM 阶段禁用 Bash 工具防止提示词注入越权。
 * **按角色 runner + 沙箱 HTTP 工具循环**：`ANALYZER_RUNNER` / `ORGANIZER_RUNNER` 可分别为分析员与收尾员指定各自的执行器（`auto | claude | codex | kimi | http`），未设置回落 `DREAM_RUNNER`，老配置无感。选择 `http` 时，[dream_http_chat.py](tools/dream_http_chat.py) 以纯 Python 标准库直连任意 OpenAI 兼容网关（`DREAM_HTTP_URL` / `DREAM_HTTP_KEY`），并向模型提供严格锁死在 `$KB_DIR` 内的 **5 个沙箱文件工具**（`glob` / `grep` / `read_file` / `edit_file` / `write_file`，禁 Bash、禁路径穿越、禁写 `.dream/`、仅允许只读 `.dream/transcripts/`），Analyzer 与 Organizer 均可完全脱离外部 CLI 独立运行。
 * **SIM 风格自进化提案账本**：借用 Google《Self-Improvement Memory》的记录格式（假设 → 预期 → 实测结果 → 验证上下文）以便跨模型迁移，但不复刻其自动评估闭环——本项目没有 benchmark，实测结果由人工回填；对反复出现的 Agent 规则/Skill 失效问题仅写入 `meta/sim-proposals.md`（状态 `pending_review`），绝不自动修改全局规则或 Skill，人工审批后再合并并回填验证结果。

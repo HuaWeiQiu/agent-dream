@@ -20,15 +20,7 @@ if [ "${#TIDS[@]}" -eq 0 ]; then
   exit 2
 fi
 
-if [ -n "${KB_DIR:-}" ]; then
-  KB="$KB_DIR"
-elif [ -d "$HOME/knowledge" ]; then
-  KB="$HOME/knowledge"
-elif [ -d "$HOME/Documents/Alma/knowledge" ]; then
-  KB="$HOME/Documents/Alma/knowledge"
-else
-  KB="$HOME/knowledge"
-fi
+KB="$(python3 "$(cd "$(dirname "$0")" && pwd)/dream_config.py" --kb-dir)"
 
 STAGE="$KB/.dream/transcripts"
 STATE="$KB/.dream/state.json"

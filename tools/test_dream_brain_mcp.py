@@ -916,7 +916,7 @@ Always verify checksums before promoting artifacts.
 - **status**: `accepted`
 - **actual_outcome**:
 
-### SIM-2026-12-02-02: Status without backticks is ignored
+### SIM-2026-12-02-02: Status without backticks still counts (same rule as always_on)
 - **status**: proposed
 - **actual_outcome**:
 
@@ -938,12 +938,14 @@ Trailing paragraph, no proposal.
         resp = self._call_brief(70, {"cwd": "/Users/alice/unknown-thing"})
         brief = self._parse_brief(resp)
         sim = brief["open_sim_proposals"]
-        # 01 (empty outcome) + 04 (missing field) are open; 02/03/05 are not
-        self.assertEqual(sim["open_count"], 2)
+        # 01 (empty outcome) + 02 (bare status) + 04 (missing field) are open; 03/05 are not.
+        # 02 used to be ignored here while always_on counted it -- the two counters disagreed;
+        # both now share dream_sim.open_sim_proposals, which accepts status with or without backticks.
+        self.assertEqual(sim["open_count"], 3)
         joined = " ".join(sim["titles"])
         self.assertIn("SIM-2026-12-02-01", joined)
+        self.assertIn("SIM-2026-12-02-02", joined)
         self.assertIn("SIM-2026-12-02-04", joined)
-        self.assertNotIn("SIM-2026-12-02-02", joined)
         self.assertNotIn("SIM-2026-12-02-03", joined)
         self.assertNotIn("SIM-2026-12-02-05", joined)
 

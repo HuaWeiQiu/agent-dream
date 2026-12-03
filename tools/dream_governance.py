@@ -22,7 +22,24 @@ import shutil
 import sys
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
-from dream_yaml import _line_indent, _starts_unclosed_quote  # 共享解析器唯一真源
+# 解析器唯一真源在 dream_yaml.py；下划线别名保持本模块历史接口（_norm_key/_clean_scalar 等）不变。
+from dream_yaml import (  # noqa: F401
+    BLOCK_SCALAR_MARKS,
+    BLOCK_SCALAR_RE,
+    EMPTY_VALUE_MARKERS,
+    FM_KEY_RE,
+    _closes_quote,
+    _line_indent,
+    _split_inline_metadata,
+    _starts_unclosed_quote,
+    _unwrap_outer_quoted_line,
+    clean_scalar as _clean_scalar,
+    is_block_scalar as _is_block_scalar,
+    is_empty_value as _is_empty_value,
+    norm_key as _norm_key,
+    parse_frontmatter,
+    split_frontmatter,
+)
 
 # ---------------------------------------------------------------------------
 # 常量
@@ -34,10 +51,6 @@ SALVAGE_RECENT_DAYS = 30
 
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
-FM_KEY_RE = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9_.\-]*)\s*:\s*(.*)$")
-BLOCK_SCALAR_MARKS = {"|", ">", "|-", ">-", "|+", ">+"}
-BLOCK_SCALAR_RE = re.compile(r"^[|>](?:[+-]\d*|\d+[+-]?)?(?:\s+#.*)?$")
-EMPTY_VALUE_MARKERS = {"", "[]", "[ ]", "null", "none", "~", "-", "无", "无。"}
 INDEX_NAME = "_index.md"
 NO_QUOTE_MARKER = "无直接原文,系综合推断"
 
@@ -220,256 +233,6 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _norm_key(key: str) -> str:
-    return key.strip().lower().replace("_", "-")
-
-
-def _is_block_scalar(val: str) -> bool:
-    return val in BLOCK_SCALAR_MARKS or bool(BLOCK_SCALAR_RE.match(val))
-
-
-def _clean_scalar(value: Optional[str]) -> str:
-    if value is None:
-        return ""
-    v = value.strip()
-    if _is_block_scalar(v):
-        return ""
-    if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
-        v = v[1:-1].strip()
-    return v
-
-
-def _is_empty_value(raw: Optional[str]) -> bool:
-    if raw is None:
-        return True
-    return _clean_scalar(raw).strip().lower() in EMPTY_VALUE_MARKERS
-
-
-def split_frontmatter(text: str) -> Tuple[Optional[str], str]:
-    if text.startswith("\ufeff"):
-        text = text[1:]
-    lines = text.splitlines(keepends=True)
-    if not lines or lines[0].strip() != "---":
-        return None, text
-    for i in range(1, len(lines)):
-        if lines[i].strip() in ("---", "..."):
-            return "".join(lines[1:i]), "".join(lines[i + 1:])
-    return None, text
-
-
-
-
-
-
-def _closes_quote(line_stripped: str, quote_char: str) -> bool:
-    if quote_char == '"':
-        escaped = False
-        for i, ch in enumerate(line_stripped):
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                rest = line_stripped[i + 1:].strip()
-                if not rest or rest.startswith("#"):
-                    return True
-        return False
-    i = 0
-    while i < len(line_stripped):
-        if line_stripped[i] == "'":
-            if i + 1 < len(line_stripped) and line_stripped[i + 1] == "'":
-                i += 2
-                continue
-            rest = line_stripped[i + 1:].strip()
-            if not rest or rest.startswith("#"):
-                return True
-        i += 1
-    return False
-
-
-_INLINE_KEY_LOOKAHEAD_RE = re.compile(r"^\s*[A-Za-z0-9_][A-Za-z0-9_.\-]*\s*:")
-
-
-def _unwrap_outer_quoted_line(val: str) -> str:
-    v = val.strip()
-    if len(v) < 2 or v[0] not in ('"', "'") or v[-1] != v[0]:
-        return v
-    q = v[0]
-    if q == '"':
-        escaped = False
-        for i in range(1, len(v)):
-            ch = v[i]
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                if i == len(v) - 1:
-                    return re.sub(r'\\(["\\])', r"\1", v[1:-1]).strip()
-                return v
-        return v
-    i = 1
-    while i < len(v):
-        if v[i] == "'":
-            if i + 1 < len(v) and v[i + 1] == "'":
-                i += 2
-                continue
-            if i == len(v) - 1:
-                return v[1:-1].replace("''", "'").strip()
-            return v
-        i += 1
-    return v
-
-
-def _split_inline_metadata(inline: str) -> List[str]:
-    """引号感知的单行 metadata 分号拆分器，避免切穿引号内的 `; type: military-rule` 且不把英文撇号 `don't` 误当单引号。"""
-    parts: List[str] = []
-    start = 0
-    quote: Optional[str] = None
-    escaped = False
-    i = 0
-    n = len(inline)
-    while i < n:
-        ch = inline[i]
-        if quote is not None:
-            if quote == '"':
-                if escaped:
-                    escaped = False
-                elif ch == "\\":
-                    escaped = True
-                elif ch == '"':
-                    quote = None
-            else:
-                if ch == "'":
-                    if i + 1 < n and inline[i + 1] == "'":
-                        i += 2
-                        continue
-                    quote = None
-            i += 1
-            continue
-        if ch in ('"', "'") and (i == 0 or not (inline[i - 1].isalnum() or inline[i - 1] == "_")):
-            quote = ch
-            i += 1
-            continue
-        if ch in (";", "；") and _INLINE_KEY_LOOKAHEAD_RE.match(inline[i + 1:]):
-            parts.append(inline[start:i])
-            start = i + 1
-        i += 1
-    parts.append(inline[start:])
-    return parts
-
-
-def parse_frontmatter(fm_text: Optional[str]) -> Tuple[Dict[str, str], Dict[str, str]]:
-    fields: Dict[str, str] = {}
-    meta: Dict[str, str] = {}
-    if not fm_text:
-        return fields, meta
-
-    current: Optional[Tuple[str, str]] = None
-    block_scalar_key_indent: Optional[int] = None
-    quoted_delim: Optional[str] = None
-    meta_child_indent: Optional[int] = None
-    for raw in fm_text.splitlines():
-        if not raw.strip():
-            continue
-        stripped = raw.strip()
-        indent = _line_indent(raw)
-
-        if quoted_delim is not None and current is not None:
-            scope, key = current
-            target = meta if scope == "meta" else fields
-            existing = target.get(key, "")
-            target[key] = f"{existing} {stripped}".strip() if existing else stripped
-            if _closes_quote(stripped, quoted_delim):
-                quoted_delim = None
-            continue
-
-        if block_scalar_key_indent is not None:
-            if indent > block_scalar_key_indent and current is not None:
-                scope, key = current
-                target = meta if scope == "meta" else fields
-                existing = target.get(key, "")
-                target[key] = f"{existing} {stripped}".strip() if existing else stripped
-                continue
-            block_scalar_key_indent = None
-
-        if raw.lstrip().startswith("#"):
-            continue
-
-        lead = raw[:len(raw) - len(raw.lstrip())]
-        m = None if any(c != " " for c in lead) else FM_KEY_RE.match(stripped)
-
-        if indent == 0 and m:
-            key = _norm_key(m.group(1))
-            val = m.group(2).strip()
-            is_bs = _is_block_scalar(val)
-            fields[key] = "" if is_bs else val
-            current = ("top", key)
-            block_scalar_key_indent = indent if is_bs else None
-            quoted_delim = None if is_bs else _starts_unclosed_quote(val)
-            if key == "metadata":
-                meta_child_indent = None
-            if key == "metadata" and val and not is_bs:
-                inline = _unwrap_outer_quoted_line(val)
-                for part in _split_inline_metadata(inline):
-                    sub = FM_KEY_RE.match(part.strip())
-                    if sub:
-                        meta[_norm_key(sub.group(1))] = sub.group(2).strip()
-            continue
-
-        if current is None:
-            continue
-
-        scope, key = current
-        target = meta if scope == "meta" else fields
-
-        if (
-            indent > 0
-            and m
-            and scope == "top"
-            and key == "metadata"
-            and not fields.get("metadata", "")
-        ):
-            mk = _norm_key(m.group(1))
-            mv = m.group(2).strip()
-            is_bs = _is_block_scalar(mv)
-            meta[mk] = "" if is_bs else mv
-            current = ("meta", mk)
-            meta_child_indent = indent
-            block_scalar_key_indent = indent if is_bs else None
-            quoted_delim = None if is_bs else _starts_unclosed_quote(mv)
-            continue
-
-        if (
-            indent > 0
-            and m
-            and scope == "meta"
-            and (meta_child_indent is None or indent == meta_child_indent)
-        ):
-            mk = _norm_key(m.group(1))
-            mv = m.group(2).strip()
-            is_bs = _is_block_scalar(mv)
-            meta[mk] = "" if is_bs else mv
-            current = ("meta", mk)
-            block_scalar_key_indent = indent if is_bs else None
-            quoted_delim = None if is_bs else _starts_unclosed_quote(mv)
-            continue
-
-        if stripped.startswith("- "):
-            item = stripped[2:].strip()
-            if item:
-                existing = target.get(key, "")
-                target[key] = f"{existing}, {item}" if existing else item
-            continue
-
-        existing = target.get(key, "")
-        target[key] = f"{existing} {stripped}".strip() if existing else stripped
-
-    for mapping in (fields, meta):
-        for k, v in list(mapping.items()):
-            if _is_block_scalar(v.strip()):
-                mapping[k] = ""
-    return fields, meta
 
 
 def _get_field(fields: Dict[str, str], meta: Dict[str, str], name: str) -> str:
@@ -1991,10 +1754,9 @@ def detect_transient_status_lines(note_type: str, body: str) -> List[Tuple[int, 
 # ---------------------------------------------------------------------------
 
 def _default_kb_dir() -> Path:
-    env_kb = os.environ.get("KB_DIR")
-    if env_kb:
-        return Path(env_kb).expanduser()
-    return Path.home() / "knowledge"
+    from dream_config import resolve_kb_dir  # 与其余工具同一回退顺序（含旧版 Alma 路径）
+
+    return resolve_kb_dir()
 
 
 def _build_parser() -> argparse.ArgumentParser:

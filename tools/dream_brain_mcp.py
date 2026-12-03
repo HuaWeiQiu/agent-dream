@@ -40,6 +40,14 @@ from dream_brain import (  # noqa: E402
     reinforce_memories,
 )
 import export_sessions  # noqa: E402
+# SIM 待闭环判定唯一实现在 dream_sim.py；下划线别名保持本模块历史接口不变。
+from dream_sim import (  # noqa: E402,F401
+    SIM_OPEN_STATUSES,
+    SIM_PLACEHOLDER_RE,
+    is_placeholder_outcome as _is_placeholder_outcome,
+    open_sim_proposals,
+    parse_sim_proposals as _parse_sim_proposals,
+)
 
 SERVER_NAME = "agent-dream-brain"
 SERVER_VERSION = "1.0.0"
@@ -189,10 +197,7 @@ def _is_within(path: Path, root: Path) -> bool:
 
 
 BRIEF_RECENT_DAYS = 7
-SIM_OPEN_STATUSES = ("proposed", "accepted")
 SIM_MAX_TITLES = 3
-# 与 dream_always_on.sh 第 3z 段同一套占位词；两边必须同步改。
-SIM_PLACEHOLDER_RE = re.compile(r"(待|尚未|TBD|TODO|pending|未实测|未回填)", re.I)
 BRIEF_MAX_LIMIT = 20
 
 # Parsed from _index.md lines like: `- [[slug]] — one liner`
@@ -223,58 +228,6 @@ def _parse_index_one_liners(kb_root: Path) -> Dict[str, str]:
         if slug and slug not in one_liners:
             one_liners[slug] = one_liner
     return one_liners
-
-
-def _is_placeholder_outcome(value: Optional[str]) -> bool:
-    """True if actual_outcome is missing, empty, or still a placeholder.
-
-    Mirrors the step-3z scan in dream_always_on.sh: a proposal is open until a
-    real observed outcome is written. "已于…落地，待实测后回填" is NOT closed.
-    """
-    v = (value or "").strip()
-    if not v:
-        return True
-    return bool(SIM_PLACEHOLDER_RE.search(v))
-
-
-def _parse_sim_proposals(kb_root: Path) -> List[Dict[str, str]]:
-    """Parse meta/sim-proposals.md into proposal dicts (id, title, status, has_outcome).
-
-    A proposal is open iff its status backtick value is proposed/accepted AND its
-    actual_outcome value is empty (missing field or empty content).
-    """
-    sim_path = kb_root / "meta" / "sim-proposals.md"
-    proposals: List[Dict[str, str]] = []
-    try:
-        text = sim_path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return proposals
-
-    current: Optional[Dict[str, str]] = None
-    for line in text.splitlines():
-        heading = re.match(r"^###\s+(SIM-[0-9A-Za-z-]+)\s*:?\s*(.*)$", line)
-        if heading:
-            if current is not None:
-                proposals.append(current)
-            current = {
-                "id": heading.group(1),
-                "title": heading.group(2).strip(),
-                "status": "",
-                "actual_outcome": None,
-            }
-            continue
-        if current is None:
-            continue
-        status_m = re.match(r"^\s*-\s*\*{0,2}status\*{0,2}\s*:?\s*`([^`]+)`", line)
-        if status_m:
-            current["status"] = status_m.group(1).strip().lower()
-            continue
-        outcome_m = re.match(r"^\s*-\s*\*{0,2}actual_outcome\*{0,2}\s*:?\s*(.*)$", line)
-        if outcome_m:
-            current["actual_outcome"] = outcome_m.group(1).strip()
-    if current is not None:
-        proposals.append(current)
-    return proposals
 
 
 def _iter_project_md_files(kb_root: Path, branch: str) -> List[Path]:
@@ -774,14 +727,9 @@ class DreamBrainMCPServer:
         must_read = self._brief_must_read(kb_root, branch, limit)
         recent_changes = self._brief_recent_changes(kb_root, branch)
 
-        # Open SIM proposals: status proposed/accepted AND actual_outcome is empty
-        # or still a placeholder ("待…回填" / "尚未实测" / TBD). Same rule as the
-        # step-3z scan in dream_always_on.sh so the two counters never disagree.
-        open_proposals = [
-            p
-            for p in _parse_sim_proposals(kb_root)
-            if p["status"] in SIM_OPEN_STATUSES and _is_placeholder_outcome(p["actual_outcome"])
-        ]
+        # Open SIM proposals: single implementation shared with always_on step 3z and the
+        # dashboard (dream_sim.open_sim_proposals), so the counters can never disagree.
+        open_proposals = open_sim_proposals(kb_root)
         open_sim = {
             "open_count": len(open_proposals),
             "titles": [f"{p['id']}: {p['title']}".strip(": ") for p in open_proposals[:SIM_MAX_TITLES]],

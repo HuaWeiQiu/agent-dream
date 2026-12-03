@@ -23,23 +23,16 @@ export PATH="${PATH:+${PATH}:}/opt/homebrew/bin:$HOME/.local/bin:$HOME/.kimi-cod
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-if [ -n "${KB_DIR:-}" ]; then
-  KB="$KB_DIR"
-elif [ -d "$HOME/knowledge" ]; then
-  KB="$HOME/knowledge"
-elif [ -d "$HOME/Documents/Alma/knowledge" ]; then
-  KB="$HOME/Documents/Alma/knowledge"
-else
-  KB="$HOME/knowledge"
-fi
-export KB_DIR="$KB"
+# KB_DIR 回退顺序与导出/唤醒默认值的唯一来源：tools/dream_config.py
+KB_DIR="$(python3 "$SCRIPT_DIR/dream_config.py" --kb-dir)"
+export KB_DIR
 
-# 可选本机配置（不进代码仓）
+# 可选本机配置（不进代码仓）。优先级：命令行环境变量 > always-on.env > dream_config.py 默认值；
+# 导出切片/唤醒阈值（DREAM_SOURCES / MIN_* / MAX_SESSIONS / MAX_EST_TOKENS / MAX_BYTES 等）的默认值由 dream_env.sh 填充。
 ENV_FILE="$KB_DIR/.dream/always-on.env"
-if [ -f "$ENV_FILE" ]; then
-  # shellcheck disable=SC1090
-  source "$ENV_FILE"
-fi
+# shellcheck source=dream_env.sh
+source "$SCRIPT_DIR/dream_env.sh"
+dream_load_env "$ENV_FILE"
 
 # 默认参数（均可在 always-on.env 或环境变量覆盖）
 DREAM_RUNNER="${DREAM_RUNNER:-auto}"                           # auto | claude | codex | kimi | http（旧全局值，作为两角色的默认）
@@ -56,16 +49,6 @@ DREAM_HTTP_MAX_TURNS="${DREAM_HTTP_MAX_TURNS:-36}"
 ANALYZER_MAX_BUDGET_USD="${ANALYZER_MAX_BUDGET_USD:-10.00}"
 ORGANIZER_MAX_BUDGET_USD="${ORGANIZER_MAX_BUDGET_USD:-10.00}"
 ANALYZER_CONCURRENCY="${ANALYZER_CONCURRENCY:-2}"
-DREAM_SOURCES="${DREAM_SOURCES:-alma,claude,codex,antigravity,kimi,dsh,zcode,cursor}"
-MIN_HOURS="${MIN_HOURS:-20}"
-MIN_IDLE_MINUTES="${MIN_IDLE_MINUTES:-30}"
-MAX_LOOKBACK_DAYS="${MAX_LOOKBACK_DAYS:-7}"
-MIN_NEW_SESSIONS="${MIN_NEW_SESSIONS:-1}"
-MIN_NEW_TOKENS="${MIN_NEW_TOKENS:-1500}"
-MAX_SESSIONS="${MAX_SESSIONS:-6}"
-MAX_EST_TOKENS="${MAX_EST_TOKENS:-100000}"
-MAX_SINGLE_SESSION_TOKENS="${MAX_SINGLE_SESSION_TOKENS:-60000}"
-MAX_BYTES="${MAX_BYTES:-120000}"
 MAX_CONSECUTIVE_FAILURES="${MAX_CONSECUTIVE_FAILURES:-5}"     # 连续失败自动熔断阈值（0=关闭熔断）
 MAX_SHRINK_RATIO="${MAX_SHRINK_RATIO:-0.25}"                   # 治理闸门允许的单笔记最大萎缩比例
 DREAM_NOTIFY="${DREAM_NOTIFY:-1}"                              # 熔断时 macOS 本地通知开关（0=关闭）
@@ -855,40 +838,8 @@ fi
 # 条目亮出来，条数写进 status 的 sim_open 字段供 --status / 监控读取。
 SIM_OPEN_COUNT=0
 if [ -f "$KB_DIR/meta/sim-proposals.md" ]; then
-  SIM_OPEN_COUNT=$(python3 - "$KB_DIR/meta/sim-proposals.md" << 'PY'
-import re, sys
-try:
-    text = open(sys.argv[1], encoding="utf-8").read()
-except Exception:
-    print(0); sys.exit(0)
-# 按 "### SIM-" 分块；每块取 status 与 actual_outcome
-blocks = re.split(r"^### SIM-", text, flags=re.M)[1:]
-open_cnt = 0
-rows = []
-PLACEHOLDER = re.compile(r"(待|尚未|TBD|TODO|pending|未实测|未回填)", re.I)
-for b in blocks:
-    title = b.split("\n", 1)[0].strip()
-    m_st = re.search(r"\*\*status\*\*:\s*`?([a-z_]+)`?\s*\(?\s*([0-9]{4}-[0-9]{2}-[0-9]{2})?", b)
-    if not m_st:
-        continue
-    status = m_st.group(1).lower()
-    date = m_st.group(2) or ""
-    if status not in ("accepted", "proposed"):
-        continue
-    m_ao = re.search(r"\*\*actual_outcome\*\*:\s*(.*)", b)
-    ao = (m_ao.group(1).strip() if m_ao else "")
-    # 空 / 占位词 开头 或 整句都是占位 → 视为未闭环
-    if not ao or PLACEHOLDER.search(ao):
-        open_cnt += 1
-        rows.append((title, status, date, ao[:60]))
-if rows:
-    print("--- SIM 提案待闭环 ---", file=sys.stderr)
-    for t, s, d, a in rows:
-        print(f"  - {t}  [{s} {d}]  actual_outcome: {a or '(空)'}", file=sys.stderr)
-    print(f"  共 {open_cnt} 条 accepted/proposed 未回填 actual_outcome", file=sys.stderr)
-print(open_cnt)
-PY
-)
+  # 判定口径的唯一实现在 tools/dream_sim.py（brain_brief / dashboard 共用），这里只取计数并打印明细
+  SIM_OPEN_COUNT=$(python3 "$SCRIPT_DIR/dream_sim.py" --kb-dir "$KB_DIR" open-count --report || echo 0)
   SIM_OPEN_COUNT="${SIM_OPEN_COUNT##*$'\n'}"
   case "$SIM_OPEN_COUNT" in ''|*[!0-9]*) SIM_OPEN_COUNT=0 ;; esac
 fi

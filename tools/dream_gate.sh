@@ -16,34 +16,26 @@
 #   HEARTBEAT_THREAD    要排除的 Alma 心跳线程 ID(可选)
 #   MIN_IDLE_MINUTES    活跃会话冷静期分钟数(默认 30)
 #   MAX_LOOKBACK_DAYS   停跑重启最大回看天数(默认 7)
-#   MAX_SESSIONS        单次最多导出会话数(默认 15)
-#   MAX_EST_TOKENS      单次预估 Token 预算上限(默认 250000)
-#   MAX_SINGLE_SESSION_TOKENS 单会话 Token 硬顶(默认 0=沿用 MAX_EST_TOKENS)
-#   MAX_BYTES           单份分片字节上限(默认 150000)
+#   MAX_SESSIONS        单次最多导出会话数
+#   MAX_EST_TOKENS      单次预估 Token 预算上限
+#   MAX_SINGLE_SESSION_TOKENS 单会话 Token 硬顶
+#   MAX_BYTES           单份分片字节上限
+#   （以上默认值统一来自 tools/dream_config.py，并读取 $KB_DIR/.dream/always-on.env 覆盖，
+#     保证手动导出与夜间 Always-On 唤醒的切片口径一致）
 set -euo pipefail
 
-if [ -n "${KB_DIR:-}" ]; then
-  export KB_DIR
-elif [ -d "$HOME/knowledge" ]; then
-  export KB_DIR="$HOME/knowledge"
-elif [ -d "$HOME/Documents/Alma/knowledge" ]; then
-  export KB_DIR="$HOME/Documents/Alma/knowledge"
-else
-  export KB_DIR="$HOME/knowledge"
-fi
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+KB_DIR="$(python3 "$SCRIPT_DIR/dream_config.py" --kb-dir)"
+export KB_DIR
 export KB="$KB_DIR"
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# 本机运行参数：命令行环境变量 > always-on.env > dream_config.py 默认值（见 dream_env.sh）
+# shellcheck source=dream_env.sh
+source "$SCRIPT_DIR/dream_env.sh"
+dream_load_env "$KB_DIR/.dream/always-on.env"
+
 STATE="$KB_DIR/.dream/state.json"
-MIN_HOURS="${MIN_HOURS:-20}"
-DREAM_SOURCES="${DREAM_SOURCES:-alma,claude,codex,antigravity,kimi,dsh,zcode,cursor}"
 HEARTBEAT_THREAD="${HEARTBEAT_THREAD:-}"
-MIN_IDLE_MINUTES="${MIN_IDLE_MINUTES:-30}"
-MAX_LOOKBACK_DAYS="${MAX_LOOKBACK_DAYS:-7}"
-MAX_SESSIONS="${MAX_SESSIONS:-15}"
-MAX_EST_TOKENS="${MAX_EST_TOKENS:-250000}"
-MAX_SINGLE_SESSION_TOKENS="${MAX_SINGLE_SESSION_TOKENS:-0}"
-MAX_BYTES="${MAX_BYTES:-150000}"
 CMD="${1:-check}"
 shift || true
 
