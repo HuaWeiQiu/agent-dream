@@ -438,6 +438,137 @@ metadata:
         self.assertEqual(rc, 0, out)
         self.assertIn("PASS", out)
 
+    def test_index_long_entry_fails_strict_layout_single_file(self):
+        # _index.md 指针卡纪律（663684d 引入）：条目超 200 UTF-8 字节在
+        # deep + --strict-layout 下 FAIL。always_on 会把 _index.md 加进
+        # TOUCHED 列表走 --file 单文件校验，所以单文件模式必须同样触发。
+        (self.root / "_index.md").write_text(
+            "# Index\n"
+            "- [[good-note]] — 有效笔记\n"
+            "- [[fat-entry]] — "
+            "很长的摘要细节。详细写结论要点与数字流水账，例如发送冷启动 389-409ms、"
+            "gate 放行 120s→14.6s 演进史、MRM 池保活成本与已证伪归因清单全录，"
+            "还有 2026-11-15 增补的冷热性能基线全表与验收判据族谱。\n",
+            encoding="utf-8",
+        )
+        self.write_note(
+            "good-note",
+            """---
+name: good-note
+description: 索引条目测试
+metadata:
+  source_document: 2026-11-27-demo.txt
+  source_quote: "engine.group-wire 包的是 send_batch"
+  valid_from: 2026-11-27
+  confidence: high
+---
+正文。
+""",
+        )
+        self.write_note(
+            "fat-entry",
+            """---
+name: fat-entry
+description: 索引超长条目测试
+metadata:
+  source_document: 2026-11-27-demo.txt
+  source_quote: "engine.group-wire 包的是 send_batch"
+  valid_from: 2026-11-27
+  confidence: high
+---
+正文。
+""",
+        )
+        # 单文件模式：--file 指向 _index.md（always_on 的调用形态）
+        rc, out = self.run_cli(
+            "--check", "--mode", "deep", "--strict-layout", "--file", "_index.md"
+        )
+        self.assertEqual(rc, 1, out)
+        self.assertIn("超 200 字节", out)
+        self.assertIn("fat-entry", out)
+
+        # 全库模式同样触发
+        rc_full, out_full = self.run_cli("--check", "--mode", "deep", "--strict-layout")
+        self.assertEqual(rc_full, 1, out_full)
+        self.assertIn("fat-entry", out_full)
+
+        # 不带 --strict-layout：不阻断（与 misplaced_files 同为 strict 档）。
+        # 断链会让 deep 本身 FAIL，所以这里校验"不因条目超长而 FAIL"：
+        # 用 --audit 收 rc=0 的报告，确认超长报告只在 strict 档出现。
+        rc_audit, out_audit = self.run_cli("--audit", "--mode", "deep")
+        self.assertEqual(rc_audit, 0, out_audit)
+        self.assertNotIn("超 200 字节", out_audit)
+
+    def test_index_long_entry_reports_file_line_numbers(self):
+        # 报告行号必须是文件行号（含 frontmatter 5 行偏移），不是 body 行号：
+        # 照报告去文件里找条目，错 5 行会把合规行改坏。
+        (self.root / "_index.md").write_text(
+            "---\ntitle: _index\n---\n"
+            "\n# Index\n\n"
+            "- [[good-note]] — 有效笔记\n"
+            "- [[fat-entry]] — " + "汉" * 100 + "\n",
+            encoding="utf-8",
+        )
+        rc, out = self.run_cli("--check", "--mode", "deep", "--strict-layout", "--file", "_index.md")
+        self.assertEqual(rc, 1, out)
+        # fat-entry 在文件第 8 行（1-5 frontmatter、6 空行、7 标题区、8 条目）
+        self.assertIn("_index.md:8", out)
+        self.assertNotIn("_index.md:3", out)  # body 行号会是 3，必须不再出现
+
+    def test_index_entry_check_ignores_non_entry_lines(self):
+        # 章节引言不是条目（哪怕含真链接），行内代码里的字面 [[slug]] 示例
+        # 也不算；指向真笔记的 60 汉字条目（180 字节）安全通过。
+        # good-note 笔记必须真实存在，否则 deep 模式会把索引里的
+        # [[good-note]] 判为断链，PASS 断言就永远到不了。
+        self.write_note(
+            "good-note",
+            """---
+name: good-note
+description: 非条目行排除测试
+metadata:
+  source_document: 2026-11-27-demo.txt
+  source_quote: "engine.group-wire 包的是 send_batch"
+  valid_from: 2026-11-27
+  confidence: high
+---
+正文。
+""",
+        )
+        (self.root / "_index.md").write_text(
+            "# Index\n\n"
+            "引言见 [[good-note]] 与 `[[literal-example]]` 示例。\n\n"
+            "- [[good-note]] — " + "汉" * 60 + "\n",
+            encoding="utf-8",
+        )
+        rc, out = self.run_cli("--check", "--mode", "deep", "--strict-layout", "--file", "_index.md")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("PASS", out)
+        self.assertNotIn("超 200 字节", out)
+
+    def test_index_entry_boundary_200_bytes_exact(self):
+        # 恰好 200 字节的条目必须 PASS（> 200 才 FAIL）。
+        # prefix "[[good-note]] — " = 18 字节（中文破折号 3 字节），
+        # 汉字 ×60 = 180 字节 → filler 2 字节 ASCII 凑整 200。
+        desc = "汉" * 60
+        prefix = "[[good-note]] — "
+        base = len(prefix.encode()) + len(desc.encode())  # 18 + 180 = 198
+        filler = "y" * (200 - base)
+        (self.root / "_index.md").write_text(
+            f"# Index\n- {prefix}{desc}{filler}\n", encoding="utf-8"
+        )
+        note = validate.load_note(self.root / "_index.md", self.root)
+        hits = validate.check_index_entry_lengths(note)
+        self.assertEqual(hits, [])
+        # 再加 1 字节 → 超线
+        filler2 = "y" * (201 - base)
+        (self.root / "_index.md").write_text(
+            f"# Index\n- {prefix}{desc}{filler2}\n", encoding="utf-8"
+        )
+        note2 = validate.load_note(self.root / "_index.md", self.root)
+        hits2 = validate.check_index_entry_lengths(note2)
+        self.assertEqual(len(hits2), 1)
+        self.assertEqual(hits2[0][2], 201)
+
     def test_o3_symlink_invocation_imports_governance_and_resolves_root(self):
         # 通过 <kb>/.dream/validate.py symlink 调用 validate.py：
         # 1) 不传 --root 时能正确定位到 <kb>；

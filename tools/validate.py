@@ -1219,11 +1219,21 @@ def check_index_entry_lengths(index_note: Note) -> List[Tuple[int, str, int]]:
     不该是摘要。条目定义 = 列表行从 `[[` 起到行尾整条（含 [[slug]] 与描述），
     按 UTF-8 字节计长（中文一字算约 3 字节，≤200 字节必然 ≤200 字符，
     取更严一侧口径）。超过 INDEX_ENTRY_MAX_BYTES 的条目在此返回
-    [(行号, 该条目, 字节数)]。
+    [(文件行号, 该条目, 字节数)]。
+
+    行号是**文件行号**（含 frontmatter）：body.splitlines() 的 1-based
+    行号要加上 frontmatter 的行数（开头的 `---` + 内容 + 结尾的 `---`），
+    否则报告里 ":11" 实际对应文件第 16 行，照报告去改条目会找错行——
+    scan_credentials 的 fm_offset 注释记录过同类坑（"实测踩过"）。
 
     只认列表行（`- [[...`）：章节引言的普通段落不是条目，不检查；
     行内代码里的字面 `[[slug]]` 示例同样不算（与 iter_body_links 同一理由）。
     """
+    fm_offset = 0
+    if index_note.fm_text is not None:
+        # split_frontmatter 切出的 body 在结尾 `---` 之后：fm_text 行数
+        # + 开头 `---` 1 行 + 结尾 `---` 1 行 = body 第一行在文件中的行号偏移。
+        fm_offset = len(index_note.fm_text.splitlines()) + 2
     hits: List[Tuple[int, str, int]] = []
     for i, line in enumerate(index_note.body.splitlines(), 1):
         stripped = line.lstrip()
@@ -1236,7 +1246,7 @@ def check_index_entry_lengths(index_note: Note) -> List[Tuple[int, str, int]]:
         entry = m.group(1)
         size = len(entry.encode("utf-8"))
         if size > INDEX_ENTRY_MAX_BYTES:
-            hits.append((i, entry, size))
+            hits.append((i + fm_offset, entry, size))
     return hits
 
 
