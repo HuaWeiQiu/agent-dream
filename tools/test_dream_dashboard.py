@@ -424,6 +424,23 @@ class WriteConfigTestCase(unittest.TestCase):
         finally:
             hs.HTTPServer = orig
 
+    def test_inline_dashboard_js_parses_cleanly(self) -> None:
+        import re, shutil
+
+        m = re.search(r"<script>(.*)</script>", dd.HTML, re.DOTALL)
+        self.assertIsNotNone(m)
+        assert m is not None
+        js = m.group(1).replace("__DATA__", "{}")
+        # Never allow raw unescaped newline inside single-quoted JS string literals
+        self.assertNotIn("'\n'", js)
+        node = shutil.which("node")
+        if node:
+            with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=True) as fh:
+                fh.write(js)
+                fh.flush()
+                r = subprocess.run([node, "--check", fh.name], capture_output=True, text=True, timeout=10)
+                self.assertEqual(r.returncode, 0, f"Dashboard inline JS syntax error:\n{r.stderr}")
+
 
 class ShellScriptsSecurityAndEdgeCaseTestCase(unittest.TestCase):
     """H10 (dream.sh), M2 (dream_gate.sh), M5 (install_launchd.sh & bootstrap.sh) 回归测试。"""
