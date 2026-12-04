@@ -348,6 +348,10 @@ class DreamOrchestrator:
                     rc = 0 if rc_raw is None else int(rc_raw)
                 except SystemExit as exc:
                     rc = exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
+                except Exception:
+                    import traceback
+                    traceback.print_exc(file=err_buf)
+                    rc = 1
         finally:
             for k, old_v in saved.items():
                 if old_v is None: os.environ.pop(k, None)

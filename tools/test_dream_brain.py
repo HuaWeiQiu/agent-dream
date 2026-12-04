@@ -1345,6 +1345,18 @@ metadata:
                 f"Incremental vs full build mismatch for query {q!r}",
             )
 
+    def test_incremental_delta_handles_mtime_touched_unchanged_note(self):
+        dream_brain.build_brain_graph(self.kb)
+        # Touch an unchanged note's mtime (triggers UPDATE nodes mtime_ns before _apply_sqlite_delta)
+        unchanged_p = self.kb / "lessons" / "unifi-mesh-isolated.md"
+        st = unchanged_p.stat()
+        os.utime(unchanged_p, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000))
+        # Also modify another note so _apply_sqlite_delta runs on the same connection
+        mod_p = self.kb / "projects" / "chat-app" / "proxy-bottleneck-rule.md"
+        mod_p.write_text(mod_p.read_text(encoding="utf-8") + "\n追加增量更新验证。\n", encoding="utf-8")
+        g = dream_brain.build_brain_graph(self.kb)
+        self.assertGreaterEqual(len(g["nodes"]), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

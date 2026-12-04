@@ -733,6 +733,8 @@ def load_graph_from_sqlite(kb_dir: Path, include_postings: bool = False, conn: O
 
 
 def _apply_sqlite_delta(conn: sqlite3.Connection, removed_nids: List[int], replaced_nids: List[int], parsed_changed: List[Tuple[int, dict, dict]], unchanged_stubs: List[Tuple[str, int]], s2n: Dict[str, int], graph: dict, activity_sha: str) -> None:
+    if conn.in_transaction:
+        conn.commit()
     conn.execute("PRAGMA journal_mode=DELETE"); conn.execute("PRAGMA synchronous=NORMAL")
     with conn:
         old_nids = removed_nids + replaced_nids
