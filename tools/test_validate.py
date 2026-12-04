@@ -706,6 +706,30 @@ metadata:
         self.assertEqual(rc_ok, 0, out_ok)
         self.assertEqual(validate.scan_credentials(validate.load_note(p_ok, self.root)), [])
 
+    def test_benign_hex_module_id_and_digest_exempt_unless_secret_context(self):
+        h40 = "576202a1b2c3d4e5f60718293a4b5c6d7e8f5247"
+        h64 = h40 + "0123456789abcdef01234567"
+        ok_p = self.write_note(
+            "hex-benign",
+            "---\nname: hex-benign\ndescription: benign hex hashes\nmetadata:\n"
+            "  source_document: 2026-11-27-demo.txt\n  source_quote: \"ok\"\n"
+            "  valid_from: 2026-12-03\n  confidence: high\n---\n"
+            f"- Module ID: `{h40}`\n"
+            f"- `moduleManager.getModuleByName(\"{h40}\")`\n"
+            f"- Mach-O cdhash: `{h40}` / checksum `{h64}`\n",
+        )
+        self.assertEqual(validate.scan_credentials(validate.load_note(ok_p, self.root)), [])
+
+        # Same 40-hex on a line containing secret/token keyword must still be flagged!
+        bad_p = self.write_note(
+            "hex-secret-ctx",
+            "---\nname: hex-secret-ctx\ndescription: secret hex\nmetadata:\n"
+            "  source_document: 2026-11-27-demo.txt\n  source_quote: \"ok\"\n"
+            "  valid_from: 2026-12-03\n  confidence: high\n---\n"
+            f"- auth token for module id: {h40}\n",
+        )
+        self.assertTrue(validate.scan_credentials(validate.load_note(bad_p, self.root)))
+
     def test_h7_wikilink_traversal_rejected_and_subdir_index_validated(self):
         # 1) 越界链接 [[../../outside-secret]] 不得解析到库外文件
         with tempfile.TemporaryDirectory() as outer:

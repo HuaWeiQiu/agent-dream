@@ -69,7 +69,14 @@ _ELLIPSIS_RE = re.compile(r"\.{3,}|…+")
 _CONFLICT_RE = re.compile(r"(?<![A-Za-z])CONFLICT(?![A-Za-z])")
 _META_LINE_RE = re.compile(r"^\s*metadata\s*:", re.IGNORECASE)
 _SQ_LINE_RE = re.compile(r"^\s*source_quote\s*:", re.IGNORECASE)
-_GIT_HASH_CTX_RE = re.compile(r"\b(commit|sha|git|hash)\b", re.IGNORECASE)
+_GIT_HASH_CTX_RE = re.compile(
+    r"\b(commit|sha|sha1|sha256|sha512|git|hash|cdhash|digest|checksum|module[\s_-]?id|getModuleByName|moduleManager)\b",
+    re.IGNORECASE,
+)
+_HEX_SECRET_CTX_RE = re.compile(
+    r"\b(token|secret|api[_-]?key|private[_-]?key|password|passwd|auth|bearer|cookie|session[_-]?key|credential)\b",
+    re.IGNORECASE,
+)
 _PATH_SEG_RE = re.compile(r"[A-Za-z0-9._\-]+")
 _URL_PATH_ONLY_RE = re.compile(r"(?:https?://|www\.)[^\s?#&]*$")
 _FILENAME_TOK_RE = re.compile(r"[A-Za-z0-9._-]+")
@@ -517,7 +524,7 @@ def scan_credentials(note: Note) -> List[Tuple[int, str, str]]:
         if not overlaps(s, e):
             token = m.group(0)
             _, _, line = loc(s)
-            if not (len(token) in (40, 64) and _GIT_HASH_CTX_RE.search(line)):
+            if not (len(token) in (40, 64) and _GIT_HASH_CTX_RE.search(line) and not _HEX_SECRET_CTX_RE.search(line)):
                 add(s, e, "hex", token)
 
     for m in CRED_B64_RE.finditer(scan_text):
