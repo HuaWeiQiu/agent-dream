@@ -407,7 +407,13 @@ def _render_candidate(
         if errs:
             return None, None, errs
         slug = _get_fm_field(old_fields, old_meta, "name") or target_path.stem
-        desc = _WS_RE.sub(" ", str(patch.get("description") or _get_fm_field(old_fields, old_meta, "description") or slug)).strip()
+        old_desc = _WS_RE.sub(" ", str(_get_fm_field(old_fields, old_meta, "description") or "")).strip()
+        new_desc = _WS_RE.sub(" ", str(patch.get("description") or "")).strip()
+        is_delta_desc = bool(new_desc and re.match(r"^(?:追加|增补|补充|更新|append|add)\s*[:：]", new_desc, re.IGNORECASE))
+        if old_desc and (not new_desc or is_delta_desc or len(new_desc) < int(len(old_desc) * 0.7)):
+            desc = old_desc
+        else:
+            desc = new_desc or old_desc or slug
         ntype = raw_type or old_type or "case-history"
         locked = bool(patch["locked"]) if ("locked" in patch and patch["locked"] is not None) else old_locked
         aliases = list(dict.fromkeys(_clean_str_list(_get_fm_field(old_fields, old_meta, "aliases")) + _clean_str_list(patch.get("aliases"))))
@@ -424,7 +430,9 @@ def _render_candidate(
         )
         add = f"{sec_head}\n\n{sec_body}" if (sec_head and not sec_body.startswith(sec_head)) else sec_body
         body = _append_links((old_body.rstrip() + "\n\n" + add + "\n") if old_body.strip() else (add + "\n"), links)
-        return fm + "\n" + body.lstrip("\n"), {"slug": slug, "target": rel, "description": _WS_RE.sub(" ", str(patch.get("index_line") or desc)).strip()}, []
+        explicit_idx = _WS_RE.sub(" ", str(patch.get("index_line") or "")).strip()
+        idx_entry = {"slug": slug, "target": rel, "description": explicit_idx or desc} if (explicit_idx or not old_desc or desc != old_desc) else None
+        return fm + "\n" + body.lstrip("\n"), idx_entry, []
 
     if op == "propose_sim":
         sim = patch.get("sim")

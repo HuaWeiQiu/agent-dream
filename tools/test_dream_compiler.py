@@ -613,6 +613,39 @@ class DreamCompilerTestCase(unittest.TestCase):
             self.assertEqual(dm["remaining_in_run"], 0)
             self.assertEqual(dream_compiler.list_quarantine(kb)["total_items"], 0)
 
+    def test_append_section_preserves_rich_existing_description(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = _init_kb(Path(tmp))
+            note = kb / "lessons" / "rich-note.md"
+            orig_desc = "UniFi 无线 Mesh 子 AP 排查案：5GHz 回程父链路断、网桥过滤表核对与固定非 DFS 149 信道修法阶梯。何时读：排查 Mesh 掉线时。"
+            note.write_text(
+                f"---\nname: rich-note\ndescription: \"{orig_desc}\"\ntype: case-history\n"
+                "metadata:\n  type: case-history\n  confidence: medium\n  valid_from: \"2026-11-30\"\n"
+                "  source_document: \"s1.txt\"\n  source_quote: \"决定把超时统一改为 30 秒，避免冷启动偶发失败。\"\n---\n\n## 原文\n\n原始排查结论。\n",
+                encoding="utf-8",
+            )
+            batch = {
+                "version": 1,
+                "patches": [
+                    {
+                        "op": "append_section",
+                        "target": "lessons/rich-note.md",
+                        "description": "追加：12-02 晚恢复确认",
+                        "confidence": "medium",
+                        "valid_from": "2026-12-03",
+                        "source_document": "s1.txt",
+                        "source_quote": "决定把超时统一改为 30 秒，避免冷启动偶发失败。",
+                        "section_heading": "## 2026-12-03 复核",
+                        "body": "已稳定运行 4 小时。\n",
+                    }
+                ],
+            }
+            rep = dream_compiler.compile_patch_batch(kb, batch, run_id="preserve-desc")
+            self.assertEqual(rep["applied"], 1)
+            updated = note.read_text(encoding="utf-8")
+            self.assertIn(orig_desc, updated)
+            self.assertIn("已稳定运行 4 小时。", updated)
+
 
 if __name__ == "__main__":
     unittest.main()

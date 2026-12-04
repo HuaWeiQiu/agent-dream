@@ -38,7 +38,7 @@
       "op": "upsert_note | append_section | propose_sim | supersede_note",
       "target": "projects/<proj>/<slug>.md 或 lessons/<slug>.md",
       "name": "<slug>",
-      "description": "<简明摘要，≤120 字节：是什么 + 何时读>",
+      "description": "<简明摘要，≤120 字节：是什么 + 何时读；append_section 若不改全篇定位请留空以免覆盖原摘要>",
       "type": "decision | case-history | military-rule | pitfall | baseline | open-question",
       "confidence": "high | medium | low",
       "valid_from": "YYYY-MM-DD",
