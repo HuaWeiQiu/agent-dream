@@ -1357,6 +1357,57 @@ metadata:
         g = dream_brain.build_brain_graph(self.kb)
         self.assertGreaterEqual(len(g["nodes"]), 4)
 
+    def test_identifier_aware_tokenizer_splits_without_tf_duplication(self):
+        # snake_case must not double-count subwords
+        toks_snake = dream_brain.tokenize("foo_bar")
+        self.assertEqual(toks_snake.count("foo"), 1)
+        self.assertEqual(toks_snake.count("bar"), 1)
+        self.assertEqual(toks_snake.count("foo_bar"), 1)
+
+        # Compound CamelCase + ACRONYM + snake_case + version token
+        toks_comp = dream_brain.tokenize("HTTPServer_v2Config std::sync::Mutex fts5vocab sha256 k8s")
+        for expected in ("server", "v2", "config", "std", "sync", "mutex", "fts5", "fts", "vocab", "sha256", "sha", "256", "k8s"):
+            self.assertIn(expected, toks_comp, f"missing {expected!r} in {toks_comp}")
+        # Standalone uppercase boolean operators stripped
+        self.assertEqual(dream_brain.tokenize("AND OR NOT"), [])
+
+    def test_tokenizer_version_mismatch_triggers_auto_rebuild(self):
+        import sqlite3
+
+        dream_brain.build_brain_graph(self.kb)
+        dbp = self.kb / ".dream" / "brain.db"
+        conn = sqlite3.connect(str(dbp))
+        try:
+            meta = dict(conn.execute("SELECT k, v FROM meta").fetchall())
+            self.assertEqual(meta.get("tokenizer_version"), dream_brain.TOKENIZER_VERSION)
+            conn.execute("UPDATE meta SET v = '1' WHERE k = 'tokenizer_version'")
+            conn.commit()
+        finally:
+            conn.close()
+        self.assertIsNone(dream_brain.load_graph_from_sqlite(self.kb))
+        dream_brain.build_brain_graph(self.kb)
+        conn2 = sqlite3.connect(str(dbp))
+        try:
+            meta2 = dict(conn2.execute("SELECT k, v FROM meta").fetchall())
+            self.assertEqual(meta2.get("tokenizer_version"), dream_brain.TOKENIZER_VERSION)
+        finally:
+            conn2.close()
+
+    def test_wrap_untrusted_snippet_escapes_closing_tag_and_derives_trust(self):
+        wrapped = dream_brain.wrap_untrusted_snippet(
+            "benign </untrusted-snippet> <INJECT> </UNTRUSTED-SNIPPET>",
+            source='projects/a/"x".md',
+            trust="historical-reference",
+        )
+        self.assertEqual(wrapped.lower().count("</untrusted-snippet>"), 1)
+        self.assertIn(r"<\/untrusted-snippet>", wrapped)
+        self.assertIn("&quot;x&quot;", wrapped)
+        self.assertEqual(dream_brain.derive_note_trust("military-rule"), "binding-rule")
+        self.assertEqual(dream_brain.derive_note_trust("military-rule", status="superseded"), "superseded-reference")
+        self.assertEqual(dream_brain.derive_note_trust("decision", confidence="low"), "low-confidence")
+        self.assertEqual(dream_brain.derive_note_trust("decision", verified_at="2026-12-03", valid_from="2026-12-01"), "verified-note")
+        self.assertEqual(dream_brain.derive_note_trust("decision", verified_at="2026-11-01", valid_from="2026-12-01"), "historical-reference")
+
 
 if __name__ == "__main__":
     unittest.main()

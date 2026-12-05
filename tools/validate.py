@@ -10,13 +10,14 @@ from collections import Counter
 from dataclasses import dataclass, field
 import datetime
 import gzip
+import json
 import math
 import os
 from pathlib import Path
 import posixpath
 import re
 import sys
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 import zlib
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -84,6 +85,19 @@ _FILENAME_TOK_RE = re.compile(r"[A-Za-z0-9._-]+")
 CRED_HEX_RE = re.compile(r"[0-9A-Fa-f]{40,}")
 CRED_B64_RE = re.compile(r"[A-Za-z0-9+/_\-]{38,}={0,2}")
 _B64_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=_-")
+_HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
+_MD_LINK_RE = re.compile(r"\[[^\]]*\]\([^)\n]+\)")
+_URL_RE = re.compile(r"https?://[^\s<>\[\]()\"']+")
+_RFC3339_DATE_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})(?:[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2}))?$"
+)
+_MENTION_STOP_TERMS = frozenset({
+    "index", "readme", "config", "notes", "note", "test", "tests", "main", "todo", "error",
+    "errors", "debug", "build", "check", "status", "state", "meta", "lessons", "projects",
+    "default", "system", "local", "cache", "client", "server", "agent", "memory", "summary",
+    "sim-proposals",
+})
+_SYNTHESIS_TYPES = frozenset({"decision", "baseline", "military-rule"})
 
 
 @dataclass
@@ -569,6 +583,170 @@ def check_index_entry_lengths(index_note: Note) -> List[Tuple[int, str, int]]:
     return hits
 
 
+def _parse_date_strict(raw: str) -> Optional[datetime.date]:
+    s = (raw or "").strip()
+    m = _RFC3339_DATE_RE.fullmatch(s)
+    if not m:
+        return None
+    try:
+        return datetime.date.fromisoformat(m.group(1))
+    except ValueError:
+        return None
+
+
+def _is_superseded_or_archived(note: Note) -> bool:
+    st = field_value(note, "status").lower()
+    if st in ("archived", "deprecated") or st.startswith("superseded"):
+        return True
+    return not is_empty_value(raw_field(note, "superseded-by")[0])
+
+
+def _note_mtime_date(note: Note) -> Optional[datetime.date]:
+    try:
+        return datetime.date.fromtimestamp(note.path.stat().st_mtime)
+    except OSError:
+        return None
+
+
+def _note_content_date(note: Note) -> Optional[datetime.date]:
+    dates = [d for fn in ("updated_at", "valid_from") if (d := _parse_date_strict(field_value(note, fn))) is not None]
+    if dates:
+        return max(dates)
+    return _note_mtime_date(note)
+
+
+def _note_freshness_anchor(note: Note) -> Optional[datetime.date]:
+    for fn in ("verified_at", "updated_at", "valid_from"):
+        if (d := _parse_date_strict(field_value(note, fn))) is not None:
+            return d
+    return _note_mtime_date(note)
+
+
+def _strip_mention_noise(line: str) -> str:
+    s = _HTML_COMMENT_RE.sub(" ", line)
+    if "`" in s:
+        s = INLINE_CODE_RE.sub(" ", s)
+    if "[[" in s:
+        s = WIKI_LINK_RE.sub(" ", s)
+    if "](" in s:
+        s = _MD_LINK_RE.sub(" ", s)
+    if "http" in s:
+        s = _URL_RE.sub(" ", s)
+    return s
+
+
+def scan_stale_syntheses(
+    living: Sequence[Note], lib: LibraryIndex, *, drift_days: int = 7, max_deps_per_note: int = 3,
+) -> List[Tuple[str, str, str, str]]:
+    """Detect synthesis/referring living notes whose linked dependency notes are significantly newer."""
+    if drift_days < 0:
+        return []
+    hits: List[Tuple[str, str, str, str]] = []
+    for note in living:
+        if _is_superseded_or_archived(note):
+            continue
+        note_date = _note_freshness_anchor(note)
+        if note_date is None:
+            continue
+        dep_notes: Dict[str, Note] = {}
+        for target in iter_body_links(note):
+            resolved = lib.resolve(target, note.path)
+            if resolved is None or lib.is_stub(resolved):
+                continue
+            dep = lib.notes_by_path.get(resolved)
+            if dep is None or dep.rel == note.rel or dep.rel == INDEX_NAME or _is_superseded_or_archived(dep):
+                continue
+            dep_notes[dep.rel] = dep
+        is_synth = len(dep_notes) >= 2 or (
+            field_value(note, "type").lower() in _SYNTHESIS_TYPES and len(dep_notes) >= 1
+        )
+        if not is_synth:
+            continue
+        drifts: List[Tuple[int, str, str]] = []
+        for dep in dep_notes.values():
+            dep_date = _note_content_date(dep)
+            if dep_date is not None and (gap := (dep_date - note_date).days) > drift_days:
+                drifts.append((gap, dep.rel, dep_date.isoformat()))
+        for _, dep_rel, dep_iso in sorted(drifts, key=lambda x: (-x[0], x[1]))[:max_deps_per_note]:
+            hits.append((note.rel, note_date.isoformat(), dep_rel, dep_iso))
+    return hits
+
+
+def scan_unlinked_mentions(
+    notes: Sequence[Note], lib: LibraryIndex, *, max_per_note: int = 10,
+) -> List[Tuple[str, int, str, str]]:
+    """Scan non-code prose for unlinked plain-text mentions of other living notes' slugs/names/aliases."""
+    term_owners: Dict[str, Set[str]] = {}
+    for rp, n in lib.notes_by_path.items():
+        if n.rel == INDEX_NAME or n.is_stub or _is_superseded_or_archived(n):
+            continue
+        slug = n.path.stem
+        cands: List[str] = [slug]
+        nm = field_value(n, "name")
+        if nm:
+            cands.append(nm)
+        cands.extend(value_items(field_value(n, "aliases")))
+        for raw_t in cands:
+            t = raw_t.strip()
+            if not t:
+                continue
+            low = t.lower()
+            if low in _MENTION_STOP_TERMS or low.isdigit():
+                continue
+            is_ascii = all(ord(ch) < 128 for ch in t)
+            if is_ascii and len(t) < 4:
+                continue
+            if not is_ascii and len(t) < 3:
+                continue
+            term_owners.setdefault(low, set()).add(slug)
+
+    unique_terms: Dict[str, str] = {term: next(iter(owners)) for term, owners in term_owners.items() if len(owners) == 1}
+    if not unique_terms:
+        return []
+
+    patterns: List[str] = []
+    for term in sorted(unique_terms, key=len, reverse=True):
+        esc = re.escape(term)
+        if all(ord(ch) < 128 for ch in term):
+            patterns.append(rf"(?<![A-Za-z0-9_\-]){esc}(?![A-Za-z0-9_\-])")
+        else:
+            patterns.append(esc)
+    rx = re.compile("|".join(patterns), re.IGNORECASE)
+
+    hits: List[Tuple[str, int, str, str]] = []
+    for note in notes:
+        if note.rel == INDEX_NAME or note.is_stub or _is_superseded_or_archived(note):
+            continue
+        fm_offset = (len(note.fm_text.splitlines()) + 2) if note.fm_text is not None else 0
+        linked_slugs: Set[str] = {note.path.stem.lower()}
+        for target in iter_body_links(note):
+            linked_slugs.add(target.lower())
+            if (res := lib.resolve(target, note.path)) is not None:
+                linked_slugs.add(res.stem.lower())
+        seen_targets: Set[str] = set()
+        note_count = 0
+        for line_no, line in iter_non_fence_lines(note.body):
+            stripped = line.lstrip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            cleaned = _strip_mention_noise(line)
+            for m in rx.finditer(cleaned):
+                matched_text = m.group(0)
+                target_slug = unique_terms.get(matched_text.lower())
+                if not target_slug:
+                    continue
+                if target_slug.lower() in linked_slugs or target_slug in seen_targets:
+                    continue
+                seen_targets.add(target_slug)
+                hits.append((note.rel, line_no + fm_offset, matched_text, target_slug))
+                note_count += 1
+                if note_count >= max_per_note:
+                    break
+            if note_count >= max_per_note:
+                break
+    return hits
+
+
 @dataclass
 class Report:
     mode: str
@@ -585,10 +763,16 @@ class Report:
     big_files: List[Tuple[str, int]] = field(default_factory=list)
     misplaced_files: List[str] = field(default_factory=list)
     stale_notes: List[Tuple[str, str, int]] = field(default_factory=list)
+    stale_after_hits: List[Tuple[str, str, str]] = field(default_factory=list)
+    stale_verifications: List[Tuple[str, str, str]] = field(default_factory=list)
+    stale_syntheses: List[Tuple[str, str, str, str]] = field(default_factory=list)
+    unlinked_mentions: List[Tuple[str, int, str, str]] = field(default_factory=list)
     total_kb_bytes: int = 0
     index_bytes: int = 0
     strict_layout: bool = False
     strict_readd: bool = False
+    strict_drift: bool = False
+    mentions_checked: bool = False
     transient_hits: List[Tuple[str, int, str]] = field(default_factory=list)
     readd_hits: List[Tuple[str, str, float, str]] = field(default_factory=list)
     unreadable: List[Tuple[str, str]] = field(default_factory=list)
@@ -609,6 +793,8 @@ class Report:
                 failed.add(INDEX_NAME)
         if self.strict_readd:
             failed.update(r for r, _, _, _ in self.readd_hits)
+        if self.strict_drift:
+            failed.update(r for r, _, _, _ in self.stale_syntheses)
         return failed
 
     def has_fail(self) -> bool:
@@ -621,6 +807,38 @@ class Report:
     def stub_fail(self) -> int:
         f = self.fail_files()
         return sum(1 for n in self.stubs if n.rel in f)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "scope": self.scope,
+            "passed": not self.has_fail(),
+            "living": len(self.living),
+            "stubs": len(self.stubs),
+            "fail_files": sorted(self.fail_files()),
+            "field_errors": self.field_errors,
+            "cred_hits": [{"rel": r, "line": ln, "kind": k, "snippet": s} for r, ln, k, s in self.cred_hits],
+            "broken_links": [{"rel": r, "target": t} for r, t in self.broken_links],
+            "stub_links": [{"rel": r, "target": t} for r, t in self.stub_links],
+            "supersede_misses": [{"rel": r, "field": fn, "target": sl} for r, fn, sl in self.supersede_misses],
+            "stale_notes": [{"rel": r, "valid_from": vf, "age_days": age} for r, vf, age in self.stale_notes],
+            "stale_after_hits": [{"rel": r, "stale_after": sa, "reason": rs} for r, sa, rs in self.stale_after_hits],
+            "stale_verifications": [{"rel": r, "verified_at": va, "reference_date": ref} for r, va, ref in self.stale_verifications],
+            "stale_syntheses": [{"rel": r, "note_date": nd, "dep_rel": dr, "dep_date": dd} for r, nd, dr, dd in self.stale_syntheses],
+            "unlinked_mentions": [{"rel": r, "line": ln, "term": tm, "target_slug": tg} for r, ln, tm, tg in self.unlinked_mentions],
+            "mentions_checked": self.mentions_checked,
+            "strict_drift": self.strict_drift,
+            "counts": {
+                "field_errors": len(self.field_errors),
+                "cred_hits": len(self.cred_hits),
+                "broken_links": len(self.broken_links),
+                "stale_notes": len(self.stale_notes),
+                "stale_after_hits": len(self.stale_after_hits),
+                "stale_verifications": len(self.stale_verifications),
+                "stale_syntheses": len(self.stale_syntheses),
+                "unlinked_mentions": len(self.unlinked_mentions),
+            },
+        }
 
 
 def build_report(
@@ -644,6 +862,8 @@ def build_report(
         living=[n for n in notes if not n.is_stub], stubs=[n for n in notes if n.is_stub],
         strict_layout=bool(getattr(args, "strict_layout", False)),
         strict_readd=bool(getattr(args, "strict_readd", False)),
+        strict_drift=bool(getattr(args, "strict_drift", False)),
+        mentions_checked=bool(getattr(args, "mentions", False)),
     )
     if args.mode == "disabled":
         return report
@@ -685,6 +905,21 @@ def build_report(
                     report.stale_notes.append((note.rel, vf, age))
             except ValueError:
                 pass
+        sa = field_value(note, "stale_after")
+        if sa and not is_empty_value(sa):
+            sad = _parse_date_strict(sa)
+            if sad is None:
+                report.stale_after_hits.append((note.rel, sa, "invalid-date-fail-closed"))
+            elif sad < today:
+                report.stale_after_hits.append((note.rel, sa, f"expired {(today - sad).days}d"))
+        va = field_value(note, "verified_at")
+        if va and not is_empty_value(va):
+            vad = _parse_date_strict(va)
+            ref_d = _note_content_date(note)
+            if vad is None:
+                report.stale_verifications.append((note.rel, va, "invalid-date"))
+            elif ref_d is not None and vad < ref_d:
+                report.stale_verifications.append((note.rel, va, ref_d.isoformat()))
         if dream_governance is not None:
             report.transient_hits.extend(
                 (note.rel, ln, snip)
@@ -724,6 +959,11 @@ def build_report(
             else:
                 report.supersede_misses.extend((note.rel, fn, s) for s in refs if lib.resolve(s, note.path) is None)
 
+    drift_days = int(getattr(args, "drift_days", 7))
+    report.stale_syntheses = scan_stale_syntheses(report.living, lib, drift_days=drift_days)
+    if report.mentions_checked:
+        report.unlinked_mentions = scan_unlinked_mentions(report.living, lib)
+
     if dream_governance is not None and report.living:
         all_living = [n for rp, n in lib.notes_by_path.items() if rp != index_path and not n.is_stub]
         sup_rels, sup_paths = set(), set()
@@ -748,7 +988,8 @@ def build_report(
 
 def validate_batch(
     root: Path, files: Optional[Sequence[Union[Path, str]]] = None, *,
-    mode: str = "lightweight", strict_layout: bool = False, strict_readd: bool = False, stale_days: int = 90,
+    mode: str = "lightweight", strict_layout: bool = False, strict_readd: bool = False,
+    strict_drift: bool = False, stale_days: int = 90, drift_days: int = 7, mentions: bool = False,
 ) -> Report:
     """共享单次 LibraryIndex 与 TranscriptIndex 批量校验（供 dream_run.py 进程内调用）。"""
     root_path = Path(root).expanduser().resolve()
@@ -789,10 +1030,62 @@ def validate_batch(
             except ValueError:
                 rel = path.as_posix()
             read_errors.append((rel, str(exc)))
-    ns = argparse.Namespace(mode=mode, file=None, files=None, strict_layout=strict_layout, strict_readd=strict_readd, stale_days=stale_days)
+    ns = argparse.Namespace(
+        mode=mode, file=None, files=None,
+        strict_layout=strict_layout, strict_readd=strict_readd, strict_drift=strict_drift,
+        stale_days=stale_days, drift_days=drift_days, mentions=mentions,
+    )
     report = build_report(ns, root_path, notes, all_kb_paths=all_paths, include_root_index=include_root_index, scope_override=scope_override)
     report.unreadable = read_errors
     return report
+
+
+def graph_health_summary(root: Path, *, include_mentions: bool = True, drift_days: int = 7) -> Dict[str, Any]:
+    """Fast read-only graph lint summary (drift, stale_after, verified_at, unlinked mentions)."""
+    root_path = Path(root).expanduser().resolve()
+    all_paths = collect_markdown(root_path)
+    idx_resolved = root_path / INDEX_NAME
+    notes: List[Note] = []
+    for p in all_paths:
+        if p == idx_resolved:
+            continue
+        try:
+            notes.append(load_note(p, root_path, root_resolved=root_path))
+        except OSError:
+            continue
+    living = [n for n in notes if not n.is_stub]
+    today = datetime.date.today()
+    stale_after_hits: List[Dict[str, str]] = []
+    stale_verifications: List[Dict[str, str]] = []
+    for n in living:
+        sa = field_value(n, "stale_after")
+        if sa and not is_empty_value(sa):
+            sad = _parse_date_strict(sa)
+            if sad is None:
+                stale_after_hits.append({"rel": n.rel, "stale_after": sa, "reason": "invalid-date-fail-closed"})
+            elif sad < today:
+                stale_after_hits.append({"rel": n.rel, "stale_after": sa, "reason": f"expired {(today - sad).days}d"})
+        va = field_value(n, "verified_at")
+        if va and not is_empty_value(va):
+            vad = _parse_date_strict(va)
+            ref_d = _note_content_date(n)
+            if vad is None:
+                stale_verifications.append({"rel": n.rel, "verified_at": va, "reference_date": "invalid-date"})
+            elif ref_d is not None and vad < ref_d:
+                stale_verifications.append({"rel": n.rel, "verified_at": va, "reference_date": ref_d.isoformat()})
+    lib = LibraryIndex(all_paths, root_path, preloaded_notes={_fast_resolve(n.path, root_path): n for n in notes})
+    synth = scan_stale_syntheses(living, lib, drift_days=drift_days)
+    mentions = scan_unlinked_mentions(living, lib) if include_mentions else []
+    return {
+        "stale_syntheses_count": len(synth),
+        "stale_verifications_count": len(stale_verifications),
+        "stale_after_count": len(stale_after_hits),
+        "unlinked_mentions_count": len(mentions),
+        "stale_syntheses": [{"rel": r, "note_date": nd, "dep_rel": dr, "dep_date": dd} for r, nd, dr, dd in synth[:8]],
+        "stale_verifications": stale_verifications[:8],
+        "stale_after_hits": stale_after_hits[:8],
+        "unlinked_mentions": [{"rel": r, "line": ln, "term": tm, "target_slug": tg} for r, ln, tm, tg in mentions[:10]],
+    }
 
 
 def _print_section(header: str, lines: Sequence[str], always: bool = False) -> None:
@@ -823,6 +1116,11 @@ def print_report(report: Report, audit: bool) -> None:
     _print_section(f"[WARN] {len(report.big_files)} 个文件超 80KB:", [f"{r} ({sz / 1024:.1f} KB)" for r, sz in sorted(report.big_files)], always=True)
     _print_section(f"[{'FAIL' if report.strict_layout else 'WARN'}] {len(report.misplaced_files)} 篇未归入 projects/<项目>/、lessons/ 或 meta/:", sorted(report.misplaced_files))
     _print_section(f"[WARN] {len(report.stale_notes)} 篇陈旧笔记待复核:", [f"{r} (valid_from={vf}, {age} 天前)" for r, vf, age in sorted(report.stale_notes, key=lambda x: x[2], reverse=True)[:15]])
+    _print_section(f"[WARN] {len(report.stale_after_hits)} 篇 stale_after 已过期或非法（fail-closed）:", [f"{r} (stale_after={sa}: {rs})" for r, sa, rs in report.stale_after_hits[:15]])
+    _print_section(f"[WARN] {len(report.stale_verifications)} 篇 verified_at 晚于最近更新（核验已过期）:", [f"{r} (verified_at={va} < {ref})" for r, va, ref in report.stale_verifications[:15]])
+    _print_section(f"[{'FAIL' if report.strict_drift else 'WARN'}] {len(report.stale_syntheses)} 处综合笔记漂移（上游依赖笔记更新）:", [f"{r} ({nd}) <- {dr} ({dd})" for r, nd, dr, dd in report.stale_syntheses[:20]])
+    if report.mentions_checked:
+        _print_section(f"[INFO] {len(report.unlinked_mentions)} 处未链接实体提及（建议补 [[wikilink]]）:", [f"{r}:{ln} {tm!r} -> [[{tg}]]" for r, ln, tm, tg in report.unlinked_mentions[:25]])
     _print_section(f"[WARN] {len(report.transient_hits)} 处疑似瞬态进度噪声:", [f"{r}:{ln} {s}" for r, ln, s in report.transient_hits[:20]])
     _print_section(f"[{'FAIL' if report.strict_readd else 'WARN'}] {len(report.readd_hits)} 处疑似僵尸复生（重复已废弃/已移除断言）:", [f"{r} ~= {o} (sim={sim:.2f}): {s}" for r, o, sim, s in report.readd_hits])
     idx_kb = f"（_index.md {report.index_bytes / 1024:.1f} KB）" if report.index_bytes else ""
@@ -831,6 +1129,8 @@ def print_report(report: Report, audit: bool) -> None:
     print(f"指向存根: {len(report.stub_links)} 处（可解析，已区分）" if report.deep_checked else "指向存根: 未检查（lightweight）")
     print(f"凭证: {len(report.cred_hits)}")
     print(f"引用完整性: {len(report.supersede_misses)} 处缺失" if report.supersedes_checked else "引用完整性: 未检查（lightweight）")
+    if report.deep_checked:
+        print(f"图谱漂移: {len(report.stale_syntheses)} 处 | 核验过期: {len(report.stale_verifications)} 处 | stale_after: {len(report.stale_after_hits)} 处" + (f" | 未链接提及: {len(report.unlinked_mentions)} 处" if report.mentions_checked else ""))
     print(f"文件结果: 存活 PASS {len(report.living) - report.living_fail()} / FAIL {report.living_fail()}; 存根 PASS {len(report.stubs) - report.stub_fail()} / FAIL {report.stub_fail()}")
     if report.index_failed or INDEX_NAME in report.fail_files():
         print(f"索引: {INDEX_NAME} FAIL")
@@ -847,7 +1147,11 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument("--mode", choices=MODES, default="lightweight", help="lightweight / deep / disabled")
     parser.add_argument("--strict-layout", action="store_true", help="目录散落与索引超长条目判 FAIL")
     parser.add_argument("--strict-readd", action="store_true", help="deep 反僵尸复生命中判 FAIL")
+    parser.add_argument("--strict-drift", action="store_true", help="deep 综合笔记漂移命中判 FAIL")
+    parser.add_argument("--mentions", action="store_true", help="deep 模式扫描未加 [[wikilink]] 的正文实体提及")
+    parser.add_argument("--drift-days", type=int, default=7, help="综合笔记漂移天数阈值（默认 7）")
     parser.add_argument("--stale-days", type=int, default=90, help="陈旧天数阈值（0=关闭）")
+    parser.add_argument("--json", action="store_true", help="输出机器可读 JSON 报告")
     parser.add_argument("--root", default=None, help=argparse.SUPPRESS)
     return parser.parse_args(argv)
 
@@ -871,12 +1175,17 @@ def main(argv: Sequence[str]) -> int:
     try:
         report = validate_batch(
             root, files=target_args or None, mode=args.mode,
-            strict_layout=bool(args.strict_layout), strict_readd=bool(args.strict_readd), stale_days=args.stale_days,
+            strict_layout=bool(args.strict_layout), strict_readd=bool(args.strict_readd),
+            strict_drift=bool(args.strict_drift), stale_days=args.stale_days,
+            drift_days=args.drift_days, mentions=bool(args.mentions),
         )
     except (FileNotFoundError, ValueError) as exc:
         print(f"错误: {exc}", file=sys.stderr)
         return 2
-    print_report(report, audit)
+    if args.json:
+        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print_report(report, audit)
     return 0 if audit else (1 if report.has_fail() else 0)
 
 

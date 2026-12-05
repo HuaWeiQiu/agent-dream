@@ -794,13 +794,25 @@ class DreamOrchestrator:
             tpath = c.dream_dir / "transcripts" / fn
             groups.setdefault(_read_project_hint(tpath), []).append((idx, fn, tpath))
 
+        neg_sim_ctx = ""
+        try:
+            import dream_sim
+            neg_sim_ctx = dream_sim.render_negative_knowledge_prompt(c.kb_dir)
+        except Exception:
+            neg_sim_ctx = ""
+
         def _exec_one(jidx: int, fn: str, tpath: Path, stream: bool) -> Tuple[int, str, int, str, str]:
             suffix = (
                 f"\n\n现在开始执行：只读分析 {tpath}，共享记忆目录在 {c.kb_dir}。严禁直接修改任何文件，仅输出 PatchBatch v1 JSON。\n"
                 if is_compiler
                 else f"\n\n现在开始执行：只处理 {tpath}，共享记忆目录在 {c.kb_dir}。严禁修改知识库目录之外的任何文件。\n"
             )
-            prompt = tmpl.replace("{transcript_path}", str(tpath)).replace("{mem_dir}", str(c.kb_dir)) + suffix
+            prompt = (
+                tmpl.replace("{transcript_path}", str(tpath))
+                .replace("{mem_dir}", str(c.kb_dir))
+                .replace("{sim_negative_knowledge}", neg_sim_ctx)
+                + suffix
+            )
             if stream: self.log.info(f"--- Analyzer: {fn} ---")
             rc_a, combined = self.run_llm_prompt("analyzer", c.analyzer_model, c.analyzer_max_budget_usd, prompt, job_idx=jidx, stream_to_log=stream)
             log_out = combined

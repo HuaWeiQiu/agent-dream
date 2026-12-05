@@ -646,6 +646,109 @@ class DreamCompilerTestCase(unittest.TestCase):
             self.assertIn(orig_desc, updated)
             self.assertIn("已稳定运行 4 小时。", updated)
 
+    def test_sim_asymmetric_rollback_negative_ledger_and_compiler_dedup(self) -> None:
+        import dream_sim
+
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = _init_kb(Path(tmp))
+            tr = kb / ".dream" / "transcripts" / "s1.txt"
+            tr.write_text(
+                tr.read_text(encoding="utf-8")
+                + "\n禁用自动合并队列会导致构建漏跑并引发严重回归。\n",
+                encoding="utf-8",
+            )
+            # 1) Create initial SIM proposal via compiler
+            b1 = {
+                "version": 1,
+                "patches": [{
+                    "op": "propose_sim",
+                    "target": "meta/sim-proposals.md",
+                    "description": "提议关闭自动合并队列",
+                    "confidence": "medium",
+                    "valid_from": "2026-12-03",
+                    "source_document": "s1.txt",
+                    "source_quote": "禁用自动合并队列会导致构建漏跑并引发严重回归。",
+                    "sim": {
+                        "id": "SIM-2026-12-03-01",
+                        "title": "关闭自动合并队列以缩短等待时间",
+                        "target_harness": "skills/ci/SKILL.md",
+                        "problem_pattern": "自动合并队列在高峰期排队耗时偏长",
+                        "hypothesis": "改为直接合入主干可提速",
+                        "expected_outcome": "合入耗时减半",
+                        "proposed_change": "移除合并队列门禁",
+                    },
+                }],
+            }
+            r1 = dream_compiler.compile_patch_batch(kb, b1, run_id="sim-1")
+            self.assertEqual(r1["applied"], 1, r1)
+
+            # 2) Asymmetric rollback requires non-empty negative lesson
+            with self.assertRaises(ValueError):
+                dream_sim.decide_sim_proposal(kb, "SIM-2026-12-03-01", status="rolled_back", outcome="reverted")
+            dec = dream_sim.decide_sim_proposal(
+                kb, "SIM-2026-12-03-01", status="rolled_back",
+                lesson="移除合并队列导致主干构建回归，绝不可关闭队列门禁",
+            )
+            self.assertTrue(dec["negative_recorded"])
+            neg_prompt = dream_sim.render_negative_knowledge_prompt(kb)
+            self.assertIn("SIM-2026-12-03-01", neg_prompt)
+            self.assertIn("绝不可关闭队列门禁", neg_prompt)
+
+            # 3) A near-duplicate proposal with new ID targeting same harness is quarantined as duplicate_negative_sim
+            b2 = {
+                "version": 1,
+                "patches": [{
+                    "op": "propose_sim",
+                    "target": "meta/sim-proposals.md",
+                    "description": "再次提议关闭自动合并队列",
+                    "confidence": "medium",
+                    "valid_from": "2026-12-04",
+                    "source_document": "s1.txt",
+                    "source_quote": "禁用自动合并队列会导致构建漏跑并引发严重回归。",
+                    "sim": {
+                        "id": "SIM-2026-12-04-01",
+                        "title": "关闭自动合并队列以缩短排队等待时间",
+                        "target_harness": "skills/ci/SKILL.md",
+                        "problem_pattern": "自动合并队列在高峰期排队耗时过长",
+                        "hypothesis": "直接合入主干",
+                        "expected_outcome": "合入更快",
+                        "proposed_change": "关闭合并队列",
+                    },
+                }],
+            }
+            r2 = dream_compiler.compile_patch_batch(kb, b2, run_id="sim-2")
+            self.assertEqual(r2["applied"], 0, r2)
+            self.assertEqual(r2["quarantined"], 1)
+            self.assertEqual(r2["reason_counts"].get("duplicate_negative_sim"), 1)
+
+            # 4) A genuinely different proposal succeeds AND preserves negative ledger section at bottom
+            b3 = {
+                "version": 1,
+                "patches": [{
+                    "op": "propose_sim",
+                    "target": "meta/sim-proposals.md",
+                    "description": "新增数据库迁移检查",
+                    "confidence": "medium",
+                    "valid_from": "2026-12-04",
+                    "source_document": "s1.txt",
+                    "source_quote": "禁用自动合并队列会导致构建漏跑并引发严重回归。",
+                    "sim": {
+                        "id": "SIM-2026-12-04-02",
+                        "title": "发布前强制检查 SQL 迁移脚本幂等性",
+                        "target_harness": "skills/db/SKILL.md",
+                        "problem_pattern": "迁移脚本重复执行报错",
+                        "hypothesis": "增加 dry-run 迁移检查",
+                        "expected_outcome": "零重复迁移故障",
+                        "proposed_change": "在发布脚本前置迁移校验",
+                    },
+                }],
+            }
+            r3 = dream_compiler.compile_patch_batch(kb, b3, run_id="sim-3")
+            self.assertEqual(r3["applied"], 1, r3)
+            sim_txt = (kb / "meta" / "sim-proposals.md").read_text(encoding="utf-8")
+            self.assertLess(sim_txt.index("### SIM-2026-12-04-02"), sim_txt.index(dream_sim.NEGATIVE_LEDGER_HEADING))
+            self.assertIn("绝不可关闭队列门禁", sim_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

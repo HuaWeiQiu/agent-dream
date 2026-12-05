@@ -466,7 +466,12 @@ def _render_candidate(
         elif f"### {sim_id}:" in old_body or f"### {sim_id} " in old_body:
             body = old_body.rstrip() + "\n"
         else:
-            body = (old_body.rstrip() + "\n\n" + entry_md) if old_body.strip() else entry_md
+            neg_marker = "## 负知识账本（Negative Knowledge Ledger — 不可回滚）"
+            if neg_marker in old_body:
+                before, after = old_body.split(neg_marker, 1)
+                body = (before.rstrip() + "\n\n" + entry_md + "\n" + neg_marker + after).rstrip() + "\n"
+            else:
+                body = (old_body.rstrip() + "\n\n" + entry_md) if old_body.strip() else entry_md
         return fm + "\n" + body.lstrip("\n"), {"slug": slug, "target": rel, "description": _WS_RE.sub(" ", str(patch.get("index_line") or desc)).strip()}, []
 
     if op == "supersede_note":
@@ -639,6 +644,7 @@ REASON_LABELS: Dict[str, str] = {
     "credential": "疑似凭证拦截",
     "sandbox": "路径越界/沙箱拦截",
     "governance": "治理/防缩水拦截",
+    "duplicate_negative_sim": "撞负知识/重复 SIM 提案",
     "schema": "结构/字段非法",
     "other": "其它原因",
 }
@@ -647,6 +653,8 @@ REASON_LABELS: Dict[str, str] = {
 def classify_reason(reason: str) -> str:
     """Map a raw compiler rejection string to a stable UX category key."""
     low = (reason or "").lower()
+    if "duplicate_negative_sim" in low or "negative knowledge" in low:
+        return "duplicate_negative_sim"
     if any(k in low for k in ("credential", "secret", "token", "api_key", "private key")):
         return "credential"
     if any(k in low for k in ("source_quote", "source_document", "transcript", "quote not found", "provenance")):
@@ -768,6 +776,21 @@ def compile_patch_batch(
                 orig_texts[rel] = existing_text
             candidate_text, idx_entry, render_errs = _render_candidate(op, patch, rel, target_path, existing_text)
             reasons.extend(render_errs)
+            if op == "propose_sim" and isinstance(patch.get("sim"), dict):
+                try:
+                    import dream_sim
+                    sim_obj = patch["sim"]
+                    neg_hit = dream_sim.find_negative_sim_conflict(
+                        kb_root,
+                        str(sim_obj.get("id") or ""),
+                        str(sim_obj.get("target_harness") or ""),
+                        str(sim_obj.get("title") or patch.get("description") or ""),
+                        str(sim_obj.get("problem_pattern") or ""),
+                    )
+                    if neg_hit is not None:
+                        reasons.append(str(neg_hit["reason"]))
+                except Exception:
+                    pass
             reasons.extend(_check_credentials(patch, candidate_text, rel, target_path))
             if candidate_text is not None and existing_text is not None:
                 reasons.extend(_check_governance(existing_text, candidate_text, rel, max_shrink_ratio))

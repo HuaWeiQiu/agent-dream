@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# dream_gate.sh — dream 触发闸门：check | pending | export | mark-done | history | undo | salvage | quarantine
+# dream_gate.sh — dream 触发闸门：check | pending | export | mark-done | history | undo | salvage | quarantine | sim | correct
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -17,8 +17,10 @@ case "$CMD" in
   mark-done) exec python3 "$SCRIPT_DIR/export_sessions.py" --kb-dir "$KB_DIR" --complete ${1+"$@"} ;;
   history|undo|salvage) exec python3 "$SCRIPT_DIR/dream_governance.py" --kb-dir "$KB_DIR" "$CMD" ${1+"$@"} ;;
   quarantine) exec python3 "$SCRIPT_DIR/dream_compiler.py" --kb-dir "$KB_DIR" quarantine ${1+"$@"} ;;
+  sim) exec python3 "$SCRIPT_DIR/dream_sim.py" --kb-dir "$KB_DIR" ${1+"$@"} ;;
+  correct) exec python3 "$SCRIPT_DIR/dream_correct.py" --kb-dir "$KB_DIR" ${1+"$@"} ;;
   check|export) ;;
-  *) echo "未知命令: $CMD (支持: check | pending | export | mark-done [file..] | history | undo | salvage | quarantine)" >&2; exit 2 ;;
+  *) echo "未知命令: $CMD (支持: check | pending | export | mark-done [file..] | history | undo | salvage | quarantine | sim | correct)" >&2; exit 2 ;;
 esac
 
 GATE_INFO=$(python3 - "$SCRIPT_DIR" "$STATE" "$MIN_HOURS" << 'PY'

@@ -93,14 +93,41 @@ def _scan_kb_notes(root: Path) -> Tuple[int, List[Dict[str, Any]]]:
 
 def _sim_open(root: Path) -> Dict[str, Any]:
     if not (root / "meta" / "sim-proposals.md").is_file():
-        return {"exists": False, "open_count": 0, "titles": []}
+        return {"exists": False, "open_count": 0, "titles": [], "all_proposals": [], "negative_entries": []}
     try:
-        from dream_sim import open_sim_proposals
+        from dream_sim import open_sim_proposals, parse_negative_ledger, parse_sim_proposals
 
         open_p = open_sim_proposals(root)
-        return {"exists": True, "open_count": len(open_p), "titles": [f"{p['id']}: {p['title']}"[:80] for p in open_p[:5]]}
+        all_p = parse_sim_proposals(root)
+        neg_p = parse_negative_ledger(root)
+        return {
+            "exists": True,
+            "open_count": len(open_p),
+            "titles": [f"{p['id']}: {p['title']}"[:80] for p in open_p[:5]],
+            "all_proposals": [
+                {
+                    "id": str(p.get("id") or ""),
+                    "title": str(p.get("title") or "")[:100],
+                    "status": str(p.get("status") or ""),
+                    "date": str(p.get("date") or ""),
+                    "target_harness": str(p.get("target_harness") or "")[:80],
+                    "actual_outcome": str(p.get("actual_outcome") or "")[:120],
+                }
+                for p in all_p[:30]
+            ],
+            "negative_entries": [
+                {
+                    "date": str(n.get("date") or ""),
+                    "id": str(n.get("id") or ""),
+                    "status": str(n.get("status") or ""),
+                    "target_harness": str(n.get("target_harness") or "")[:80],
+                    "reason": str(n.get("reason") or "")[:160],
+                }
+                for n in neg_p[:20]
+            ],
+        }
     except Exception as e:
-        return {"exists": True, "open_count": None, "titles": [], "error": str(e)[:80]}
+        return {"exists": True, "open_count": None, "titles": [], "all_proposals": [], "negative_entries": [], "error": str(e)[:80]}
 
 
 def _run_history(kb: Path, limit: int = 10) -> List[Dict[str, Any]]:
@@ -163,6 +190,28 @@ def _index_entry_lengths(kb: Path) -> Dict[str, Any]:
             longest = max(longest, n)
             over += n > 200
     return {"exists": True, "entries": total, "over_200_bytes": over, "longest_bytes": longest, "bytes": idx.stat().st_size}
+
+
+_GRAPH_HEALTH_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+
+
+def _graph_health(root: Path, *, use_cache: bool = False) -> Dict[str, Any]:
+    key = str(root.resolve()) if root.exists() else str(root)
+    now_m = time.monotonic()
+    if use_cache and key in _GRAPH_HEALTH_CACHE and (now_m - _GRAPH_HEALTH_CACHE[key][0]) < 30.0:
+        return _GRAPH_HEALTH_CACHE[key][1]
+    empty = {
+        "stale_syntheses_count": 0, "stale_verifications_count": 0,
+        "stale_after_count": 0, "unlinked_mentions_count": 0,
+        "stale_syntheses": [], "stale_verifications": [], "stale_after_hits": [], "unlinked_mentions": [],
+    }
+    try:
+        from validate import graph_health_summary
+        res = graph_health_summary(root, include_mentions=True, drift_days=7)
+    except Exception:
+        res = empty
+    _GRAPH_HEALTH_CACHE[key] = (now_m, res)
+    return res
 
 
 def _parse_launchd_output(out: str) -> Dict[str, Any]:
@@ -417,6 +466,7 @@ def collect(kb_dir: Optional[Path] = None, *, _cache_launchd: bool = False) -> D
         "kb": {
             "notes_total": notes_total, "projects": projects, "index": _index_entry_lengths(kb),
             "sessions_tracked": len(state.get("sessions", {})) if isinstance(state, dict) else None,
+            "graph_health": _graph_health(kb, use_cache=_cache_launchd),
         },
         "sim": _sim_open(kb),
         "compiler": _compiler_summary(kb, cfg, last, all_runs),
@@ -468,7 +518,7 @@ table{width:100%;border-collapse:separate;border-spacing:0;background:var(--pane
 </header>
 <main>
   <div class="section on" id="s-overview"><div class="kpis" id="kpis"></div><h2>最近一次运行 <span class="r" id="runAge"></span></h2><div class="card run"><div class="bd" id="lastRun"></div></div><h2>知识库 <span class="r" id="kbTotal"></span></h2><div class="grid3" id="projects"></div></div>
-  <div class="section" id="s-kb"><div class="kpis" id="kbCards"></div><h2>项目</h2><div class="grid3" id="kbProjects"></div></div>
+  <div class="section" id="s-kb"><div class="kpis" id="kbCards"></div><h2>图谱质检健康度 <span class="r" id="kbLintSub"></span></h2><div class="card"><div class="bd" id="kbLintCard"></div><div class="ft"><span>深度扫描 <kbd>validate.py --audit --mode deep --mentions</kbd></span><span>严格漂移门禁 <kbd>--strict-drift</kbd></span></div></div><h2>项目</h2><div class="grid3" id="kbProjects"></div></div>
   <div class="section" id="s-runs">
     <h2 style="margin-top:0">运行历史 <span class="r">来自 history/index.json,违规自动回滚</span><span class="seg" style="margin-left:12px"><span class="on" data-v="table">表格</span><span data-v="cards">卡片</span></span></h2>
     <div id="runsTable"><table><thead><tr><th>run_id</th><th>状态</th><th class="num">+增</th><th class="num">~改</th><th class="num">−删</th><th class="num">违规</th><th class="num">打捞</th></tr></thead><tbody id="runs"></tbody></table></div>
@@ -484,7 +534,10 @@ table{width:100%;border-collapse:separate;border-spacing:0;background:var(--pane
   </div>
   <div class="section" id="s-sim">
     <div class="card"><div class="hd"><div class="t">SIM 提案账本</div><div class="sub">meta/sim-proposals.md</div><div class="r" id="simR"></div></div><div class="bd" id="simCard"></div>
-      <div class="ft"><span>status 为 accepted/proposed 且 actual_outcome 为空或"待…回填"的算待闭环</span><span>always_on 每轮提醒</span><span>brain_brief 同口径</span></div></div>
+      <div class="ft"><span>CLI 审批 <kbd>dream_gate.sh sim decide &lt;ID&gt; --status rejected --lesson "..."</kbd></span><span>非对称回滚：否决/回滚教训永久保留</span></div></div>
+    <h2>负知识账本（不可回滚） <span class="r" id="simNegR"></span></h2>
+    <div class="card"><div class="bd" id="simNegCard"></div>
+      <div class="ft"><span>自动注入 Extractor/Analyzer Prompt</span><span>编译器拦截同根因重复提案 (duplicate_negative_sim)</span></div></div>
   </div>
   <div class="section" id="s-config">
     <div class="card" style="max-width:680px"><div class="hd"><div class="t">蒸馏配置</div><div class="sub">写回 always-on.env,自动备份 5 份</div></div>
@@ -560,6 +613,15 @@ $('kbCards').innerHTML = [
   kpiCard('索引纪律', I.exists?(I.over_200_bytes?`<span style="color:var(--red)">${Number(I.over_200_bytes)}</span>`:'<span style="color:var(--green)">全合规</span>'):'—', '≤200 字节/条', false),
   kpiCard('追踪会话', K.sessions_tracked==null?'—':Number(K.sessions_tracked), 'runtime.db 游标'),
 ].join('');
+const GH = K.graph_health || {stale_syntheses_count:0,stale_verifications_count:0,stale_after_count:0,unlinked_mentions_count:0,stale_syntheses:[],stale_verifications:[],stale_after_hits:[],unlinked_mentions:[]};
+const ghIssues = (Number(GH.stale_syntheses_count)||0) + (Number(GH.stale_verifications_count)||0) + (Number(GH.stale_after_count)||0);
+$('kbLintSub').textContent = `漂移 ${Number(GH.stale_syntheses_count)||0} · 核验过期 ${Number(GH.stale_verifications_count)||0} · stale_after ${Number(GH.stale_after_count)||0} · 未链接提及 ${Number(GH.unlinked_mentions_count)||0}`;
+const ghRows = [];
+(GH.stale_syntheses||[]).slice(0,4).forEach(x => ghRows.push(`<div class="note"><b style="color:var(--yellow)">[漂移]</b><span>${escHtml(x.rel)} (${escHtml(x.note_date)}) ← ${escHtml(x.dep_rel)} (${escHtml(x.dep_date)})</span></div>`));
+(GH.stale_verifications||[]).slice(0,3).forEach(x => ghRows.push(`<div class="note"><b style="color:var(--yellow)">[核验过期]</b><span>${escHtml(x.rel)} (verified_at=${escHtml(x.verified_at)} &lt; ${escHtml(x.reference_date)})</span></div>`));
+(GH.stale_after_hits||[]).slice(0,3).forEach(x => ghRows.push(`<div class="note"><b style="color:var(--red)">[过期]</b><span>${escHtml(x.rel)} (${escHtml(x.stale_after)}: ${escHtml(x.reason)})</span></div>`));
+(GH.unlinked_mentions||[]).slice(0,4).forEach(x => ghRows.push(`<div class="note"><b style="color:var(--blue)">[未链提及]</b><span>${escHtml(x.rel)}:${Number(x.line)||0} "${escHtml(x.term)}" → [[${escHtml(x.target_slug)}]]</span></div>`));
+$('kbLintCard').innerHTML = ghRows.length ? ghRows.join('') : `<div class="empty">${ghIssues===0 ? '图谱无漂移、无过期核验、无待补链接提及' : '无明细'}</div>`;
 renderProjects('kbProjects', false);
 const FAIL_RUN_ST = new Set(['analyzer_failed','organizer_failed','validation_failed','governance_failed','model_unavailable','error_no_runner']);
 const runStatus = r => r.undone ? '<span class="pill red">已回滚</span>' : (FAIL_RUN_ST.has(r.status) ? `<span class="pill red">${escHtml(r.status)}</span>` : (r.status==='partial_success' ? '<span class="pill yellow">部分成功</span>' : '<span class="pill green">生效</span>'));
@@ -672,13 +734,52 @@ function renderCompiler() {
   });
 }
 renderCompiler();
-const so = Number(D.sim.open_count)||0;
-$('simBadge').textContent = so; $('simBadge').className = 'badge'+(so?'':' zero');
-$('simR').innerHTML = `<span class="pill ${so?'yellow':'green'}">${so?so+' 条待闭环':'全部已闭环'}</span>`;
-$('simCard').innerHTML = D.sim.exists ? (so ? `<div class="rowlist">${D.sim.titles.map(t=>{
-  const s = String(t), i = s.indexOf(': '), head = i>=0 ? s.slice(0,i) : s, rest = i>=0 ? s.slice(i+2) : '';
-  return `<div class="card rowitem"><div class="ic">◈</div><div><div class="t">${escHtml(head)}</div><div class="s">${escHtml(rest)}</div></div><div class="r"><span class="pill yellow">待回填</span></div></div>`;
-}).join('')}</div>` : '<div class="empty">所有提案都已回填 actual_outcome</div>') : '<div class="empty">meta/sim-proposals.md 不存在</div>';
+let SIM = D.sim || {exists:false, open_count:0, titles:[], all_proposals:[], negative_entries:[]};
+const simTone = st => ({verified:'green',accepted:'blue',proposed:'yellow',pending_review:'yellow',rejected:'red',rolled_back:'red'}[st]||'');
+function renderSim() {
+  const so = Number(SIM.open_count)||0;
+  const negs = SIM.negative_entries || [];
+  const props = SIM.all_proposals || [];
+  $('simBadge').textContent = so; $('simBadge').className = 'badge'+(so?'':' zero');
+  $('simR').innerHTML = `<span class="pill ${so?'yellow':'green'}">${so?so+' 条待闭环':'全部已闭环'}</span>`;
+  $('simNegR').textContent = `${negs.length} 条永久记录`;
+  if (!SIM.exists) {
+    $('simCard').innerHTML = '<div class="empty">meta/sim-proposals.md 不存在</div>';
+    $('simNegCard').innerHTML = '<div class="empty">暂无负知识记录</div>';
+    return;
+  }
+  const rows = props.length ? props : (SIM.titles||[]).map(t => {
+    const s = String(t), i = s.indexOf(': ');
+    return {id: i>=0?s.slice(0,i):s, title: i>=0?s.slice(i+2):'', status:'accepted', actual_outcome:''};
+  });
+  $('simCard').innerHTML = rows.length ? `<div class="rowlist">${rows.map(p => {
+    const sid = String(p.id||'');
+    const st = String(p.status||'pending_review');
+    const canDecide = !['rejected','rolled_back','verified'].includes(st);
+    const btns = canDecide ? `<button class="btn sm" data-sact="verified" data-sid="${escHtml(sid)}">标记验证</button><button class="btn sm danger" data-sact="rejected" data-sid="${escHtml(sid)}">否决</button><button class="btn sm danger" data-sact="rolled_back" data-sid="${escHtml(sid)}">回滚</button>` : '';
+    return `<div class="card rowitem"><div class="ic">◈</div><div><div class="t">${escHtml(sid)} <span style="font-weight:400;color:var(--fg-2)">${escHtml(p.title||'')}</span></div><div class="s">${p.target_harness?'target: '+escHtml(p.target_harness)+' · ':''}${escHtml(p.actual_outcome||'(待回填 actual_outcome)')}</div></div><div class="r"><span class="pill ${simTone(st)}">${escHtml(st)}</span>${btns}</div></div>`;
+  }).join('')}</div>` : '<div class="empty">暂无 SIM 提案</div>';
+  $('simNegCard').innerHTML = negs.length ? `<div class="rowlist">${negs.map(n => `<div class="card rowitem"><div class="ic" style="color:var(--red)">✕</div><div><div class="t">${escHtml(n.id)} <span class="pill red">${escHtml(n.status)}</span> <span style="color:var(--muted);font-weight:400;font-size:11px">${escHtml(n.date)} · ${escHtml(n.target_harness||'-')}</span></div><div class="s">${escHtml(n.reason)}</div></div><div class="r"><span class="pill">不可回滚</span></div></div>`).join('')}</div>` : '<div class="empty">当前没有已否决或已回滚的负知识记录</div>';
+  $('simCard').querySelectorAll('[data-sact]').forEach(btn => btn.onclick = async () => {
+    const act = btn.dataset.sact, sid = btn.dataset.sid;
+    let lesson = '', outcome = '';
+    if (act === 'rejected' || act === 'rolled_back') {
+      lesson = (window.prompt(`请输入 ${sid} 的负知识教训（永久写入账本，防止后续重复提出）：`) || '').trim();
+      if (!lesson) return;
+      outcome = `[${act}] ${lesson}`;
+    } else {
+      outcome = (window.prompt(`请输入 ${sid} 的实测结果 (actual_outcome)：`, '已实测验证有效') || '').trim();
+      if (!outcome) return;
+    }
+    btn.disabled = true;
+    try {
+      const r = await (await fetch('/api/sim/decide', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({id:sid, status:act, outcome, lesson})})).json();
+      if (r.error) { toast('失败: '+r.error); return; }
+      SIM = r.sim || SIM; renderSim(); toast(`已更新 ${sid} -> ${act}`);
+    } finally { btn.disabled = false; }
+  });
+}
+renderSim();
 
 const C0 = D.config || {}, rOpts = (def) => `<option value="${def?'auto':''}">${def?'auto（claude &gt; codex &gt; kimi）':'（同默认）'}</option><option value="claude">claude</option><option value="codex">codex</option><option value="kimi">kimi</option><option value="http">http（沙箱工具循环）</option>`;
 const selRow = (k, lbl, def, tip='') => `<div class="field"><label title="${escHtml(tip||k)}">${lbl}</label><div class="field-col"><select id="f_${k}">${rOpts(def)}</select></div></div>`;
@@ -849,7 +950,7 @@ def _serve(kb: Optional[Path], port: int, open_browser: bool) -> int:
             if not self._host_allowed():
                 return self._json(403, {"error": "forbidden host"})
             route = self.path.split("?", 1)[0]
-            if route not in ("/api/config", "/api/quarantine/replay", "/api/quarantine/dismiss"):
+            if route not in ("/api/config", "/api/quarantine/replay", "/api/quarantine/dismiss", "/api/sim/decide"):
                 return self._send(404, b"not found", "text/plain")
             err = self._post_guard_error()
             if err:
@@ -870,6 +971,21 @@ def _serve(kb: Optional[Path], port: int, open_browser: bool) -> int:
                 res = write_config(kb_path, payload)
                 res["config"] = _distill_config(kb_path)
                 return self._json(200, res)
+            if route == "/api/sim/decide":
+                import dream_sim
+                try:
+                    sres = dream_sim.decide_sim_proposal(
+                        kb_path,
+                        str(payload.get("id") or ""),
+                        status=str(payload.get("status") or ""),
+                        outcome=str(payload.get("outcome") or ""),
+                        lesson=str(payload.get("lesson") or ""),
+                    )
+                except (FileNotFoundError, KeyError) as exc:
+                    return self._json(404, {"error": str(exc)})
+                except (ValueError, RuntimeError, OSError) as exc:
+                    return self._json(400, {"error": str(exc)})
+                return self._json(200, {"ok": True, "result": sres, "sim": _sim_open(kb_path)})
             import dream_compiler
             try:
                 idx_raw = payload.get("index")

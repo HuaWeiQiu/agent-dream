@@ -530,6 +530,32 @@ class ShellScriptsSecurityAndEdgeCaseTestCase(unittest.TestCase):
             self.assertEqual(read_cmd, f'python3 "{brain_py}" --kb-dir "{custom_kb}" hook-read')
             self.assertEqual(stat.S_IMODE((custom_kb / ".dream" / "always-on.env").stat().st_mode), 0o600)
 
+    def test_sim_decide_endpoint_and_negative_ledger_in_collect(self) -> None:
+        import dream_sim
+
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = Path(tmp) / "kb"
+            (kb / "meta").mkdir(parents=True, exist_ok=True)
+            (kb / "meta" / "sim-proposals.md").write_text(
+                "---\nname: sim-proposals\ndescription: ledger\n---\n\n"
+                "### SIM-2026-12-04-09: Test Negative Rollback\n"
+                "- **status**: `accepted` (2026-12-04)\n"
+                "- **target_harness**: `rules/test.md`\n"
+                "- **actual_outcome**: (待回填)\n",
+                encoding="utf-8",
+            )
+            snap0 = dd.collect(kb)
+            self.assertEqual(snap0["sim"]["open_count"], 1)
+            self.assertEqual(len(snap0["sim"]["negative_entries"]), 0)
+
+            dream_sim.decide_sim_proposal(
+                kb, "SIM-2026-12-04-09", status="rejected", lesson="误报率过高不采纳"
+            )
+            snap1 = dd.collect(kb)
+            self.assertEqual(snap1["sim"]["open_count"], 0)
+            self.assertEqual(len(snap1["sim"]["negative_entries"]), 1)
+            self.assertIn("误报率过高", snap1["sim"]["negative_entries"][0]["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -33,7 +33,7 @@ from dream_yaml import (  # noqa: E402
     parse_frontmatter, split_frontmatter, value_items,
 )
 
-INDEX_NAME, SCHEMA_VERSION, SQL_CHUNK = "_index.md", "3", 400
+INDEX_NAME, SCHEMA_VERSION, TOKENIZER_VERSION, SQL_CHUNK = "_index.md", "3", "2", 400
 _FTS5_CANDIDATE_LIMIT, _FTS5_MATCH_CHUNK, _BRIDGE_DF_CAP = 128, 64, 24
 _EMPTY_SET: Set[str] = set()
 _FTS5_CAP: Optional[Tuple[bool, bool]] = None
@@ -69,9 +69,12 @@ TYPE_PRIORS: Dict[str, float] = {"military-rule": 1.15, "decision": 1.06, "pitfa
 TYPE_HALF_LIFE_DAYS: Dict[str, float] = {"military-rule": 730.0, "decision": 540.0, "pitfall": 365.0, "baseline": 240.0, "case-history": 180.0, "open-question": 120.0}
 CONFIDENCE_FACTORS: Dict[str, float] = {"high": 1.05, "medium": 1.00, "low": 0.78}
 
-ASCII_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9._/\-]{1,48}|[0-9]{2,6}")
-SPLIT_SUBWORD_RE = re.compile(r"[._/\-]+")
-CAMEL_SUBWORD_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z][a-z]|\d|\b)|[0-9]{2,}")
+ASCII_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9._/\-:]{1,79}|[0-9]{2,6}")
+SPLIT_SUBWORD_RE = re.compile(r"[._/\-:]+")
+CAMEL_SUBWORD_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|\d|\b)|[A-Z]?[a-z]+|\d+")
+_BOOL_OPERATORS = frozenset({"AND", "OR", "NOT"})
+_CLOSE_UNTRUSTED_RE = re.compile(r"</\s*untrusted-snippet\s*>", re.IGNORECASE)
+_ATTR_ESCAPE = str.maketrans({"&": "&amp;", '"': "&quot;", "<": "&lt;", ">": "&gt;"})
 CJK_RUN_RE, CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]{2,}"), re.compile(r"[\u4e00-\u9fff]")
 HEADING_RE = re.compile(r"^#{1,4}\s+(.+)$", re.MULTILINE)
 MOVED_TO_RE = re.compile(r"MOVED\s+TO\s+\[\[([^\]]+)\]\]", re.IGNORECASE)
@@ -177,21 +180,82 @@ def _bridge_terms_for_node(tt: Dict[str, int], td: Dict[str, int], tb: Dict[str,
     )
 
 
-# --- Tokenizer, Paths & State ---
+# --- Tokenizer, Trust & Untrusted-Snippet Fencing ---
+def derive_note_trust(
+    note_type: str,
+    confidence: str = "medium",
+    status: str = "",
+    superseded_by: str = "",
+    verified_at: str = "",
+    valid_from: str = "",
+    updated_at: str = "",
+) -> str:
+    nt = (note_type or "").strip().lower()
+    st = (status or "").strip().lower()
+    conf = (confidence or "medium").strip().lower()
+    is_sup = st in ("superseded", "archived") or bool((superseded_by or "").strip())
+    if nt == "military-rule" and not is_sup:
+        return "binding-rule"
+    if is_sup:
+        return "superseded-reference"
+    if conf == "low":
+        return "low-confidence"
+    va = (verified_at or "").strip()[:10]
+    ref = max((valid_from or "").strip()[:10], (updated_at or "").strip()[:10])
+    if va and ISO_DATE_RE.fullmatch(va) and (not ref or va >= ref):
+        return "verified-note"
+    return "historical-reference"
+
+
+def wrap_untrusted_snippet(text: str, source: str, trust: str = "historical-reference", *, inline: bool = False) -> str:
+    """Wrap recalled or read non-binding note content in an escape-safe <untrusted-snippet> fence."""
+    safe_body = _CLOSE_UNTRUSTED_RE.sub(r"<\/untrusted-snippet>", text or "")
+    src_attr = (source or "").translate(_ATTR_ESCAPE)
+    trust_attr = (trust or "historical-reference").translate(_ATTR_ESCAPE)
+    if inline:
+        return f'<untrusted-snippet source="{src_attr}" trust="{trust_attr}">{safe_body}</untrusted-snippet>'
+    return f'<untrusted-snippet source="{src_attr}" trust="{trust_attr}">\n{safe_body}\n</untrusted-snippet>'
+
+
+def _emit_identifier_tokens(raw: str, out: List[str]) -> None:
+    """Identifier-aware 2-stage tokenizer (delimiters + CamelCase/ACRONYM/alnum) without TF duplication."""
+    if raw in _BOOL_OPERATORS:
+        return
+    emitted: List[str] = []
+    seen: Set[str] = set()
+
+    def _add(tok: str) -> None:
+        tl = tok.lower()
+        if len(tl) >= 2 and tl not in ASCII_STOPWORDS and tl not in seen:
+            seen.add(tl)
+            emitted.append(tl)
+
+    _add(raw)
+    segs = [s for s in SPLIT_SUBWORD_RE.split(raw) if s]
+    for seg in segs:
+        if len(segs) > 1:
+            _add(seg)
+        parts = CAMEL_SUBWORD_RE.findall(seg)
+        if len(parts) > 1:
+            for idx, p in enumerate(parts):
+                _add(p)
+                # Preserve compact alnum version/protocol tokens such as v2, s3, h2, fts5, k8s
+                if idx + 1 < len(parts) and p.isalpha() and parts[idx + 1].isdigit():
+                    _add(p + parts[idx + 1])
+                    if idx + 2 < len(parts) and len(p) == 1 and len(parts[idx + 2]) == 1 and parts[idx + 2].isalpha():
+                        _add(p + parts[idx + 1] + parts[idx + 2])
+    out.extend(emitted)
+
+
 def tokenize(text: str) -> List[str]:
     if not text:
         return []
     tokens: List[str] = []
     for m in ASCII_TOKEN_RE.finditer(text):
-        raw = m.group(0).strip("._/-")
+        raw = m.group(0).strip("._/-:")
         if not raw:
             continue
-        low = raw.lower()
-        if len(low) >= 2 and low not in ASCII_STOPWORDS:
-            tokens.append(low)
-        for subs in (SPLIT_SUBWORD_RE.split(raw), CAMEL_SUBWORD_RE.findall(raw)):
-            if len(subs) > 1:
-                tokens.extend(pl for p in subs for pl in (p.lower(),) if len(pl) >= 2 and pl not in ASCII_STOPWORDS and pl != low)
+        _emit_identifier_tokens(raw, tokens)
     for m in CJK_RUN_RE.finditer(text):
         run = m.group(0)
         if len(run) <= 3:
@@ -641,7 +705,7 @@ def _row_to_node(r: tuple) -> dict:
 def _read_schema_meta(conn: sqlite3.Connection) -> Optional[Dict[str, str]]:
     try: meta = dict(conn.execute("SELECT k, v FROM meta").fetchall())
     except sqlite3.Error: return None
-    return meta if meta.get("schema_version") == SCHEMA_VERSION else None
+    return meta if (meta.get("schema_version") == SCHEMA_VERSION and meta.get("tokenizer_version") == TOKENIZER_VERSION) else None
 
 
 def _node_db_tuple(nid: int, s: str, n: dict, ex: dict, df_map: Optional[Dict[str, int]] = None) -> tuple:
@@ -658,6 +722,7 @@ def _meta_rows(graph: dict, activity_sha: str) -> List[Tuple[str, str]]:
     bm25 = graph["bm25"]
     return [
         ("version", str(graph.get("version", 1))), ("schema_version", SCHEMA_VERSION),
+        ("tokenizer_version", TOKENIZER_VERSION),
         ("built_at", str(graph.get("built_at", ""))), ("build_ms", str(graph.get("build_ms", 0.0))), ("activity_sha256", activity_sha),
         ("stats", json.dumps(graph.get("stats", {}), ensure_ascii=False, separators=(",", ":"))),
         ("bm25_meta", json.dumps({k: bm25.get(k, 0) for k in ("n_docs", "avg_title", "avg_desc", "avg_body")}, separators=(",", ":"))),
@@ -1165,9 +1230,16 @@ def _spread_and_score(top_seeds: List[Tuple[str, float]], nodes: Dict[str, dict]
             if src not in seen_v:
                 seen_v.add(src); via.append({"from": src, "kind": kind, "hop": hop, "delta": round(delta, 3)})
                 if len(via) >= 3: break
+        trust = derive_note_trust(
+            nd.get("type") or "",
+            nd.get("confidence") or "medium",
+            superseded_by=("superseded" if slug in superseded_set else ""),
+            valid_from=nd.get("valid_from") or "",
+        )
         scored.append({
             "slug": slug, "rel": nd["rel"], "tree_branch": nd["tree_branch"], "type": nd.get("type") or "note",
             "confidence": nd.get("confidence") or "medium", "valid_from": nd.get("valid_from") or "", "description": nd.get("description") or "",
+            "trust": trust,
             "score": round(combined * tm * cm * rm * hm, 3), "seed_score": round(sv, 3), "semantic_score": round(sem_scores.get(slug, 0.0), 3),
             "spread_score": round(spv, 3), "matched_terms": matched_terms.get(slug, [])[:8], "via": via, "inhibited": inhibited,
             "multipliers": {"type": round(tm, 2), "confidence": round(cm, 2), "recency": round(rm, 2), "hebbian": round(hm, 2)},

@@ -91,7 +91,9 @@
 ## 5. SIM 规则与 Skill 自进化提案（Meta-Dream，可选且只提案不自动改）
 借鉴 Google DeepMind《Self-Improvement Memory (SIM)》思路：如果这份 transcript 中出现**高信号 Harness 问题**——例如用户明确纠正了 Agent 的习惯、某条全局规则或 Skill 漏触发/失效、或某类操作反复空转浪费大量 turn——则向 `{mem_dir}/meta/sim-proposals.md` 追加一条待审提案（不存在时创建，仍须带合规 frontmatter 与真实 `source_document` / `source_quote`）：
 - **硬红线：严禁自动修改** `~/.claude/CLAUDE.md`、`~/.gemini/GEMINI.md`、`~/.codex/AGENTS.md`、`~/.agents/skills/` 或任何业务代码，只写提案等人工审批。
-- **宁缺毋滥**：普通业务开发会话若无明确 Harness/规则问题，**不要硬凑提案**。
+- **宁缺毋滥**：普通业务开发会话若无明确 Harness/规则问题，**不要硬凑提案**。严禁重复提出已被负知识账本否决或回滚的同根因建议（除非本次会话有明确新反证）。
+
+{sim_negative_knowledge}
 - 每条提案固定结构：
   ```markdown
   ### SIM-YYYY-MM-DD-NN: <简短问题模式>

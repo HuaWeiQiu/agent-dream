@@ -17,9 +17,10 @@
 6. **目录规范与引用完整**：
    - 具体项目归 `projects/<项目名>/<slug>.md`（参考 transcript 头部 `PROJECT_HINT` / `TARGET_DIR`）
    - 跨项目通用经验归 `lessons/<slug>.md`
-   - 高信号 Harness/Skill 自进化提案（宁缺毋滥）用 `propose_sim`，固定写入 `meta/sim-proposals.md`
+   - 高信号 Harness/Skill 自进化提案（宁缺毋滥）用 `propose_sim`，固定写入 `meta/sim-proposals.md`；**禁止重复提出与下方负知识账本同根因的已否决/已回滚建议**（除非 transcript 给出推翻旧失败原因的新证据）
    - `links` 与 `superseded_by` 只能引用已存在或同批次新建的合法 `[[slug]]`，禁止断链。
 
+{sim_negative_knowledge}
 ## 工作步骤
 
 1. 完整阅读 `{transcript_path}`（大文件分页读完）。

@@ -855,6 +855,65 @@ metadata:
         self.assertIn("projects/bad-note.md", rep.fail_files())
         self.assertNotIn("projects/good-note.md", rep.fail_files())
 
+    def test_mentions_stale_syntheses_and_okf_trust_checks(self) -> None:
+        import json
+
+        (self.root / ".dream" / "transcripts" / "2026-12-01-demo.txt").write_text(
+            "engine.group-wire 包的是 send_batch\n", encoding="utf-8"
+        )
+        # Dependency note updated recently (2026-12-01)
+        self.write_note(
+            "alpha-gateway",
+            "---\nname: alpha-gateway\ndescription: Gateway config\nmetadata:\n"
+            "  type: pitfall\n  aliases: AlphaProxy\n  source_document: 2026-12-01-demo.txt\n"
+            '  source_quote: "engine.group-wire 包的是 send_batch"\n'
+            "  valid_from: 2026-12-01\n  confidence: high\n---\nGateway body.\n",
+        )
+        # Synthesis decision note older than dependency by >7 days + unlinked mention + stale verified_at + bad stale_after
+        self.write_note(
+            "arch-overview",
+            "---\nname: arch-overview\ndescription: Overview\nmetadata:\n"
+            "  type: decision\n  source_document: 2026-12-01-demo.txt\n"
+            '  source_quote: "engine.group-wire 包的是 send_batch"\n'
+            "  valid_from: 2026-11-10\n  verified_at: 2026-11-01\n  stale_after: next-month\n"
+            "  confidence: high\n---\n"
+            "依赖 [[alpha-gateway]] 的整体设计。\n"
+            "另外正文里提到了 beta-router 但没加链接。\n"
+            "```\n# 代码块里的 beta-router 不应被报\n```\n"
+            "行内代码 `beta-router` 也不应被报。\n",
+        )
+        self.write_note(
+            "beta-router",
+            "---\nname: beta-router\ndescription: Router\nmetadata:\n"
+            "  type: baseline\n  source_document: 2026-12-01-demo.txt\n"
+            '  source_quote: "engine.group-wire 包的是 send_batch"\n'
+            "  valid_from: 2026-12-01\n  confidence: high\n---\nRouter mentions AlphaProxy in prose.\n",
+        )
+        (self.root / "_index.md").write_text(
+            "# Index\n- [[alpha-gateway]] — gw\n- [[arch-overview]] — arch\n- [[beta-router]] — router\n",
+            encoding="utf-8",
+        )
+        # Default --check (without --strict-drift) passes, drift is advisory
+        rc, out = self.run_cli("--check", "--mode", "deep", "--mentions", "--json")
+        self.assertEqual(rc, 0, out)
+        data = json.loads(out)
+        self.assertEqual(data["counts"]["stale_syntheses"], 1)
+        self.assertEqual(data["stale_syntheses"][0]["rel"], "projects/arch-overview.md")
+        self.assertEqual(data["stale_syntheses"][0]["dep_rel"], "projects/alpha-gateway.md")
+        self.assertEqual(data["counts"]["stale_verifications"], 1)
+        self.assertEqual(data["counts"]["stale_after_hits"], 1)
+        self.assertEqual(data["stale_after_hits"][0]["reason"], "invalid-date-fail-closed")
+        # Mentions found in prose (arch-overview -> beta-router, beta-router -> alpha-gateway via alias), ignoring code blocks/inline code
+        mention_pairs = {(m["rel"], m["target_slug"]) for m in data["unlinked_mentions"]}
+        self.assertIn(("projects/arch-overview.md", "beta-router"), mention_pairs)
+        self.assertIn(("projects/beta-router.md", "alpha-gateway"), mention_pairs)
+        self.assertEqual(len([m for m in data["unlinked_mentions"] if m["rel"] == "projects/arch-overview.md"]), 1)
+
+        # With --strict-drift, stale synthesis fails the check
+        rc_strict, out_strict = self.run_cli("--check", "--mode", "deep", "--strict-drift")
+        self.assertEqual(rc_strict, 1, out_strict)
+        self.assertIn("综合笔记漂移", out_strict)
+
 
 if __name__ == "__main__":
     unittest.main()
