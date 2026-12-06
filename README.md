@@ -90,7 +90,6 @@ prompts/
   analyzer.zh.md           分析员（legacy 模式）：一份 transcript → 项目笔记 + 可选 SIM 规则/Skill 改进提案
   extractor_ir.zh.md       只读抽取器（compiler 模式）：零磁盘写权限，仅输出结构化 PatchBatch v1 JSON 交 dream_compiler.py 编译
   organizer.zh.md          收尾员（legacy 模式）：去重 / 合并 / 归位目录 / 维护 SIM 账本与 _index.md
-  orchestration.zh.md      多角色编排规范（auto-review 三铁律 + 预算闸门）
 ```
 
 ## 类人脑记忆图谱与跨 Agent MCP（三项核心升级）

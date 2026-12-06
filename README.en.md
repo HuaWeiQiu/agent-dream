@@ -90,7 +90,6 @@ prompts/
   analyzer.zh.md               Analyzer prompt (legacy mode): one transcript -> project notes + optional SIM proposals
   extractor_ir.zh.md           Read-only Extractor prompt (compiler mode): zero write tools, emits structured PatchBatch v1 JSON for dream_compiler.py
   organizer.zh.md              Organizer prompt (legacy mode): deduplicate / merge / enforce layout / maintain SIM ledger & _index.md
-  orchestration.zh.md          Multi-role orchestration specification (auto-review rules + budget gate)
 ```
 
 ## Brain-Like Associative Recall & Cross-Agent MCP
