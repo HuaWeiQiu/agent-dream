@@ -52,7 +52,7 @@ if [ ! -f "$KB_DIR/.dream/always-on.env" ]; then
 : "${MIN_NEW_TOKENS:=1500}"
 : "${MAX_SESSIONS:=6}"
 : "${MAX_EST_TOKENS:=100000}"
-: "${MAX_SINGLE_SESSION_TOKENS:=60000}"
+: "${MAX_SINGLE_SESSION_TOKENS:=25000}"
 : "${MAX_BYTES:=120000}"
 : "${DREAM_EMBED_PROVIDER:=off}"   # off | ollama | openai
 : "${DREAM_EMBED_MODEL:=bge-m3}"
@@ -105,25 +105,31 @@ atomic_write_text(skill_md, f"""---
 name: agent-dream-memory
 description: >
   Use before starting work whenever the user mentions a local project, past bugs, performance
-  baselines, architecture trade-offs, military rules, or asks "how did we do this before",
-  or asks to run dream distillation / review SIM proposals.
+  baselines, architecture trade-offs, military rules, or asks "how did we do this before" /
+  "what have I been working on recently" / "recent progress", or asks to run dream distillation
+  or review SIM proposals.
 ---
 
 # 全局项目记忆触发规则（agent-dream）
 
-本机所有 AI Agent 共读同一份项目经验库：`{kb_dir}`（由 `{repo_dir}` 维护）。
+本机所有 AI Agent 共读同一份项目经验库：`{kb_dir}`（由 `{repo_dir}` 维护，Always-On 每日 03:30 自动增量蒸馏，也支持手动触发）。
 
-## 何时主动查记忆
+## 何时主动查记忆（按问题类型选工具）
 
-1. 用户提到具体项目、历史报错、性能基线、架构取舍、军规红线或「之前怎么做的」时，**动手前优先调用 `agent-dream` MCP 的 `brain_recall`**（无 MCP 时回退执行 `python3 "{repo_dir}/tools/dream_brain.py" recall "<关键词/现象>" --cwd "$PWD" --explain` 或读 `{kb_dir}/_index.md`）。
-2. 命中相关 `[[slug]]` 后，优先通过 MCP `brain_read` 展开 1–3 篇笔记（`{kb_dir}/projects/<项目名>/` 或 `{kb_dir}/lessons/`），遵守军规并避开已证伪弯路。
-3. **赫布自动强化**：MCP `brain_read` 或 Claude Code `PostToolUse(Read)` 自动强化；离线回退 `dream_brain.py reinforce <slug1> <slug2>`。
-4. **不要把过期细节当现状**：实机/代码与旧笔记矛盾时以实机为准。
+1. **具体项目 / 历史报错 / 性能基线 / 架构取舍 / 军规红线 / 「之前怎么做的」**：
+   - 动手前优先调用 `agent-dream` MCP 的 `brain_recall`（无 MCP 时回退执行 `python3 "{repo_dir}/tools/dream_brain.py" recall "<关键词/现象>" --cwd "$PWD" --explain` 或读 `{kb_dir}/_index.md`）。
+   - 命中相关 `[[slug]]` 后，通过 MCP `brain_read` 展开 1–3 篇笔记（`{kb_dir}/projects/<项目名>/` 或 `{kb_dir}/lessons/`），遵守军规并避开已证伪弯路。
+2. **某项目近 7 天动态 / 开工热身**：
+   - 调用 `agent-dream` MCP 的 `brain_brief(cwd="<项目目录>")` 获取最新必读笔记、7 天变更和待闭环 SIM。
+3. **跨项目泛问「最近在忙什么 / 这两天改了什么 / 近期进展」**：
+   - 先调用 `agent-dream` MCP 的 `brain_dashboard`（查看最近蒸馏运行与新增/更新的笔记列表），再按需 `brain_read`；由于 dream 刻意过滤瞬态 commit/PR 进度，实时近 24–48h 代码改动仍须结合 `git log` / 文件系统补充。
+4. **赫布自动强化**：MCP `brain_read` 或 Claude Code `PostToolUse(Read)` 自动强化；离线回退 `dream_brain.py reinforce <slug1> <slug2>`。
+5. **不要把过期细节当现状**：实机/代码与旧笔记矛盾时以实机为准。
 
 ## 何时沉淀记忆（Dream）与审核 SIM 提案
 
-1. 用户要求跑 `dream` 时，按 `{repo_dir}/README.md` 执行导出 → 蒸馏 → `validate.py --check --mode deep --strict-layout` → `mark-done` + `dream_brain.py build --prune`。
-2. 用户审核 SIM 提案时，读取 `{kb_dir}/meta/sim-proposals.md` 列出所有 `pending_review` 条目。
+1. 本机默认由 Always-On 定时任务每日自动蒸馏；当用户要求**立即跑一次 `dream`** 时，优先执行 `{repo_dir}/tools/dream_always_on.sh --force`（或按 `{repo_dir}/README.md` 手动走导出 → 蒸馏 → `validate.py --check --mode deep --strict-layout` → `mark-done` + `dream_brain.py build --prune`）。
+2. 用户审核 SIM 提案时，读取 `{kb_dir}/meta/sim-proposals.md`（或跑 `dream_gate.sh sim list`）列出 `pending_review` / 未回填条目供人工拍板。
 """)
 print(f"[skill] installed {skill_md}")
 
@@ -141,9 +147,9 @@ def upsert_rule(p: Path) -> None:
     start, end = "<!-- agent-dream:start -->", "<!-- agent-dream:end -->"
     block = (
         f"{start}\n# 全局项目记忆触发规则（agent-dream）\n\n"
-        f"本机所有 AI Agent 共读同一份项目经验库：`{kb_dir}`（由 `{repo_dir}` 维护）。\n\n"
-        f'- **动手前查记忆**：提到项目/报错/基线/军规时优先调用 `agent-dream` MCP 的 `brain_recall` / `brain_read`（无 MCP 回退 `python3 "{repo_dir}/tools/dream_brain.py" recall "<现象>" --cwd "$PWD"` 或 `{kb_dir}/_index.md`），仅展开 1–3 篇；实机优先。\n'
-        f"- **沉淀记忆（Dream）**：按 `{repo_dir}/README.md` 执行导出 → 蒸馏 → `validate.py --check --mode deep --strict-layout` → `mark-done` + `dream_brain.py build --prune`。\n"
+        f"本机所有 AI Agent 共读同一份项目经验库：`{kb_dir}`（由 `{repo_dir}` 维护，Always-On 自动蒸馏）。\n\n"
+        f'- **动手前查记忆**：具体项目/报错/基线/军规优先调用 `agent-dream` MCP 的 `brain_recall` / `brain_read`（无 MCP 回退 `python3 "{repo_dir}/tools/dream_brain.py" recall "<现象>" --cwd "$PWD"` 或 `{kb_dir}/_index.md`）；查近期跨项目进展先用 `brain_dashboard` / `brain_brief(cwd)` 并结合 `git log`；仅展开 1–3 篇，实机优先。\n'
+        f"- **沉淀记忆（Dream）**：每日自动蒸馏，手动立即触发用 `{repo_dir}/tools/dream_always_on.sh --force`。\n"
         f"{end}\n"
     )
     existing = p.read_text(encoding="utf-8") if p.is_file() else ""

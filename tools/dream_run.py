@@ -136,7 +136,7 @@ class RunConfig:
     min_new_tokens: int = 1500
     max_sessions: str = "6"
     max_est_tokens: str = "100000"
-    max_single_session_tokens: str = "60000"
+    max_single_session_tokens: str = "25000"
     max_bytes: str = "120000"
     dream_runner: str = "auto"
     distill_mode: str = "legacy"
