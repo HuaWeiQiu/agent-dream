@@ -26,7 +26,7 @@ PRODUCTIVE_STATUSES = {"success", "partial_success"}
 IDLE_STATUSES = {"idle_interval", "idle_below_threshold", "idle_empty_export"}
 FAIL_STATUSES = {
     "error_no_runner", "model_unavailable", "analyzer_failed",
-    "organizer_failed", "validation_failed", "governance_failed",
+    "organizer_failed", "validation_failed", "governance_failed", "mark_done_failed",
 }
 _LAST_SUCCESS_KEYS = (
     "run_id", "analyzed_ok", "analyzed_fail", "validated_files",

@@ -34,12 +34,6 @@ class DreamBrainTestCase(unittest.TestCase):
         env_patcher = mock.patch.dict(
             os.environ,
             {
-                "DREAM_EMBED_PROVIDER": "off",
-                "DREAM_EMBED_MODEL": "bge-m3",
-                "DREAM_EMBED_URL": "",
-                "DREAM_EMBED_API_KEY": "",
-                "DREAM_EMBED_TIMEOUT_MS": "",
-                "DREAM_EMBED_BUILD_TIMEOUT_MS": "",
                 "AGENT_DREAM_NO_HOOK": "",
             },
             clear=False,
@@ -422,135 +416,7 @@ metadata:
     # Gap 1 — Layer B: Optional pluggable embedding + graceful fallback
     # ------------------------------------------------------------------
 
-    def test_layer_b_ollama_incremental_cache_and_semantic_ignition(self):
-        calls = []
-
-        def fake_urlopen(req, timeout=None):
-            body = json.loads(req.data.decode("utf-8"))
-            calls.append((req.full_url, body, timeout))
-            vecs = []
-            for text in body["input"]:
-                if "unifi-mesh-isolated" in text or "无线信号莫名断开" in text:
-                    vecs.append([0.95, 0.05, 0.0, 0.0])
-                elif "office-router-state" in text:
-                    vecs.append([0.10, 0.95, 0.0, 0.0])
-                else:
-                    vecs.append([0.0, 0.0, 0.95, 0.05])
-            return _FakeHTTPResponse({"embeddings": vecs})
-
-        with mock.patch.dict(
-            os.environ,
-            {
-                "DREAM_EMBED_PROVIDER": "ollama",
-                "DREAM_EMBED_MODEL": "bge-m3",
-                "DREAM_EMBED_URL": "http://127.0.0.1:11434/api/embed",
-                "DREAM_EMBED_TIMEOUT_MS": "150",
-            },
-        ), mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
-            # 1. First build embeds all 6 living nodes (stubs skipped)
-            g1 = dream_brain.build_brain_graph(self.kb, embed=True)
-            self.assertEqual(g1["stats"]["vectors_cached"], 6)
-            self.assertEqual(g1["stats"]["vectors_updated"], 6)
-            self.assertEqual(len(calls), 1)
-            # Build timeout stays >= 5.0s even though recall timeout env is 150ms
-            self.assertGreaterEqual(calls[0][2], 5.0)
-            self.assertTrue((self.kb / ".dream" / "brain_vectors.json").is_file())
-
-            # 2. Second build with unchanged notes makes ZERO HTTP calls
-            calls.clear()
-            g2 = dream_brain.build_brain_graph(self.kb, embed=True)
-            self.assertEqual(g2["stats"]["vectors_cached"], 6)
-            self.assertEqual(g2["stats"]["vectors_updated"], 0)
-            self.assertEqual(len(calls), 0)
-
-            # 3. Modify 1 note -> incremental build embeds ONLY that 1 note
-            note_p = self.kb / "projects" / "chat-app" / "office-router-state.md"
-            note_p.write_text(note_p.read_text(encoding="utf-8") + "\n补充端口说明。\n", encoding="utf-8")
-            g3 = dream_brain.build_brain_graph(self.kb, embed=True)
-            self.assertEqual(g3["stats"]["vectors_updated"], 1)
-            self.assertEqual(len(calls), 1)
-            self.assertEqual(len(calls[0][1]["input"]), 1)
-
-            # 4. Recall with ZERO BM25 keyword overlap ignites purely via semantic seed & spreads!
-            calls.clear()
-            res = dream_brain.recall_memories(
-                self.kb,
-                "无线信号莫名断开",
-                top_k=3,
-                threshold=0.25,
-                graph=g3,
-                now=self.now,
-            )
-            self.assertEqual(res["hybrid_mode"], "semantic+bm25")
-            self.assertEqual(len(calls), 1)
-            self.assertAlmostEqual(calls[0][2], 0.15, places=3)
-            slugs = [x["slug"] for x in res["activated"]]
-            self.assertEqual(slugs[0], "unifi-mesh-isolated")
-            self.assertGreater(res["activated"][0]["semantic_score"], 0.8)
-            # Spreading activation still wakes linked neighbor proxy-bottleneck-rule!
-            self.assertIn("proxy-bottleneck-rule", slugs)
-
-    def test_layer_b_openai_provider_and_fail_open_fallback(self):
-        seen_headers = []
-
-        def fake_openai(req, timeout=None):
-            seen_headers.append(dict(req.header_items()))
-            body = json.loads(req.data.decode("utf-8"))
-            data = []
-            for idx, text in enumerate(body["input"]):
-                v = [1.0, 0.0] if ("gateway-deploy-rule" in text or "容器流量配置" in text) else [0.0, 1.0]
-                data.append({"index": idx, "embedding": v})
-            return _FakeHTTPResponse({"data": list(reversed(data))})
-
-        with mock.patch.dict(
-            os.environ,
-            {
-                "DREAM_EMBED_PROVIDER": "openai",
-                "DREAM_EMBED_MODEL": "text-embedding-3-small",
-                "DREAM_EMBED_API_KEY": "test-bearer-token",
-            },
-        ), mock.patch("urllib.request.urlopen", side_effect=fake_openai):
-            g = dream_brain.build_brain_graph(self.kb, embed=True)
-            self.assertEqual(g["stats"]["vectors_cached"], 6)
-            self.assertEqual(seen_headers[0].get("Authorization"), "Bearer test-bearer-token")
-
-            res = dream_brain.recall_memories(
-                self.kb, "容器流量配置", top_k=2, threshold=0.25, graph=g, now=self.now
-            )
-            self.assertEqual(res["hybrid_mode"], "semantic+bm25")
-            self.assertEqual(res["activated"][0]["slug"], "gateway-deploy-rule")
-
-        # Strict fail-open on timeout / HTTP error during both build and recall
-        with mock.patch.dict(
-            os.environ,
-            {
-                "DREAM_EMBED_PROVIDER": "openai",
-                "DREAM_EMBED_MODEL": "text-embedding-3-small",
-                "DREAM_EMBED_TIMEOUT_MS": "50",
-            },
-        ), mock.patch("urllib.request.urlopen", side_effect=urllib.error.URLError("timed out")):
-            stderr_buf = io.StringIO()
-            with mock.patch("sys.stderr", stderr_buf):
-                # Force a note change so build tries to embed and hits URLError
-                note_p = self.kb / "projects" / "gateway" / "gateway-deploy-rule.md"
-                note_p.write_text(note_p.read_text(encoding="utf-8") + "\n更新。\n", encoding="utf-8")
-                g_fail = dream_brain.build_brain_graph(self.kb, embed=True)
-            self.assertEqual(g_fail["stats"]["living_nodes"], 6)
-            self.assertIn("warning", stderr_buf.getvalue().lower())
-
-            # Recall falls back silently to Layer A BM25!
-            res_fb = dream_brain.recall_memories(
-                self.kb,
-                "办公室 UniFi 子 AP 无线回程掉线",
-                top_k=3,
-                threshold=0.25,
-                graph=g_fail,
-                now=self.now,
-            )
-            self.assertEqual(res_fb["hybrid_mode"], "bm25")
-            self.assertEqual(res_fb["activated"][0]["slug"], "unifi-mesh-isolated")
-
-    def test_layer_b_off_by_default_makes_zero_network_calls(self):
+    def test_recall_makes_zero_network_calls(self):
         with mock.patch("urllib.request.urlopen") as m_open:
             g = dream_brain.build_brain_graph(self.kb)
             dream_brain.recall_memories(
@@ -628,7 +494,7 @@ metadata:
                 self.kb,
                 {
                     "tool_name": "Read",
-                    "tool_input": {"file_path": str(self.kb / ".dream" / "brain_graph.json")},
+                    "tool_input": {"file_path": str(self.kb / ".dream" / "brain.db")},
                     "session_id": "sess-1",
                 },
                 now=self.now,
@@ -1440,28 +1306,13 @@ Fixed zirconbridge socket reuse by tuning keepalive pool size to 64.
             "---\nname: undated-note\ndescription: Undated proxy egress note\n---\nProxy egress note without valid_from.\n",
             encoding="utf-8",
         )
-        g_mem = dream_brain.build_brain_graph(self.kb)
-        # Re-read in-memory graph directly with postings for exact parity testing
-        with mock.patch.object(dream_brain, "load_graph_from_sqlite", return_value=None):
-            mem_full = dream_brain.load_graph_from_sqlite(self.kb, include_postings=True)
-        # Build a non-sqlite graph copy manually via load_graph_from_sqlite(include_postings=True)
-        conn = dream_brain._open_ro_db(dream_brain.db_path(self.kb))
-        try:
-            mem_graph = dream_brain.load_graph_from_sqlite(self.kb, include_postings=True, conn=conn)
-        finally:
-            conn.close()
-        assert mem_graph is not None
-
+        dream_brain.build_brain_graph(self.kb)
         res_sql = dream_brain.recall_memories(self.kb, "proxy egress", top_k=1, since="2026-11-01", until="2026-11-30")
-        res_mem = dream_brain.recall_memories(self.kb, "proxy egress", top_k=1, since="2026-11-01", until="2026-11-30", graph=mem_graph)
         self.assertEqual([it["slug"] for it in res_sql["activated"]], ["gw-old-patch"])
-        self.assertEqual([it["slug"] for it in res_mem["activated"]], ["gw-old-patch"])
         self.assertEqual(res_sql["date_filter"], {"since": "2026-11-01", "until": "2026-11-30"})
         # Next clues must surface "zirconbridge" pointing to unseen gw-new-patch, while excluding query terms
         sql_clue_terms = [c["term"] for c in res_sql["next_clues"]]
-        mem_clue_terms = [c["term"] for c in res_mem["next_clues"]]
         self.assertIn("zirconbridge", sql_clue_terms)
-        self.assertIn("zirconbridge", mem_clue_terms)
         self.assertNotIn("proxy", sql_clue_terms)
         self.assertNotIn("egress", sql_clue_terms)
 
@@ -1470,7 +1321,6 @@ Fixed zirconbridge socket reuse by tuning keepalive pool size to 64.
             dream_brain.recall_memories(self.kb, "proxy egress", since="2026-13-40")
         with self.assertRaises(ValueError):
             dream_brain.recall_memories(self.kb, "proxy egress", since="2026-12-05", until="2026-12-01")
-        _ = g_mem
 
     def test_recall_evidence_scoped_neighbors_redaction_and_safety(self):
         tx_dir = self.kb / ".dream" / "transcripts"
@@ -1552,6 +1402,39 @@ Confirmed [[gw-ev-primary]] zircon_mesh behavior.
         for bad in (".dream/transcripts/2026-12-05-session-a.txt", "../outside", "~/.ssh/id_rsa", "gw-ev\x00-primary"):
             with self.assertRaises(ValueError):
                 dream_brain.recall_evidence(self.kb, bad)
+
+    def test_relative_top_gap_dynamic_pruning_and_military_rule_exemption(self):
+        import sqlite3
+
+        fake_candidates = [
+            {"slug": "top-hit", "score": 2.0, "type": "decision"},
+            {"slug": "good-second", "score": 0.60, "type": "note"},
+            {"slug": "weak-tail-note", "score": 0.35, "type": "note"},
+            {"slug": "weak-tail-rule", "score": 0.32, "type": "military-rule"},
+        ]
+        mem_conn = sqlite3.connect(":memory:")
+        try:
+            with mock.patch.object(dream_brain, "_recall_sqlite_seed_first", return_value=(fake_candidates, 10, {"q"})):
+                res_pruned = dream_brain.recall_memories(
+                    self.kb, "q", top_k=5, threshold=0.28, auto_build=False, conn=mem_conn, relative_prune=0.22
+                )
+                self.assertEqual(
+                    [x["slug"] for x in res_pruned["activated"]],
+                    ["top-hit", "good-second", "weak-tail-rule"],
+                )
+                res_unpruned = dream_brain.recall_memories(
+                    self.kb, "q", top_k=5, threshold=0.28, auto_build=False, conn=mem_conn, relative_prune=0.0
+                )
+                self.assertEqual(
+                    [x["slug"] for x in res_unpruned["activated"]],
+                    ["top-hit", "good-second", "weak-tail-note", "weak-tail-rule"],
+                )
+        finally:
+            mem_conn.close()
+
+    def test_self_distill_markers_include_extractor_ir(self):
+        self.assertIn("prompts/extractor_ir.zh.md", dream_brain._SELF_DISTILL_MARKERS)
+        self.assertIn("你是**无状态、只读**的记忆提取器", dream_brain._SELF_DISTILL_MARKERS)
 
 
 if __name__ == "__main__":

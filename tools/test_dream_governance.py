@@ -1349,6 +1349,31 @@ class DreamGovernanceTestCase(unittest.TestCase):
         self.assertEqual(rc_lu, 0, out_lu)
         self.assertEqual((self.kb / "projects" / "demo-app" / "legacy-note.md").read_text(encoding="utf-8"), legacy_orig)
 
+    def test_step_a_live_other_pid_and_salvage_insert_before_next_heading(self):
+        import os
+        from unittest import mock
+
+        self.write_rel("projects/demo-app/note-a.md", _make_note("note-a", "原始内容。" * 5))
+        gov.run_snapshot(self.kb, "live-other", owner_pid=os.getppid())
+        gov.run_snapshot(self.kb, "dead-run", owner_pid=999999)
+        with mock.patch.object(gov, "_pid_alive", side_effect=lambda p: p == os.getppid()):
+            self.assertEqual(gov.find_stale_active_runs(self.kb), ["dead-run"])
+
+        today = datetime.date.today().isoformat()
+        target_rel = "projects/demo-app/salvage-target.md"
+        self.write_rel(
+            target_rel,
+            _make_note("salvage-target", f"## 打捞恢复 ({today})\n- 已有条目。\n\n## 其他小节\n- 底部内容。\n"),
+        )
+        gov.dream_store.save_salvage(
+            self.kb,
+            {"version": 1, "entries": {"abcd1234": {"hash": "abcd1234", "state": "candidate", "rel": target_rel, "line": "- 新打捞条目。", "removed_at": "2026-12-06T00:00:00Z"}}},
+        )
+        res = gov.run_salvage_restore(self.kb, "abcd")
+        self.assertFalse(res["already_restored"])
+        txt = (self.kb / target_rel).read_text(encoding="utf-8")
+        self.assertLess(txt.index("- 新打捞条目。"), txt.index("## 其他小节"))
+
 
 if __name__ == "__main__":
     unittest.main()

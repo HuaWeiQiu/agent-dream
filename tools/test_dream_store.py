@@ -199,10 +199,11 @@ class DreamStoreTestCase(unittest.TestCase):
             self.assertIn("h1", dream_store.load_salvage(self.kb)["entries"])
             self.assertEqual(dream_store.load_history_index(self.kb)["runs"][0]["run_id"], "run-1")
 
-            # Verify dashboard collect() reads pure SQLite store strictly read-only (zero mtime changes, zero -shm/-wal created)
-            before = sorted((p, p.stat().st_mtime_ns) for p in self.kb.rglob("*") if p.is_file())
+            # Verify dashboard collect() reads pure SQLite store strictly read-only (zero mtime changes to runtime.db / legacy JSON / KB files)
+            _ignored = {"runtime.db-shm", "runtime.db-wal"}
+            before = sorted((p, p.stat().st_mtime_ns) for p in self.kb.rglob("*") if p.is_file() and p.name not in _ignored)
             snap = dream_dashboard.collect(self.kb)
-            after = sorted((p, p.stat().st_mtime_ns) for p in self.kb.rglob("*") if p.is_file())
+            after = sorted((p, p.stat().st_mtime_ns) for p in self.kb.rglob("*") if p.is_file() and p.name not in _ignored)
             self.assertEqual(before, after)
             self.assertEqual(snap["health"]["status"], "success")
             self.assertEqual(snap["queue"]["pending"], 2)

@@ -23,11 +23,12 @@ case "$CMD" in
   *) echo "未知命令: $CMD (支持: check | pending | export | mark-done [file..] | history | undo | salvage | quarantine | sim | correct)" >&2; exit 2 ;;
 esac
 
-GATE_INFO=$(python3 - "$SCRIPT_DIR" "$STATE" "$MIN_HOURS" << 'PY'
-import datetime, sys
+GATE_INFO=$(python3 - "$SCRIPT_DIR" "$KB_DIR" "$MIN_HOURS" << 'PY'
+import datetime, pathlib, sys
 sys.path.insert(0, sys.argv[1])
-from dream_io import load_json, parse_iso_dt
-st = load_json(sys.argv[2], {})
+from dream_io import parse_iso_dt
+import dream_store
+st = dream_store.load_state(pathlib.Path(sys.argv[2]), readonly=True)
 lr = parse_iso_dt(st.get("last_run") if isinstance(st, dict) else None, utc=True)
 if lr is None:
     print("NO_STATE 0")
@@ -37,7 +38,7 @@ else:
 PY
 )
 read -r GATE_STATUS hours_since <<< "$GATE_INFO"
-[ "$GATE_STATUS" = "NO_STATE" ] && { echo "SKIP no-state ($STATE)"; exit 0; }
+[ "$GATE_STATUS" = "NO_STATE" ] && { echo "SKIP no-state ($KB_DIR)"; exit 0; }
 
 case "$CMD" in
   check)

@@ -85,45 +85,34 @@ class DreamHttpChatSandboxTestCase(unittest.TestCase):
         # Escape via .. and absolute path outside kb
         self.assertIn("escapes kb_dir", dhc._tool_read_file(kb, {"path": "../outside.txt"}))
         self.assertIn("escapes kb_dir", dhc._tool_read_file(kb, {"path": str(self.outside)}))
-        self.assertIn("escapes kb_dir", dhc._tool_write_file(kb, {"path": "../pwn.md", "content": "x"}))
 
         # Escape via symlink inside kb pointing outside
         link = self.kb / "projects" / "demo" / "evil-link.md"
         link.symlink_to(self.outside)
         self.assertIn("escapes kb_dir", dhc._tool_read_file(kb, {"path": "projects/demo/evil-link.md"}))
-        self.assertIn("escapes kb_dir", dhc._tool_write_file(kb, {"path": "projects/demo/evil-link.md", "content": "x"}))
 
-        # .dream/ internal metadata forbidden for both read and write (case-insensitive for macOS APFS)
+        # .dream/ internal metadata forbidden for read/grep (case-insensitive for macOS APFS)
         self.assertIn("forbidden", dhc._tool_read_file(kb, {"path": ".dream/always-on.env"}))
-        self.assertIn("forbidden", dhc._tool_write_file(kb, {"path": ".dream/always-on.env", "content": "pwn"}))
         self.assertIn("forbidden", dhc._tool_grep(kb, {"pattern": "super-secret", "path": ".dream/always-on.env"}))
         self.assertIn("forbidden", dhc._tool_read_file(kb, {"path": ".DREAM/always-on.env"}))
-        self.assertIn("forbidden", dhc._tool_write_file(kb, {"path": ".DREAM/always-on.env", "content": "pwn"}))
         self.assertIn("forbidden", dhc._tool_grep(kb, {"pattern": "super-secret", "path": ".Dream/always-on.env"}))
 
         # Hidden directories/files outside .dream/ (e.g. .git/hooks) must also be forbidden
         (self.kb / ".git").mkdir()
         (self.kb / ".git" / "config").write_text("[core]\n", encoding="utf-8")
         self.assertIn("forbidden", dhc._tool_read_file(kb, {"path": ".git/config"}))
-        self.assertIn("forbidden", dhc._tool_write_file(kb, {"path": ".git/hooks/pre-commit", "content": "pwn"}))
 
-        # .dream/transcripts/ is read-only: read & grep allowed, edit & write forbidden (even uppercase .DREAM/TRANSCRIPTS)
+        # .dream/transcripts/ is read-only: read & grep allowed
         tr_read = dhc._tool_read_file(kb, {"path": str(self.kb / ".dream" / "transcripts" / "t1.txt")})
         self.assertIn("cache ttl is 300s", tr_read)
         tr_grep = dhc._tool_grep(kb, {"pattern": "300s", "path": ".dream/transcripts/t1.txt"})
         self.assertIn("t1.txt:2:", tr_grep)
-        self.assertIn("forbidden", dhc._tool_write_file(kb, {"path": ".dream/transcripts/t1.txt", "content": "tampered"}))
-        self.assertIn("forbidden", dhc._tool_write_file(kb, {"path": ".DREAM/TRANSCRIPTS/t1.txt", "content": "tampered"}))
-        self.assertIn(
-            "forbidden",
-            dhc._tool_edit_file(kb, {"path": ".dream/transcripts/t1.txt", "old_string": "300s", "new_string": "0s"}),
-        )
         # Global grep/glob never leaks .dream/always-on.env or .git/config
         self.assertEqual(dhc._tool_grep(kb, {"pattern": "super-secret"}), "(no matches)")
         self.assertNotIn("always-on.env", dhc._tool_glob(kb, {"pattern": "**/*"}))
         self.assertNotIn(".git/config", dhc._tool_glob(kb, {"pattern": "**/*"}))
 
-    def test_single_huge_line_truncated_and_non_utf8_edit_returns_error(self) -> None:
+    def test_single_huge_line_truncated_and_write_tools_absent(self) -> None:
         kb = self.kb.resolve()
         huge = "X" * 80000
         (self.kb / "projects" / "demo" / "huge.md").write_text(huge + "\nsecond\n", encoding="utf-8")
@@ -131,11 +120,8 @@ class DreamHttpChatSandboxTestCase(unittest.TestCase):
         self.assertLessEqual(len(rd), dhc.MAX_TOOL_OUTPUT_CHARS + 128)
         self.assertIn("line truncated", rd)
 
-        (self.kb / "projects" / "demo" / "bin.dat").write_bytes(b"\xff\xfe\x00\x80")
-        ed = dhc._tool_edit_file(
-            kb, {"path": "projects/demo/bin.dat", "old_string": "a", "new_string": "b"}
-        )
-        self.assertTrue(ed.startswith("ERROR:"), ed)
+        self.assertIn("unknown read-only tool", dhc._dispatch_tool(kb, "edit_file", {"path": "projects/demo/note-a.md"}))
+        self.assertIn("unknown read-only tool", dhc._dispatch_tool(kb, "write_file", {"path": "projects/demo/note-a.md"}))
 
     def test_malformed_gateway_responses_and_missing_tool_ids_handled_gracefully(self) -> None:
         # 1) Non-object JSON response ([])
@@ -247,21 +233,11 @@ class DreamHttpChatSandboxTestCase(unittest.TestCase):
         self.assertIn("lines 5-6 of 6", rd)
         self.assertIn("5: alpha line", rd)
 
-        ed = dhc._tool_edit_file(
-            kb,
-            {"path": "projects/demo/note-a.md", "old_string": "beta line", "new_string": "gamma line"},
-        )
-        self.assertTrue(ed.startswith("OK:"), ed)
-        self.assertIn("gamma line", (kb / "projects" / "demo" / "note-a.md").read_text(encoding="utf-8"))
-
-        wr = dhc._tool_write_file(kb, {"path": "lessons/new-tip.md", "content": "# New Tip\n"})
-        self.assertTrue(wr.startswith("OK: created"), wr)
-        self.assertEqual((kb / "lessons" / "new-tip.md").read_text(encoding="utf-8"), "# New Tip\n")
-
-    def test_agent_loop_executes_tools_recovers_bad_json_and_writes_disk(self) -> None:
+    def test_agent_loop_executes_read_tools_and_recovers_bad_json(self) -> None:
         def handler(payload: Dict[str, Any], step: int) -> Dict[str, Any]:
             if step == 1:
                 self.assertIn("tools", payload)
+                self.assertEqual([t["function"]["name"] for t in payload["tools"]], ["glob", "grep", "read_file"])
                 return {
                     "choices": [
                         {
@@ -281,7 +257,7 @@ class DreamHttpChatSandboxTestCase(unittest.TestCase):
                                         "id": "call_bad",
                                         "type": "function",
                                         "function": {
-                                            "name": "edit_file",
+                                            "name": "grep",
                                             "arguments": "{not valid json",
                                         },
                                     },
@@ -291,40 +267,13 @@ class DreamHttpChatSandboxTestCase(unittest.TestCase):
                     ]
                 }
             if step == 2:
-                # Verify tool results were sent back, including the JSON error
                 tool_msgs = [m for m in payload["messages"] if m.get("role") == "tool"]
                 self.assertEqual(len(tool_msgs), 2)
                 self.assertIn("cache ttl is 300s", tool_msgs[0]["content"])
                 self.assertIn("invalid JSON", tool_msgs[1]["content"])
-                return {
-                    "choices": [
-                        {
-                            "message": {
-                                "role": "assistant",
-                                "content": "",
-                                "tool_calls": [
-                                    {
-                                        "id": "call_2",
-                                        "type": "function",
-                                        "function": {
-                                            "name": "edit_file",
-                                            "arguments": json.dumps(
-                                                {
-                                                    "path": "projects/demo/note-a.md",
-                                                    "old_string": "beta line",
-                                                    "new_string": "cache ttl is 300s",
-                                                }
-                                            ),
-                                        },
-                                    }
-                                ],
-                            }
-                        }
-                    ]
-                }
             return {
                 "choices": [
-                    {"message": {"role": "assistant", "content": '{"summary": "updated note-a"}'}}
+                    {"message": {"role": "assistant", "content": '{"patches": []}'}}
                 ]
             }
 
@@ -333,15 +282,14 @@ class DreamHttpChatSandboxTestCase(unittest.TestCase):
                 url=srv.url,
                 key="",
                 model="test-model",
-                prompt="read transcript and update note-a",
+                prompt="read transcript cleanly",
                 kb_dir=self.kb,
                 timeout=30.0,
-                max_turns=8,
+                max_turns=4,
             )
             self.assertEqual(rc, 0, err)
-            self.assertIn("updated note-a", out)
-            self.assertEqual(len(srv.requests), 3)
-            self.assertIn("cache ttl is 300s", (self.kb / "projects" / "demo" / "note-a.md").read_text(encoding="utf-8"))
+            self.assertIn('"patches"', out)
+            self.assertEqual(len(srv.requests), 2)
 
     def test_agent_loop_fails_when_max_turns_exceeded(self) -> None:
         def handler(payload: Dict[str, Any], step: int) -> Dict[str, Any]:
@@ -396,43 +344,6 @@ class DreamHttpChatSandboxTestCase(unittest.TestCase):
                 sys.stdin = old_stdin
             self.assertEqual(rc, 0)
             self.assertEqual(buf.getvalue().strip(), "OK")
-
-    def test_write_file_optimistic_lock_sha256_and_new(self) -> None:
-        import re
-
-        kb = self.kb.resolve()
-        rd = dhc._tool_read_file(kb, {"path": "projects/demo/note-a.md"})
-        m = re.search(r"sha256=([0-9a-f]{12})", rd)
-        self.assertIsNotNone(m, rd)
-        sha = m.group(1)
-
-        # 过期的 expected_sha256 必须拒写，且不修改磁盘内容
-        orig = (kb / "projects" / "demo" / "note-a.md").read_text(encoding="utf-8")
-        conflict = dhc._tool_write_file(
-            kb,
-            {"path": "projects/demo/note-a.md", "content": "overwritten", "expected_sha256": "000000000000"},
-        )
-        self.assertIn("conflict", conflict)
-        self.assertEqual((kb / "projects" / "demo" / "note-a.md").read_text(encoding="utf-8"), orig)
-
-        # 匹配的 sha256 放行
-        ok = dhc._tool_write_file(
-            kb,
-            {"path": "projects/demo/note-a.md", "content": orig + "delta\n", "expected_sha256": sha},
-        )
-        self.assertTrue(ok.startswith("OK: overwrote"), ok)
-
-        # expected_sha256="NEW" 阻止覆写已存在文件，允许新建不存在文件
-        exists_err = dhc._tool_write_file(
-            kb,
-            {"path": "projects/demo/note-a.md", "content": "nope", "expected_sha256": "NEW"},
-        )
-        self.assertIn("conflict", exists_err)
-        created = dhc._tool_write_file(
-            kb,
-            {"path": "lessons/brand-new.md", "content": "# Brand New\n", "expected_sha256": "NEW"},
-        )
-        self.assertTrue(created.startswith("OK: created"), created)
 
     def test_read_folding_and_usage_file_tracking(self) -> None:
         long_text = ("This is a detailed log line for read folding verification.\n" * 30)
@@ -584,14 +495,12 @@ class DreamHttpChatSandboxTestCase(unittest.TestCase):
         # Benign alternation/quantifiers still allowed
         self.assertIn("note-a.md", dhc._tool_grep(kb, {"pattern": "(alpha|beta) line"}))
 
-        # File size caps (>10MB read/edit, >5MB write)
+        # File size cap (>10MB read)
         big = kb / "projects" / "demo" / "too_big.md"
         with big.open("wb") as fh:
             fh.seek(dhc.MAX_FILE_READ_BYTES + 1)
             fh.write(b"x")
         self.assertIn("too large", dhc._tool_read_file(kb, {"path": "projects/demo/too_big.md"}))
-        self.assertIn("too large", dhc._tool_edit_file(kb, {"path": "projects/demo/too_big.md", "old_string": "x", "new_string": "y"}))
-        self.assertIn("too large", dhc._tool_write_file(kb, {"path": "projects/demo/huge_w.md", "content": "a" * (dhc.MAX_FILE_WRITE_BYTES + 1)}))
 
         # Non-http/https URL scheme rejected
         rc, _out, err = dhc.run_agent_loop(
@@ -599,26 +508,6 @@ class DreamHttpChatSandboxTestCase(unittest.TestCase):
         )
         self.assertEqual(rc, 1)
         self.assertIn("unsupported URL scheme", err)
-
-    def test_h4_write_and_edit_locks_serialize_new_and_leave_no_dotfiles_in_kb(self) -> None:
-        import concurrent.futures
-
-        kb = self.kb.resolve()
-
-        def _try_create(i: int) -> str:
-            return dhc._tool_write_file(
-                kb, {"path": "projects/demo/race.md", "content": f"writer-{i}\n", "expected_sha256": "NEW"}
-            )
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-            results = list(pool.map(_try_create, range(6)))
-        ok_count = sum(1 for r in results if r.startswith("OK: created"))
-        conflict_count = sum(1 for r in results if "optimistic lock conflict" in r)
-        self.assertEqual(ok_count, 1, results)
-        self.assertEqual(conflict_count, 5, results)
-        # Advisory lock files live only under .dream/.edit-locks/, never inside projects/
-        self.assertEqual([p.name for p in (kb / "projects" / "demo").iterdir() if p.name.startswith(".")], [])
-        self.assertTrue((kb / ".dream" / ".edit-locks").is_dir())
 
     def test_read_only_mode_omits_write_tools_and_blocks_write_dispatch(self) -> None:
         seen_tools: list = []
@@ -655,7 +544,7 @@ class DreamHttpChatSandboxTestCase(unittest.TestCase):
                     ]
                 }
             tool_msgs = [m for m in payload["messages"] if m.get("role") == "tool"]
-            self.assertIn("disabled in read-only mode", tool_msgs[0]["content"])
+            self.assertIn("unknown read-only tool", tool_msgs[0]["content"])
             self.assertIn("cache ttl is 300s", tool_msgs[1]["content"])
             return {"choices": [{"message": {"role": "assistant", "content": '{"version": 1, "patches": []}'}}]}
 

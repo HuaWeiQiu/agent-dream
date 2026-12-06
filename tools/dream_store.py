@@ -131,12 +131,7 @@ def _connect_ro(kb_dir: Path) -> Optional[sqlite3.Connection]:
     p = db_path(kb_dir)
     if not p.is_file():
         return None
-    wal, uri = Path(f"{p}-wal"), sqlite_ro_uri(p)
-    try:
-        if not wal.exists() or wal.stat().st_size == 0:
-            uri += "&immutable=1"
-    except OSError:
-        pass
+    uri = sqlite_ro_uri(p)
     conn: Optional[sqlite3.Connection] = None
     try:
         conn = sqlite3.connect(uri, uri=True, timeout=2.0)
@@ -148,6 +143,18 @@ def _connect_ro(kb_dir: Path) -> Optional[sqlite3.Connection]:
                 conn.close()
             except sqlite3.Error:
                 pass
+            conn = None
+        if not Path(f"{p}-wal").exists() and not Path(f"{p}-shm").exists():
+            try:
+                conn = sqlite3.connect(f"{uri}&immutable=1", uri=True, timeout=2.0)
+                conn.execute("PRAGMA busy_timeout=2000")
+                return conn
+            except sqlite3.Error:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
         return None
 
 

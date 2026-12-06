@@ -311,8 +311,8 @@ class DreamRunHelpersTestCase(unittest.TestCase):
             (kb / "_index.md").write_text("# Index\n", encoding="utf-8")
             cfg = self._make_cfg(kb, {"DREAM_PREFLIGHT_MODELS": "0", "DREAM_NOTIFY": "0"})
             orch = dream_run.DreamOrchestrator(cfg=cfg)
-            orch.runner_analyzer = orch.runner_organizer = "claude"
-            orch.run_llm_prompt = lambda *a, **kw: (0, "ok\n")  # type: ignore[assignment]
+            orch.runner_analyzer = "claude"
+            orch.run_llm_prompt = lambda *a, **kw: (0, json.dumps({"schema_version": 1, "transcript": "t1.txt", "patches": []}))  # type: ignore[assignment]
             orch._stage_validate = lambda touched: []  # type: ignore[assignment]
             orch._run_mark_done = lambda ok, has_fail: 1  # type: ignore[assignment]
             orch._run_py_tool = lambda name, args, **kw: (0, "", "")  # type: ignore[assignment]
@@ -666,6 +666,25 @@ class DreamRunHelpersTestCase(unittest.TestCase):
             self.assertIn("DISTILL: compiler", r.stdout)
             self.assertIn("QUARANTINE: 1 item(s) across 1 run(s)", r.stdout)
             self.assertIn("dream_gate.sh quarantine list", r.stdout)
+
+    def test_kimi_plan_command_preview_empty_runner_and_sig_handler_safety(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = Path(tmp)
+            (kb / ".dream" / "transcripts").mkdir(parents=True)
+            (kb / ".dream" / "transcripts" / "t1.txt").write_text("hello\n", encoding="utf-8")
+            (kb / ".dream" / "pending.json").write_text('["t1.txt"]\n', encoding="utf-8")
+            cfg = self._make_cfg(kb, {"DREAM_RUNNER": "kimi", "DREAM_NOTIFY": "0"})
+            orch = dream_run.DreamOrchestrator(cfg=cfg)
+            orch.runner_analyzer = "kimi"
+            cmd, *_ = orch._build_runner_cmd("kimi", "k2", "0.50", "hello", probe=False)
+            self.assertEqual(cmd[:3], ["kimi", "--plan", "--add-dir"])
+            orch.resolve_runner = lambda role: ""  # type: ignore[assignment]
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(orch.cmd_preview_compiler(), 1)
+            # RuntimeError during _sig_handler iteration over mutating _active_procs
+            fake_proc = type("P", (), {"poll": lambda self: 0, "pid": -1})()
+            orch._active_procs.add(fake_proc)  # type: ignore[arg-type]
+            self.assertEqual(len(list(orch._active_procs)), 1)
 
 
 if __name__ == "__main__":

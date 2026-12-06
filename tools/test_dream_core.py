@@ -640,6 +640,40 @@ class DreamWave0FoundationTestCase(unittest.TestCase):
             self.assertEqual(vals["MAX_SESSIONS"], "4")
             self.assertEqual(dream_config.parse_env_file(Path(tmp) / "missing.env"), {})
 
+    def test_step_a_ledger_mark_done_failed_and_sim_negative_ledger_sanitization(self) -> None:
+        import dream_ledger
+        import dream_sim
+
+        self.assertIn("mark_done_failed", dream_ledger.FAIL_STATUSES)
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = Path(tmp)
+            (kb / "meta").mkdir(parents=True)
+            (kb / "meta" / "sim-proposals.md").write_text(
+                "---\nname: sim-proposals\ndescription: sim\n---\n\n"
+                "### SIM-2026-12-06-01: Pipe Harness Check\n"
+                "- **status**: `proposed`\n"
+                "- **target_harness**: `skills/a|b`c/SKILL.md`\n"
+                "- **problem_pattern**: Test pipe in target\n"
+                "- **actual_outcome**: (待回填)\n",
+                encoding="utf-8",
+            )
+            dream_sim.decide_sim_proposal(kb, "SIM-2026-12-06-01", status="rejected", lesson="bad|reason`check")
+            txt = (kb / "meta" / "sim-proposals.md").read_text(encoding="utf-8")
+            neg_section = txt.split(dream_sim.NEGATIVE_LEDGER_HEADING, 1)[1]
+            # Unescaped pipes must be sanitized so table columns do not break
+            row_line = [ln for ln in neg_section.splitlines() if "SIM-2026-12-06-01" in ln][0]
+            self.assertNotIn("a|b", row_line)
+            self.assertIn("skills/a", row_line)
+            # Duplicate check still flags ID present ONLY in negative ledger table
+            (kb / "meta" / "sim-proposals.md").write_text(
+                "---\nname: sim-proposals\ndescription: sim\n---\n\n"
+                f"{dream_sim.NEGATIVE_LEDGER_HEADING}\n"
+                "- [2026-12-06] `SIM-2026-12-06-99` (`rejected`) | target: `skills/x.md` | reason: dup test\n",
+                encoding="utf-8",
+            )
+            hit = dream_sim.find_negative_sim_conflict(kb, "SIM-2026-12-06-99", "other", "unrelated", "unrelated")
+            self.assertIsNotNone(hit)
+
 
 if __name__ == "__main__":
     unittest.main()

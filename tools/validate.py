@@ -24,7 +24,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from dream_io import REDACT_SPECS, collect_md_files, is_within, iter_non_fence_lines  # noqa: E402
+from dream_io import REDACT_SPECS, collect_md_files, is_within, iter_non_fence_lines, read_transcript_text as _io_read_transcript_text  # noqa: E402
 from dream_yaml import (  # noqa: E402,F401
     BLOCK_SCALAR_MARKS, BLOCK_SCALAR_RE, EMPTY_VALUE_MARKERS, FILENAME_CHARS, FM_KEY_RE,
     _closes_quote, _line_indent, _split_inline_metadata, _starts_unclosed_quote,
@@ -69,7 +69,7 @@ _WS_RE = re.compile(r"\s+")
 _ELLIPSIS_RE = re.compile(r"\.{3,}|…+")
 _CONFLICT_RE = re.compile(r"(?<![A-Za-z])CONFLICT(?![A-Za-z])")
 _META_LINE_RE = re.compile(r"^\s*metadata\s*:", re.IGNORECASE)
-_SQ_LINE_RE = re.compile(r"^\s*source_quote\s*:", re.IGNORECASE)
+_SQ_LINE_RE = re.compile(r"^\s*source[_-]quote\s*:", re.IGNORECASE)
 _GIT_HASH_CTX_RE = re.compile(
     r"\b(commit|sha|sha1|sha256|sha512|git|hash|cdhash|digest|checksum|module[\s_-]?id|getModuleByName|moduleManager)\b",
     re.IGNORECASE,
@@ -269,10 +269,7 @@ class LibraryIndex:
 def _read_transcript_text(path: Path) -> str:
     """读取 transcript 原文；透明解压 .gz 归档（M11）。"""
     try:
-        if path.name.endswith(".gz"):
-            with gzip.open(path, "rt", encoding="utf-8", errors="replace") as fh:
-                return fh.read()
-        return path.read_text(encoding="utf-8", errors="replace")
+        return _io_read_transcript_text(path)
     except (OSError, EOFError, zlib.error):
         return ""
 
@@ -444,7 +441,7 @@ def redacted_frontmatter_lines(fm_text: Optional[str]) -> Set[int]:
     lines, skip, i = fm_text.splitlines(), set(), 0
     while i < len(lines):
         line_i = lines[i]
-        if _META_LINE_RE.match(line_i) and "source_quote" in line_i and any(m in line_i for m in REDACTION_MARKERS):
+        if _META_LINE_RE.match(line_i) and ("source_quote" in line_i or "source-quote" in line_i) and any(m in line_i for m in REDACTION_MARKERS):
             skip.add(i)
             i += 1
             continue
@@ -606,6 +603,40 @@ def _note_mtime_date(note: Note) -> Optional[datetime.date]:
         return datetime.date.fromtimestamp(note.path.stat().st_mtime)
     except OSError:
         return None
+
+
+def _collect_freshness_issues(
+    notes: Sequence[Note], today: datetime.date, *, stale_days: int = 0
+) -> Tuple[List[Tuple[str, str, int]], List[Dict[str, str]], List[Dict[str, str]]]:
+    stale_notes: List[Tuple[str, str, int]] = []
+    stale_after_hits: List[Dict[str, str]] = []
+    stale_verifications: List[Dict[str, str]] = []
+    for n in notes:
+        if n.is_stub or _is_superseded_or_archived(n):
+            continue
+        vf = field_value(n, "valid_from")
+        if stale_days > 0 and vf and _DATE_RE.fullmatch(vf):
+            try:
+                if (age := (today - datetime.date.fromisoformat(vf)).days) > stale_days:
+                    stale_notes.append((n.rel, vf, age))
+            except ValueError:
+                pass
+        sa = field_value(n, "stale_after")
+        if sa and not is_empty_value(sa):
+            sad = _parse_date_strict(sa)
+            if sad is None:
+                stale_after_hits.append({"rel": n.rel, "stale_after": sa, "reason": "invalid-date-fail-closed"})
+            elif sad < today:
+                stale_after_hits.append({"rel": n.rel, "stale_after": sa, "reason": f"expired {(today - sad).days}d"})
+        va = field_value(n, "verified_at")
+        if va and not is_empty_value(va):
+            vad = _parse_date_strict(va)
+            ref_d = _note_content_date(n)
+            if vad is None:
+                stale_verifications.append({"rel": n.rel, "verified_at": va, "reference_date": "invalid-date"})
+            elif ref_d is not None and vad < ref_d:
+                stale_verifications.append({"rel": n.rel, "verified_at": va, "reference_date": ref_d.isoformat()})
+    return stale_notes, stale_after_hits, stale_verifications
 
 
 def _note_content_date(note: Note) -> Optional[datetime.date]:
@@ -898,33 +929,16 @@ def build_report(
             report.conflict_count += len(_CONFLICT_RE.findall(note.text))
         if not note.rel.startswith(("projects/", "lessons/", "meta/")):
             report.misplaced_files.append(note.rel)
-        vf = field_value(note, "valid_from")
-        if stale_days > 0 and vf and _DATE_RE.fullmatch(vf):
-            try:
-                if (age := (today - datetime.date.fromisoformat(vf)).days) > stale_days:
-                    report.stale_notes.append((note.rel, vf, age))
-            except ValueError:
-                pass
-        sa = field_value(note, "stale_after")
-        if sa and not is_empty_value(sa):
-            sad = _parse_date_strict(sa)
-            if sad is None:
-                report.stale_after_hits.append((note.rel, sa, "invalid-date-fail-closed"))
-            elif sad < today:
-                report.stale_after_hits.append((note.rel, sa, f"expired {(today - sad).days}d"))
-        va = field_value(note, "verified_at")
-        if va and not is_empty_value(va):
-            vad = _parse_date_strict(va)
-            ref_d = _note_content_date(note)
-            if vad is None:
-                report.stale_verifications.append((note.rel, va, "invalid-date"))
-            elif ref_d is not None and vad < ref_d:
-                report.stale_verifications.append((note.rel, va, ref_d.isoformat()))
         if dream_governance is not None:
             report.transient_hits.extend(
                 (note.rel, ln, snip)
                 for ln, snip in dream_governance.detect_transient_status_lines(field_value(note, "type"), note.body)
             )
+
+    f_stale, f_after, f_ver = _collect_freshness_issues(report.living, today, stale_days=stale_days)
+    report.stale_notes.extend(f_stale)
+    report.stale_after_hits.extend((x["rel"], x["stale_after"], x["reason"]) for x in f_after)
+    report.stale_verifications.extend((x["rel"], x["verified_at"], x["reference_date"]) for x in f_ver)
 
     for note in scan_notes:
         report.cred_hits.extend((note.rel, ln, kind, snip) for ln, kind, snip in scan_credentials(note))
@@ -1054,25 +1068,7 @@ def graph_health_summary(root: Path, *, include_mentions: bool = True, drift_day
         except OSError:
             continue
     living = [n for n in notes if not n.is_stub]
-    today = datetime.date.today()
-    stale_after_hits: List[Dict[str, str]] = []
-    stale_verifications: List[Dict[str, str]] = []
-    for n in living:
-        sa = field_value(n, "stale_after")
-        if sa and not is_empty_value(sa):
-            sad = _parse_date_strict(sa)
-            if sad is None:
-                stale_after_hits.append({"rel": n.rel, "stale_after": sa, "reason": "invalid-date-fail-closed"})
-            elif sad < today:
-                stale_after_hits.append({"rel": n.rel, "stale_after": sa, "reason": f"expired {(today - sad).days}d"})
-        va = field_value(n, "verified_at")
-        if va and not is_empty_value(va):
-            vad = _parse_date_strict(va)
-            ref_d = _note_content_date(n)
-            if vad is None:
-                stale_verifications.append({"rel": n.rel, "verified_at": va, "reference_date": "invalid-date"})
-            elif ref_d is not None and vad < ref_d:
-                stale_verifications.append({"rel": n.rel, "verified_at": va, "reference_date": ref_d.isoformat()})
+    _, stale_after_hits, stale_verifications = _collect_freshness_issues(living, datetime.date.today())
     lib = LibraryIndex(all_paths, root_path, preloaded_notes={_fast_resolve(n.path, root_path): n for n in notes})
     synth = scan_stale_syntheses(living, lib, drift_days=drift_days)
     mentions = scan_unlinked_mentions(living, lib) if include_mentions else []

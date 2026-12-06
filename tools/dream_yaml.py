@@ -258,6 +258,13 @@ def is_stub_body(body: str) -> bool:
     return False
 
 
+_WS_COUNT_RE = re.compile(r"\s+")
+
+
+def count_body_chars(body: str) -> int:
+    return len(_WS_COUNT_RE.sub("", body or ""))
+
+
 def contains_filename(text: str, name: str) -> bool:
     start, nlen, tlen = 0, len(name), len(text)
     while True:

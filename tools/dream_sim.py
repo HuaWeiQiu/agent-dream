@@ -211,6 +211,8 @@ def find_negative_sim_conflict(
     """Detect duplicate SIM ID or semantic overlap with previously rejected/rolled-back SIM proposals."""
     sid = (sim_id or "").strip()
     existing_ids = {str(p.get("id") or "") for p in parse_sim_proposals(kb_root)}
+    neg_entries = parse_negative_ledger(kb_root)
+    existing_ids.update(str(item.get("id") or "") for item in neg_entries if item.get("id"))
     if sid and sid in existing_ids:
         return {
             "kind": "duplicate_id",
@@ -219,7 +221,6 @@ def find_negative_sim_conflict(
             "reason": f"duplicate_negative_sim: sim.id {sid!r} already exists in {SIM_REL_PATH.as_posix()}",
         }
 
-    neg_entries = parse_negative_ledger(kb_root)
     if not neg_entries:
         return None
     cand_tgt = (target_harness or "").strip().lower()
@@ -305,7 +306,7 @@ def decide_sim_proposal(
         raise FileNotFoundError(f"SIM ledger not found: {sim_path}")
 
     date_s = (today or datetime.date.today().isoformat()).strip()
-    with dream_io.file_lock(kb_res / ".dream" / ".sim.lock"):
+    with dream_io.kb_write_lock(kb_res):
         raw_bytes = sim_path.read_bytes()
         cur_sha = dream_io.sha256_bytes(raw_bytes)
         if expected_sha256 and cur_sha != expected_sha256:
@@ -363,7 +364,7 @@ def decide_sim_proposal(
 
         negative_recorded = False
         if st in SIM_NEGATIVE_STATUSES:
-            tgt_disp = target_harness or "(unspecified)"
+            tgt_disp = (target_harness or "(unspecified)").replace("|", "/").replace("`", "")
             entry_line = f"- [{date_s}] `{sim_id}` (`{st}`) | target: `{tgt_disp}` | reason: {clean_lesson}"
             new_text = _upsert_negative_ledger_line(new_text, entry_line, sim_id)
             negative_recorded = True

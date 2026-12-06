@@ -815,6 +815,88 @@ class DreamCompilerTestCase(unittest.TestCase):
             self.assertFalse((kb / "projects/demo/note-bad-link.md").exists())
             self.assertFalse((kb / "projects/demo/note-dep-on-bad.md").exists())
 
+    def test_step_a_compiler_edge_fixes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = _init_kb(Path(tmp))
+            quote = "开启严格幂等校验与精确大小写引用。"
+            (kb / ".dream" / "transcripts" / "s1.txt").write_text(quote + "\n", encoding="utf-8")
+            (kb / ".dream" / "transcripts" / "s2.txt").write_text(quote + "\n", encoding="utf-8")
+
+            # 1) locked: "false" string -> bool False (not truthy bool("false"));
+            # 2) Case-sensitive link resolution parity: [[uppercase]] must NOT match UpperCase;
+            # 3) Non-retroactive dropped_rel_min_idx: valid [0] on shared-note.md survives bad [1] on same rel.
+            batch = {
+                "version": 1,
+                "transcript": "s1.txt",
+                "patches": [
+                    {
+                        "op": "upsert_note",
+                        "target": "projects/demo/shared-note.md",
+                        "name": "shared-note",
+                        "description": "正常先落盘",
+                        "type": "decision",
+                        "locked": "false",
+                        "confidence": "high",
+                        "valid_from": "2026-12-06",
+                        "source_document": "s1.txt",
+                        "source_quote": quote,
+                        "body": "Valid initial body from patch 0.\n",
+                    },
+                    {
+                        "op": "upsert_note",
+                        "target": "projects/demo/shared-note.md",
+                        "name": "shared-note",
+                        "description": "后续断链补丁应单独隔离",
+                        "type": "decision",
+                        "confidence": "high",
+                        "valid_from": "2026-12-06",
+                        "source_document": "s1.txt",
+                        "source_quote": quote,
+                        "body": "Ref [[nonexistent-rel-target]] must fail without dropping patch 0.\n",
+                    },
+                    {
+                        "op": "upsert_note",
+                        "target": "projects/demo/UpperCase.md",
+                        "name": "UpperCase",
+                        "description": "大小写精确 slug",
+                        "type": "decision",
+                        "confidence": "high",
+                        "valid_from": "2026-12-06",
+                        "source_document": "s1.txt",
+                        "source_quote": quote,
+                        "body": "Canonical mixed-case note.\n",
+                    },
+                    {
+                        "op": "upsert_note",
+                        "target": "projects/demo/wrong-case-ref.md",
+                        "name": "wrong-case-ref",
+                        "description": "错误小写链接应失败",
+                        "type": "decision",
+                        "confidence": "high",
+                        "valid_from": "2026-12-06",
+                        "source_document": "s1.txt",
+                        "source_quote": quote,
+                        "body": "Wrong case [[uppercase]] must fail like validate.py.\n",
+                    },
+                ],
+            }
+            rep = dream_compiler.compile_patch_batch(kb, batch, run_id="step-a-1")
+            self.assertEqual(rep["applied"], 2, rep)
+            self.assertEqual(rep["quarantined"], 2, rep)
+            shared_txt = (kb / "projects/demo/shared-note.md").read_text(encoding="utf-8")
+            self.assertIn("Valid initial body from patch 0.", shared_txt)
+            self.assertNotIn("locked: true", shared_txt)
+
+            # 4) Multi-batch append to same quarantine file re-indexes unique indices
+            b_q1 = {"version": 1, "transcript": "s1.txt", "patches": [{"op": "upsert_note", "target": "projects/demo/q1.md", "description": "d", "type": "decision", "confidence": "high", "valid_from": "2026-12-06", "source_document": "s1.txt", "source_quote": "missing quote 1", "body": "q1\n"}]}
+            b_q2 = {"version": 1, "transcript": "s2.txt", "patches": [{"op": "upsert_note", "target": "projects/demo/q2.md", "description": "d", "type": "decision", "confidence": "high", "valid_from": "2026-12-06", "source_document": "s2.txt", "source_quote": "missing quote 2", "body": "q2\n"}]}
+            dream_compiler.compile_patch_batch(kb, b_q1, run_id="dup-q")
+            dream_compiler.compile_patch_batch(kb, b_q2, run_id="dup-q")
+            q_doc = json.loads((kb / ".dream" / "quarantine" / "dup-q.json").read_text(encoding="utf-8"))
+            self.assertEqual([it["index"] for it in q_doc["quarantined"]], [0, 1])
+            rp = dream_compiler.replay_quarantine(kb, "dup-q", indices=[1], dry_run=True)
+            self.assertEqual(rp["still_quarantined"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

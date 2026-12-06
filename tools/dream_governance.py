@@ -26,7 +26,8 @@ if str(SCRIPT_DIR) not in sys.path:
 from dream_io import (  # noqa: E402,F401
     atomic_write_bytes as _atomic_write_bytes, atomic_write_text as _atomic_write_text,
     collect_md_files, is_within, iter_non_fence_lines as _iter_non_fence_lines,
-    load_json as _load_json, now_iso, parse_iso_dt,
+    kb_write_lock as _kb_write_lock, load_json as _load_json, now_iso, parse_iso_dt,
+    pid_alive as _pid_alive, read_transcript_text as _io_read_transcript_text,
     save_json as _atomic_write_json, sha256_bytes as _sha256_bytes,
 )
 import dream_store  # noqa: E402
@@ -34,10 +35,11 @@ from dream_yaml import (  # noqa: E402,F401
     BLOCK_SCALAR_MARKS, BLOCK_SCALAR_RE, EMPTY_VALUE_MARKERS, FILENAME_CHARS, FM_KEY_RE,
     _closes_quote, _line_indent, _split_inline_metadata, _starts_unclosed_quote,
     _unwrap_outer_quoted_line, clean_scalar as _clean_scalar,
-    contains_filename as _contains_filename, extract_refs as _extract_refs,
-    is_block_scalar as _is_block_scalar, is_empty_value as _is_empty_value,
-    is_stub_body as _is_stub_body, norm_key as _norm_key, normalize_slug as _normalize_slug,
-    parse_frontmatter, resolve_source_documents, split_frontmatter, value_items,
+    contains_filename as _contains_filename, count_body_chars as _count_body_chars,
+    extract_refs as _extract_refs, is_block_scalar as _is_block_scalar,
+    is_empty_value as _is_empty_value, is_stub_body as _is_stub_body, norm_key as _norm_key,
+    normalize_slug as _normalize_slug, parse_frontmatter, resolve_source_documents,
+    split_frontmatter, value_items,
 )
 
 HISTORY_RETENTION_DAYS = 90
@@ -136,10 +138,6 @@ def _get_field(fields: Dict[str, str], meta: Dict[str, str], name: str) -> str:
     return _clean_scalar(fields[k]) if k in fields else (_clean_scalar(meta[k]) if k in meta else "")
 
 
-def _count_body_chars(body: str) -> int:
-    return len(_WS_RE.sub("", body))
-
-
 def _extract_moved_to_target(body: str, fields: Dict[str, str], meta: Dict[str, str]) -> str:
     fm_target = _get_field(fields, meta, "moved_to")
     if fm_target and not _is_empty_value(fm_target):
@@ -204,11 +202,6 @@ def _history_index_path(kb_dir: Path) -> Path:
     return kb_dir / ".dream" / "history" / "index.json"
 
 
-def _load_store(path: Path, key: str, empty: Any) -> Dict[str, Any]:
-    data = _load_json(path, None)
-    return data if isinstance(data, dict) and isinstance(data.get(key), type(empty)) else {"version": 1, key: empty}
-
-
 def load_salvage_candidates(kb_dir: Path) -> List[Dict[str, Any]]:
     entries = dream_store.load_salvage(kb_dir)["entries"]
     return [dict(e, hash=e.get("hash", h)) for h, e in entries.items() if isinstance(e, dict)]
@@ -234,10 +227,7 @@ def _read_snapshot_bytes(kb_dir: Path, run_dir: Path, rel: str, snap: Optional[D
 def _read_transcript_text(path: Path) -> str:
     """读取 transcript 原文；透明解压 .gz 归档（M11）。"""
     try:
-        if path.name.endswith(".gz"):
-            with gzip.open(path, "rt", encoding="utf-8", errors="replace") as fh:
-                return fh.read()
-        return path.read_text(encoding="utf-8", errors="replace")
+        return _io_read_transcript_text(path)
     except (OSError, EOFError, zlib.error):
         return ""
 
@@ -290,7 +280,7 @@ def _prune_old_runs(
     return pruned_ids
 
 
-def run_snapshot(kb_dir: Path, run_id: str) -> Dict[str, Any]:
+def run_snapshot(kb_dir: Path, run_id: str, owner_pid: Optional[int] = None) -> Dict[str, Any]:
     _validate_run_id(run_id)
     if not kb_dir.is_dir():
         raise FileNotFoundError(f"知识库目录不存在: {kb_dir}")
@@ -326,8 +316,9 @@ def run_snapshot(kb_dir: Path, run_id: str) -> Dict[str, Any]:
             **{k: src.get(k, "") if k in ("moved_to", "name", "permalink") else src[k] for k in _MANIFEST_META_KEYS},
         }
 
+    eff_pid = owner_pid if (isinstance(owner_pid, int) and not isinstance(owner_pid, bool) and owner_pid > 0) else os.getpid()
     manifest = {
-        "version": 2, "storage": "cas", "run_id": run_id,
+        "version": 2, "storage": "cas", "run_id": run_id, "owner_pid": eff_pid,
         "created_at": created_at, "file_count": len(manifest_files), "files": manifest_files,
     }
     run_dir = runs_root / run_id
@@ -349,7 +340,7 @@ def run_snapshot(kb_dir: Path, run_id: str) -> Dict[str, Any]:
     runs = [r for r in index_data.get("runs", []) if r.get("run_id") != run_id]
     runs.append({
         "run_id": run_id, "created_at": created_at, "file_count": len(manifest_files),
-        "state": "in_progress", "owner_pid": os.getpid(),
+        "state": "in_progress", "owner_pid": eff_pid,
         "undone": False, "undone_at": None, "checked_at": None,
         "added": [], "modified": [], "deleted": [], "violations": [], "salvaged_count": 0, "post_hashes": {},
     })
@@ -516,6 +507,12 @@ def find_stale_active_runs(kb_dir: Path, status_path: Optional[Path] = None) -> 
         if state != "in_progress":
             continue
         rid, created = entry.get("run_id"), entry.get("created_at")
+        pid_raw = entry.get("owner_pid")
+        if pid_raw is None and rid and (runs_root / rid / "manifest.json").is_file():
+            m_obj = _load_json(runs_root / rid / "manifest.json", {})
+            pid_raw = m_obj.get("owner_pid") if isinstance(m_obj, dict) else None
+        if isinstance(pid_raw, int) and not isinstance(pid_raw, bool) and pid_raw > 0 and pid_raw != os.getpid() and _pid_alive(pid_raw):
+            continue
         created_dt = _parse_iso(created) if isinstance(created, str) else None
         if rid and created_dt is not None and (ts is None or created_dt > ts) and (runs_root / rid / "manifest.json").is_file():
             stale.append(rid)
@@ -523,6 +520,11 @@ def find_stale_active_runs(kb_dir: Path, status_path: Optional[Path] = None) -> 
 
 
 def run_undo(kb_dir: Path, run_id: Optional[str] = None, force: bool = False) -> Dict[str, Any]:
+    with _kb_write_lock(kb_dir):
+        return _run_undo_unlocked(kb_dir, run_id=run_id, force=force)
+
+
+def _run_undo_unlocked(kb_dir: Path, run_id: Optional[str] = None, force: bool = False) -> Dict[str, Any]:
     index_data = dream_store.load_history_index(kb_dir)
     runs: List[Dict[str, Any]] = index_data["runs"]
     runs_root = kb_dir / ".dream" / "history" / "runs"
@@ -705,11 +707,21 @@ def run_salvage_restore(kb_dir: Path, hash_prefix: str) -> Dict[str, Any]:
     heading = f"## 打捞恢复 ({today})"
     origin = f"（原文件: `{rel}`）" if fallback else ""
     restored_line = f"{line} {origin}".strip() if line.startswith(("- ", "* ")) else f"- {line} {origin}".strip()
-    sep = "\n\n" if existing and not existing.endswith("\n\n") else ("\n" if existing and not existing.endswith("\n") else "")
-    new_text = existing.rstrip("\n") + f"\n{restored_line}\n" if heading in existing.splitlines() else existing + sep + f"{heading}\n{restored_line}\n"
-    _atomic_write_text(target_path, new_text)
-    entry.update({"state": "restored", "restored_to": target_rel, "updated_at": _now_iso()})
-    dream_store.save_salvage(kb_dir, store)
+    ex_lines = existing.splitlines()
+    if heading in ex_lines:
+        h_idx = ex_lines.index(heading)
+        insert_at = next((j for j in range(h_idx + 1, len(ex_lines)) if ex_lines[j].startswith("## ")), len(ex_lines))
+        while insert_at > h_idx + 1 and not ex_lines[insert_at - 1].strip():
+            insert_at -= 1
+        ex_lines.insert(insert_at, restored_line)
+        new_text = "\n".join(ex_lines).rstrip("\n") + "\n"
+    else:
+        sep = "\n\n" if existing and not existing.endswith("\n\n") else ("\n" if existing and not existing.endswith("\n") else "")
+        new_text = existing + sep + f"{heading}\n{restored_line}\n"
+    with _kb_write_lock(kb_dir):
+        _atomic_write_text(target_path, new_text)
+        entry.update({"state": "restored", "restored_to": target_rel, "updated_at": _now_iso()})
+        dream_store.save_salvage(kb_dir, store)
     return dict(entry, hash=matched, restored_to=target_rel, already_restored=False)
 
 
@@ -1033,6 +1045,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="cmd", required=True)
     p_snap = sub.add_parser("snapshot", help="保存当前知识库完整快照与 manifest")
     p_snap.add_argument("--run-id", required=True)
+    p_snap.add_argument("--owner-pid", type=int, default=None)
     p_diff = sub.add_parser("check-diff", help="对比当前知识库与指定快照并执行治理规则")
     p_diff.add_argument("--run-id", required=True)
     p_diff.add_argument("--max-shrink-ratio", type=float, default=0.25)
@@ -1064,7 +1077,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(rid)
             return 0
         if args.cmd == "snapshot":
-            m = run_snapshot(kb_dir, args.run_id)
+            m = run_snapshot(kb_dir, args.run_id, owner_pid=args.owner_pid)
             print(f"snapshot: run_id={m['run_id']} files={m['file_count']}")
             return 0
         if args.cmd == "check-diff":

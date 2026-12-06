@@ -37,15 +37,12 @@ INDEX_NAME, SCHEMA_VERSION, TOKENIZER_VERSION, SQL_CHUNK = "_index.md", "3", "2"
 _FTS5_CANDIDATE_LIMIT, _FTS5_MATCH_CHUNK, _BRIDGE_DF_CAP = 128, 64, 24
 _EMPTY_SET: Set[str] = set()
 _FTS5_CAP: Optional[Tuple[bool, bool]] = None
-DB_FILENAME, GRAPH_FILENAME, ACTIVITY_FILENAME = "brain.db", "brain_graph.json", "brain_activity.json"
-SYNONYMS_FILENAME, VECTORS_FILENAME = "synonyms.json", "brain_vectors.json"
+DB_FILENAME, ACTIVITY_FILENAME, SYNONYMS_FILENAME = "brain.db", "brain_activity.json", "synonyms.json"
 SESSION_ACTIVATIONS_DIRNAME, LAST_AUTO_RUN_FILENAME = "session_activations", "last-auto-run.json"
 DEFAULT_ALPHA, DEFAULT_HOPS, DEFAULT_TOP_K = 0.45, 2, 3
 DEFAULT_THRESHOLD, DEFAULT_HOOK_PRIMARY_THRESHOLD, DEFAULT_HOOK_NEIGHBOR_THRESHOLD = 0.28, 0.38, 0.28
-SYNONYM_WEIGHT, DEFAULT_EMBED_MODEL = 0.75, "bge-m3"
-DEFAULT_OLLAMA_EMBED_URL = "http://127.0.0.1:11434/api/embed"
-DEFAULT_OPENAI_EMBED_URL = "https://api.openai.com/v1/embeddings"
-DEFAULT_EMBED_RECALL_TIMEOUT_MS, DEFAULT_EMBED_BUILD_TIMEOUT_MS = 150.0, 5000.0
+RELATIVE_PRUNE_RATIO = 0.22
+SYNONYM_WEIGHT = 0.75
 SESSION_MAX_AGE_DAYS, MAX_SESSION_COACT_WINDOW, MAX_SLUGS_PER_TRANSCRIPT = 7, 9, 10
 MAX_CLUES_DEFAULT, CLUE_DF_CAP = 5, 10
 MAX_EVIDENCE_FILES, MAX_EVIDENCE_FILE_BYTES = 5, 2 * 1024 * 1024
@@ -68,7 +65,8 @@ _EVIDENCE_TRUST_WEIGHTS: Dict[str, float] = {
 }
 
 _SELF_DISTILL_MARKERS = (
-    "你是记忆维护与组织代理", "你是记忆目录收尾员", "prompts/analyzer.zh.md",
+    "你是记忆维护与组织代理", "你是记忆目录收尾员", "你是**无状态、只读**的记忆提取器",
+    "prompts/extractor_ir.zh.md", "prompts/analyzer.zh.md",
     "prompts/organizer.zh.md", "analyzer_system.md", "organizer_system.md",
 )
 ASCII_STOPWORDS: Set[str] = {
@@ -294,15 +292,13 @@ def term_counts(text: str, max_terms: int = 240) -> Dict[str, int]:
 
 def default_kb_dir() -> Path: return resolve_kb_dir()
 def db_path(kb_dir: Path) -> Path: return Path(kb_dir) / ".dream" / DB_FILENAME
-def graph_path(kb_dir: Path) -> Path: return Path(kb_dir) / ".dream" / GRAPH_FILENAME
 def activity_path(kb_dir: Path) -> Path: return Path(kb_dir) / ".dream" / ACTIVITY_FILENAME
 def synonyms_path(kb_dir: Path) -> Path: return Path(kb_dir) / ".dream" / SYNONYMS_FILENAME
-def vectors_path(kb_dir: Path) -> Path: return Path(kb_dir) / ".dream" / VECTORS_FILENAME
 def session_activations_dir(kb_dir: Path) -> Path: return Path(kb_dir) / ".dream" / SESSION_ACTIVATIONS_DIRNAME
 
 
-def load_activity(kb_dir: Path) -> dict:
-    return dream_store.load_activity(kb_dir)
+def load_activity(kb_dir: Path, readonly: bool = False) -> dict:
+    return dream_store.load_activity(kb_dir, readonly=readonly)
 
 
 def save_activity(kb_dir: Path, activity: dict) -> None:
@@ -389,107 +385,6 @@ def _expand_query_synonyms(query: str, q_low: str, unique_q: Sequence[str], grou
         if exp_idfs:
             triggered.append({"exact_toks": exact_toks, "exp_idfs": exp_idfs})
     return triggered
-
-
-# --- Layer B: Optional Pluggable Embeddings (lazy urllib.request, fail-open) ---
-def get_embed_config(for_build: bool = False) -> dict:
-    pos = lambda k, d: v if (v := safe_float((os.environ.get(k) or "").strip(), -1.0)) > 0 else d
-    provider = os.environ.get("DREAM_EMBED_PROVIDER", "off").strip().lower() or "off"
-    model = os.environ.get("DREAM_EMBED_MODEL", DEFAULT_EMBED_MODEL).strip() or DEFAULT_EMBED_MODEL
-    url = os.environ.get("DREAM_EMBED_URL", "").strip() or (DEFAULT_OPENAI_EMBED_URL if provider == "openai" else DEFAULT_OLLAMA_EMBED_URL)
-    if for_build:
-        timeout_ms = pos("DREAM_EMBED_BUILD_TIMEOUT_MS", DEFAULT_EMBED_BUILD_TIMEOUT_MS) if (os.environ.get("DREAM_EMBED_BUILD_TIMEOUT_MS") or "").strip() else max(DEFAULT_EMBED_BUILD_TIMEOUT_MS, pos("DREAM_EMBED_TIMEOUT_MS", DEFAULT_EMBED_BUILD_TIMEOUT_MS))
-    else:
-        timeout_ms = pos("DREAM_EMBED_TIMEOUT_MS", DEFAULT_EMBED_RECALL_TIMEOUT_MS)
-    return {"provider": provider, "model": model, "url": url, "api_key": os.environ.get("DREAM_EMBED_API_KEY", "").strip(), "timeout_ms": timeout_ms, "timeout_s": max(0.01, timeout_ms / 1000.0)}
-
-
-def _validate_vector(vec: object) -> Optional[List[float]]:
-    if not isinstance(vec, list) or not vec:
-        return None
-    out: List[float] = []
-    for x in vec:
-        if not (isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(float(x))):
-            return None
-        out.append(float(x))
-    return out
-
-
-def embed_texts(texts: Sequence[str], cfg: dict) -> List[List[float]]:
-    if not texts:
-        return []
-    import urllib.request
-    provider = str(cfg.get("provider", "off")).lower()
-    if provider not in ("ollama", "openai"):
-        raise ValueError(f"Unsupported DREAM_EMBED_PROVIDER: {provider}")
-    headers = {"Content-Type": "application/json", **({"Authorization": f"Bearer {cfg['api_key']}"} if cfg.get("api_key") else {})}
-    req = urllib.request.Request(str(cfg.get("url", "")), data=json.dumps({"model": str(cfg.get("model", DEFAULT_EMBED_MODEL)), "input": list(texts)}).encode("utf-8"), headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=float(cfg.get("timeout_s", 0.15))) as resp:
-        data = json.loads(resp.read().decode("utf-8", errors="replace"))
-    if not isinstance(data, dict):
-        raise ValueError("Invalid embedding response JSON")
-    if provider == "ollama":
-        raw_vecs: List[object] = data["embeddings"] if isinstance(data.get("embeddings"), list) else ([data["embedding"]] if len(texts) == 1 and isinstance(data.get("embedding"), list) else [])
-        if not raw_vecs:
-            raise ValueError("Ollama response missing 'embeddings'")
-    else:
-        if not isinstance(data.get("data"), list):
-            raise ValueError("OpenAI response missing 'data'")
-        raw_vecs = [it.get("embedding") for it in sorted((x for x in data["data"] if isinstance(x, dict)), key=lambda x: safe_int(x.get("index"), 0))]
-    if len(raw_vecs) != len(texts):
-        raise ValueError(f"Embedding count mismatch: got {len(raw_vecs)}, expected {len(texts)}")
-    vectors = [_validate_vector(rv) for rv in raw_vecs]
-    if any(v is None for v in vectors):
-        raise ValueError("Malformed embedding vector in response")
-    return [v for v in vectors if v is not None]
-
-
-def _cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
-    if not a or len(a) != len(b):
-        return 0.0
-    denom = math.sqrt(sum(x * x for x in a) * sum(y * y for y in b))
-    return (sum(x * y for x, y in zip(a, b)) / denom) if denom > 0.0 else 0.0
-
-
-def load_vectors(kb_dir: Path) -> Dict[str, dict]:
-    raw = load_json(vectors_path(kb_dir), None)
-    if not isinstance(raw, dict):
-        return {}
-    inner = raw.get("vectors") if isinstance(raw.get("vectors"), dict) else raw
-    return {s: {"content_hash": str(r.get("content_hash") or ""), "model": str(r.get("model") or ""), "vector": v} for s, r in inner.items() if isinstance(s, str) and isinstance(r, dict) and (v := _validate_vector(r.get("vector"))) is not None}
-
-
-def update_brain_vectors(kb_dir: Path, node_texts: Dict[str, str], cfg: Optional[dict] = None, batch_size: int = 16) -> dict:
-    cfg = cfg or get_embed_config(for_build=True)
-    provider, model = str(cfg.get("provider", "off")).lower(), str(cfg.get("model", DEFAULT_EMBED_MODEL))
-    if provider not in ("ollama", "openai"):
-        return {"total": 0, "updated": 0, "skipped": 0, "error": "provider off"}
-    existing, kept, to_embed, skipped = load_vectors(kb_dir), {}, [], 0
-    for slug, text in sorted(node_texts.items()):
-        c_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
-        prev = existing.get(slug)
-        if prev and prev.get("model") == model and prev.get("content_hash") == c_hash:
-            kept[slug], skipped = prev, skipped + 1
-        else:
-            to_embed.append((slug, c_hash, text))
-    updated, error_msg, step = 0, "", max(1, batch_size)
-    for i in range(0, len(to_embed), step):
-        batch = to_embed[i : i + step]
-        try:
-            vecs = embed_texts([it[2] for it in batch], cfg)
-        except Exception as exc:
-            error_msg = str(exc)
-            print(f"[dream_brain] warning: embedding update failed ({provider}/{model}): {exc}", file=sys.stderr)
-            break
-        for (slug, c_hash, _), vec in zip(batch, vecs):
-            kept[slug], updated = {"content_hash": c_hash, "model": model, "vector": [round(v, 6) for v in vec]}, updated + 1
-    if updated > 0 or (set(existing) - set(node_texts)) or (kept and not vectors_path(kb_dir).is_file()):
-        try:
-            save_json(vectors_path(kb_dir), {"version": 1, "provider": provider, "model": model, "updated_at": now_iso(), "vectors": kept})
-        except OSError as exc:
-            error_msg = str(exc)
-            print(f"[dream_brain] warning: failed to save brain_vectors.json: {exc}", file=sys.stderr)
-    return {"total": len(kept), "updated": updated, "skipped": skipped, "error": error_msg}
 
 
 # --- Transcript Mining & Synaptic Homeostasis Pruning ---
@@ -842,30 +737,12 @@ def _apply_sqlite_delta(conn: sqlite3.Connection, removed_nids: List[int], repla
         conn.executemany("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)", _meta_rows(graph, activity_sha))
 
 
-def _sync_vectors_for_build(kb_dir: Path, kb_root: Path, should_embed: bool, embed_cfg: dict, nodes: Dict[str, dict], extras: Dict[str, dict], emb_texts: Dict[str, str], unchanged: Sequence[str], slug_paths: Sequence[Tuple[Path, str]], had_delta: bool) -> dict:
-    if not should_embed:
-        return {"total": 0, "updated": 0, "skipped": 0, "error": ""}
-    if embed_cfg["provider"] == "off":
-        print("[dream_brain] warning: --embed requested but DREAM_EMBED_PROVIDER=off; skipping", file=sys.stderr)
-        return {"total": 0, "updated": 0, "skipped": 0, "error": "provider off"}
-    if unchanged:
-        ex_vecs = load_vectors(kb_dir)
-        if not had_delta and all(nodes[s]["is_stub"] or ((ev := ex_vecs.get(s)) and ev.get("model") == embed_cfg["model"] and extras[s].get("embed_hash") and ev.get("content_hash") == extras[s]["embed_hash"]) for s in unchanged):
-            return {"total": len(ex_vecs), "updated": 0, "skipped": len(ex_vecs), "error": ""}
-        pmap = {s: p for p, s in slug_paths}
-        for s in unchanged:
-            if not nodes[s]["is_stub"]:
-                try: _, _, emb_texts[s] = _parse_note_file(pmap[s], kb_root, pmap[s].read_bytes(), pmap[s].stat(), s)
-                except OSError: pass
-    return update_brain_vectors(kb_dir, emb_texts, cfg=embed_cfg)
-
-
-def _assemble_graph(nodes: Dict[str, dict], adj: Dict[str, List[dict]], superseded: Set[str], kind_counts: Counter, edges_total: int, df_map: Dict[str, int], pruned: int, mined: int, vec_stats: dict, t0: float) -> dict:
+def _assemble_graph(nodes: Dict[str, dict], adj: Dict[str, List[dict]], superseded: Set[str], kind_counts: Counter, edges_total: int, df_map: Dict[str, int], pruned: int, mined: int, t0: float) -> dict:
     living = [n for n in nodes.values() if not n["is_stub"]]
     n_liv = max(1, len(living))
     return {
         "version": 1, "built_at": now_iso(), "build_ms": round((time.perf_counter() - t0) * 1000, 1),
-        "stats": {"living_nodes": len(living), "stub_nodes": len(nodes) - len(living), "superseded_nodes": len(superseded), "edges_total": edges_total, "edges_by_kind": dict(kind_counts), "tree_branches": dict(Counter(n["tree_branch"] for n in living)), "pruned_activity_entries": pruned, "mined_transcripts_now": mined, "vectors_cached": vec_stats["total"], "vectors_updated": vec_stats["updated"]},
+        "stats": {"living_nodes": len(living), "stub_nodes": len(nodes) - len(living), "superseded_nodes": len(superseded), "edges_total": edges_total, "edges_by_kind": dict(kind_counts), "tree_branches": dict(Counter(n["tree_branch"] for n in living)), "pruned_activity_entries": pruned, "mined_transcripts_now": mined},
         "bm25": {"n_docs": len(living), "avg_title": round(sum(n["len_title"] for n in living) / n_liv, 2), "avg_desc": round(sum(n["len_desc"] for n in living) / n_liv, 2), "avg_body": round(sum(n["len_body"] for n in living) / n_liv, 2), "df": df_map},
         "superseded": sorted(superseded), "nodes": nodes, "adj": adj,
     }
@@ -893,7 +770,7 @@ def _open_existing_v3(dbp: Path) -> Tuple[Optional[sqlite3.Connection], Optional
         return None, None, {}, 0
 
 
-def build_brain_graph(kb_dir: Path, prune: bool = False, embed: Optional[bool] = None, mine_transcripts: Optional[bool] = None) -> dict:
+def build_brain_graph(kb_dir: Path, prune: bool = False, mine_transcripts: Optional[bool] = None) -> dict:
     """Build or incrementally update .dream/brain.db (Schema v3 FTS5) from $KB_DIR markdown notes."""
     t0, kb_dir = time.perf_counter(), Path(kb_dir)
     kb_root = kb_dir.expanduser().resolve()
@@ -922,8 +799,6 @@ def build_brain_graph(kb_dir: Path, prune: bool = False, embed: Optional[bool] =
     activity = load_activity(kb_dir)
     has_act = bool(activity.get("nodes") or activity.get("coactivations") or activity.get("mined_transcripts") or activity.get("last_pruned"))
     activity_sha = sha256_bytes(json.dumps(activity, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) if has_act else ""
-    embed_cfg = get_embed_config(for_build=True)
-    should_embed = embed if embed is not None else (embed_cfg["provider"] != "off")
     dbp = db_path(kb_dir)
 
     with file_lock(dbp.with_name(f".{DB_FILENAME}.lock")):
@@ -953,59 +828,54 @@ def build_brain_graph(kb_dir: Path, prune: bool = False, embed: Optional[bool] =
             use_inc = conn is not None and meta is not None and (len(changed_specs) + len(removed)) <= max(15, len(slug_paths) // 4)
 
             if use_inc and conn is not None and meta is not None:
-                if not changed_specs and not removed and meta.get("activity_sha256", "") == activity_sha and not should_embed:
+                if not changed_specs and not removed and meta.get("activity_sha256", "") == activity_sha:
                     if conn.in_transaction:
                         conn.commit()
                     hydrate = len(slug_paths) <= 200
                     if (g := load_graph_from_sqlite(kb_dir, include_postings=hydrate, conn=conn)) is not None:
                         g["build_ms"] = round((time.perf_counter() - t0) * 1000, 1)
-                        g["stats"].update({"pruned_activity_entries": pruned_count, "mined_transcripts_now": mined_now, "vectors_updated": 0})
-                        if not hydrate: g["_sqlite_backed"] = True
+                        g["stats"].update({"pruned_activity_entries": pruned_count, "mined_transcripts_now": mined_now})
                         return g
                 nodes = {s: db_by_slug[s][1] for s in unchanged}
                 extras = {s: db_by_slug[s][2] for s in unchanged}
                 s2n = {s: db_by_slug[s][0] for s in unchanged}
-                parsed_changed, emb_texts = [], {}
+                parsed_changed = []
                 for p, slug, raw_b, st in changed_specs:
-                    nd, ex, emb_t = _parse_note_file(p, kb_root, raw_b, st, slug)
+                    nd, ex, _ = _parse_note_file(p, kb_root, raw_b, st, slug)
                     nid = db_by_slug[slug][0] if slug in db_by_slug else (max_nid := max_nid + 1)
                     nodes[slug], extras[slug], s2n[slug] = nd, ex, nid
                     parsed_changed.append((nid, nd, ex))
-                    if not nd["is_stub"]: emb_texts[slug] = emb_t
-                vec_stats = _sync_vectors_for_build(kb_dir, kb_root, should_embed, embed_cfg, nodes, extras, emb_texts, unchanged, slug_paths, bool(changed_specs or removed))
                 adj, superseded, kind_counts, edges_total = _build_edges_and_superseded(nodes, extras, activity)
-                graph = _assemble_graph(nodes, adj, superseded, kind_counts, edges_total, {}, pruned_count, mined_now, vec_stats, t0)
+                graph = _assemble_graph(nodes, adj, superseded, kind_counts, edges_total, {}, pruned_count, mined_now, t0)
                 _apply_sqlite_delta(conn, [db_by_slug[s][0] for s in removed], [db_by_slug[s][0] for _, s, _, _ in changed_specs if s in db_by_slug], parsed_changed, [(nodes[s]["moved_to"], s2n[s]) for s in unchanged if nodes[s]["is_stub"]], s2n, graph, activity_sha)
                 if len(slug_paths) <= 200 and (hyd := load_graph_from_sqlite(kb_dir, include_postings=True, conn=conn)) is not None:
                     hyd["build_ms"] = graph["build_ms"]
                     return hyd
-                graph["_sqlite_backed"] = True
                 return graph
         finally:
             if conn is not None: conn.close()
 
-        nodes, extras, emb_texts = {}, {}, {}
+        nodes, extras = {}, {}
         for p, slug in slug_paths:
-            try: nd, ex, emb_t = _parse_note_file(p, kb_root, p.read_bytes(), p.stat(), slug)
+            try: nd, ex, _ = _parse_note_file(p, kb_root, p.read_bytes(), p.stat(), slug)
             except OSError: continue
             nodes[slug], extras[slug] = nd, ex
-            if not nd["is_stub"]: emb_texts[slug] = emb_t
         adj, superseded, kind_counts, edges_total = _build_edges_and_superseded(nodes, extras, activity)
         df = Counter(t for n in nodes.values() if not n["is_stub"] for t in (set(n["t_title"]) | set(n["t_desc"]) | set(n["t_body"])))
-        vec_stats = _sync_vectors_for_build(kb_dir, kb_root, should_embed, embed_cfg, nodes, extras, emb_texts, (), slug_paths, True)
-        graph = _assemble_graph(nodes, adj, superseded, kind_counts, edges_total, dict(df), pruned_count, mined_now, vec_stats, t0)
+        graph = _assemble_graph(nodes, adj, superseded, kind_counts, edges_total, dict(df), pruned_count, mined_now, t0)
         save_graph_sqlite(kb_dir, graph, extras=extras, activity_sha=activity_sha)
-        if (old_gp := graph_path(kb_dir)).is_file():
-            try: old_gp.unlink()
-            except OSError: pass
+        legacy_gp = kb_dir / ".dream" / "brain_graph.json"
+        if legacy_gp.is_file():
+            try:
+                legacy_gp.unlink()
+            except OSError:
+                pass
         return graph
 
 
 def load_or_build_graph(kb_dir: Path, conn: Optional[sqlite3.Connection] = None) -> dict:
     if (loaded := load_graph_from_sqlite(kb_dir, include_postings=False, conn=conn)) is not None:
         return loaded
-    if (gp := graph_path(kb_dir)).is_file() and isinstance((data := load_json(gp, None)), dict) and data.get("version") == 1 and "nodes" in data:
-        return data
     return build_brain_graph(kb_dir)
 
 
@@ -1092,41 +962,7 @@ def _build_dynamic_hyperedges_sqlite(conn: sqlite3.Connection, seed_nids: List[i
     return _finalize_hyperedges(pair_ents)
 
 
-def _build_dynamic_hyperedges_memory(nodes: Dict[str, dict], df: Dict[str, int], seed_slugs: List[str], q_terms: Set[str], n_docs: int) -> Dict[str, List[dict]]:
-    if not seed_slugs or n_docs < 2:
-        return {}
-    max_df, max_idf = min(8, max(2, int(n_docs * 0.08))), _bm25_idf(2, max(2, n_docs))
-    seed_terms, needed = {}, set()
-    for src in seed_slugs:
-        if (nd := nodes.get(src)) and not nd.get("is_stub"):
-            tt, td, tb = nd.get("t_title", {}), nd.get("t_desc", {}), nd.get("t_body", {})
-            cands = sorted((int(df[t]), t) for t in (set(tt) | set(td) | set(tb)) if _is_bridge_entity(t, q_terms) and 2 <= int(df.get(t, 0)) <= max_df and (tt.get(t, 0) or td.get(t, 0) or tb.get(t, 0) >= 2))[:24]
-            seed_terms[src] = cands; needed.update(t for _, t in cands)
-    if not needed:
-        return {}
-    t2dsts: Dict[str, List[str]] = defaultdict(list)
-    for slug, nd in nodes.items():
-        if not nd.get("is_stub"):
-            tt, td, tb = nd.get("t_title", {}), nd.get("t_desc", {}), nd.get("t_body", {})
-            for t in needed:
-                if tt.get(t, 0) or td.get(t, 0) or tb.get(t, 0) >= 2: t2dsts[t].append(slug)
-    pair_ents: Dict[Tuple[str, str], List[Tuple[float, str]]] = defaultdict(list)
-    for src, cands in seed_terms.items():
-        used = 0
-        for df_c, t in cands:
-            partners = [dst for dst in t2dsts.get(t, ()) if dst != src]
-            if not partners:
-                continue
-            w = 0.24 + 0.30 * min(1.0, _bm25_idf(df_c, n_docs) / max(1e-6, max_idf))
-            for dst in partners:
-                pair_ents[(src, dst)].append((w, t))
-            used += 1
-            if used >= 10:
-                break
-    return _finalize_hyperedges(pair_ents)
-
-
-# --- Recall Engine (Seed-First 1-Conn SQLite + In-Mem Parity) ---
+# --- Recall Engine (Seed-First 1-Conn SQLite + Relative Top-Gap Dynamic Pruning) ---
 def _recency_factor(valid_from: str, note_type: str, today: datetime.date) -> float:
     if not valid_from or not ISO_DATE_RE.fullmatch(valid_from):
         return 0.92
@@ -1144,12 +980,12 @@ def _hebbian_node_boost(slug: str, activity: dict, now: datetime.datetime) -> fl
     return min(1.35, 1.0 + 0.12 * math.log1p(st) * rec)
 
 
-def _score_seeds(kb_dir: Path, query: str, q_low: str, unique_q: List[str], nodes: Dict[str, dict], bm25: dict, synonym_groups: Sequence[Sequence[str]], scope_branch: Optional[str], embed_cfg: dict) -> Tuple[List[Tuple[str, float]], Dict[str, List[str]], Dict[str, float], List[dict], str]:
+def _score_seeds(query: str, q_low: str, unique_q: List[str], nodes: Dict[str, dict], bm25: dict, synonym_groups: Sequence[Sequence[str]], scope_branch: Optional[str]) -> Tuple[List[Tuple[str, float]], Dict[str, List[str]], List[dict]]:
     n_docs, df = max(1, safe_int(bm25.get("n_docs"), 1)), bm25.get("df", {})
     avg_t, avg_d, avg_b = max(1.0, safe_float(bm25.get("avg_title"), 5.0)), max(1.0, safe_float(bm25.get("avg_desc"), 20.0)), max(1.0, safe_float(bm25.get("avg_body"), 100.0))
     idf_map = {t: _bm25_idf(int(df[t]), n_docs) for t in unique_q if int(df.get(t, 0)) > 0}
     triggered_syn = _expand_query_synonyms(query, q_low, unique_q, synonym_groups, df, n_docs)
-    bm25_raw, matched_terms = {}, {}
+    raw_seeds, matched_terms = {}, {}
 
     if idf_map or triggered_syn:
         total_q_idf = sum(idf_map.values()) + sum(max(g["exp_idfs"].values()) for g in triggered_syn if not g["exact_toks"] and g["exp_idfs"])
@@ -1172,34 +1008,13 @@ def _score_seeds(kb_dir: Path, query: str, q_low: str, unique_q: List[str], node
                     matched.append(f"~{g_hits[0][2]}")
             if score > 0:
                 if slug.lower() in q_low: score *= 1.6
-                bm25_raw[slug] = (score / (3.2 * max(total_q_idf, 3.5))) * (0.45 + 0.55 * min(1.0, matched_idf / max(1e-6, total_q_idf)))
-                matched_terms[slug] = matched
-
-    hybrid_mode, sem_scores, model_vecs = "bm25", {}, {}
-    if embed_cfg["provider"] in ("ollama", "openai"):
-        model_vecs = {s: r["vector"] for s, r in load_vectors(kb_dir).items() if (nd := nodes.get(s)) and not nd.get("is_stub") and r.get("model") == embed_cfg["model"]}
-        if model_vecs:
-            try: q_vec = (embed_texts([query], embed_cfg) or [None])[0]
-            except Exception: q_vec = None
-            if q_vec:
-                hybrid_mode = "semantic+bm25"
-                sem_scores = {s: sv for s, v in model_vecs.items() for sv in (max(0.0, (_cosine_similarity(q_vec, v) - 0.35) / 0.55),) if sv > 0.0}
-
-    raw_seeds = {}
-    for slug in set(bm25_raw) | set(sem_scores):
-        if not (nd := nodes.get(slug)) or nd.get("is_stub"): continue
-        bv, sv = bm25_raw.get(slug, 0.0), sem_scores.get(slug, 0.0)
-        if hybrid_mode == "semantic+bm25" and slug in model_vecs:
-            if bv > 0.0: energy = max(0.65 * bv + 0.35 * sv, 0.85 * sv if sv >= 0.20 else 0.0)
-            elif sv >= 0.20: energy = 0.85 * sv
-            else: continue
-        else:
-            energy = bv
-        if scope_branch:
-            br = nd.get("tree_branch", "")
-            energy *= 1.22 if br == scope_branch else (1.04 if br in ("lessons", "meta") else (0.72 if br.startswith("projects/") else 1.0))
-        if energy >= 0.06: raw_seeds[slug] = energy
-    return sorted(raw_seeds.items(), key=lambda x: -x[1])[:12], matched_terms, sem_scores, triggered_syn, hybrid_mode
+                energy = (score / (3.2 * max(total_q_idf, 3.5))) * (0.45 + 0.55 * min(1.0, matched_idf / max(1e-6, total_q_idf)))
+                if scope_branch:
+                    br = nd.get("tree_branch", "")
+                    energy *= 1.22 if br == scope_branch else (1.04 if br in ("lessons", "meta") else (0.72 if br.startswith("projects/") else 1.0))
+                if energy >= 0.06:
+                    raw_seeds[slug], matched_terms[slug] = energy, matched
+    return sorted(raw_seeds.items(), key=lambda x: -x[1])[:12], matched_terms, triggered_syn
 
 
 def _merge_hyperedges(adj: Dict[str, List[dict]], dyn: Dict[str, List[dict]]) -> Dict[str, List[dict]]:
@@ -1267,7 +1082,7 @@ def _spread_and_score(top_seeds: List[Tuple[str, float]], nodes: Dict[str, dict]
     return scored
 
 
-def _recall_sqlite_seed_first(kb_dir: Path, query: str, q_low: str, unique_q: List[str], synonym_groups: Sequence[Sequence[str]], scope_branch: Optional[str], embed_cfg: dict, has_vectors: bool, hops: int, alpha: float, activity: dict, now: datetime.datetime, conn: Optional[sqlite3.Connection] = None) -> Optional[Tuple[List[dict], str, int, Set[str]]]:
+def _recall_sqlite_seed_first(kb_dir: Path, query: str, q_low: str, unique_q: List[str], synonym_groups: Sequence[Sequence[str]], scope_branch: Optional[str], hops: int, alpha: float, activity: dict, now: datetime.datetime, conn: Optional[sqlite3.Connection] = None) -> Optional[Tuple[List[dict], int, Set[str]]]:
     own, conn = conn is None, conn if conn is not None else _open_ro_db(db_path(kb_dir))
     if conn is None: return None
     try:
@@ -1283,8 +1098,8 @@ def _recall_sqlite_seed_first(kb_dir: Path, query: str, q_low: str, unique_q: Li
             if int(doc_cnt) > 0:
                 df_map[term] = int(doc_cnt)
         active_terms = sorted(df_map, key=lambda t: (df_map[t], t))
-        if not active_terms and not has_vectors:
-            return [], "bm25", n_docs, set(unique_q)
+        if not active_terms:
+            return [], n_docs, set(unique_q)
 
         cand_nids: Set[int] = set()
         for i in range(0, len(active_terms), _FTS5_MATCH_CHUNK):
@@ -1296,32 +1111,30 @@ def _recall_sqlite_seed_first(kb_dir: Path, query: str, q_low: str, unique_q: Li
                 (expr, _FTS5_CANDIDATE_LIMIT),
             ):
                 cand_nids.add(int(rid))
-        if not cand_nids and not has_vectors:
-            return [], "bm25", n_docs, set(unique_q)
+        if not cand_nids:
+            return [], n_docs, set(unique_q)
 
         posts_by_nid: Dict[int, Tuple[Dict[str, int], Dict[str, int], Dict[str, int]]] = {}
-        if active_terms and cand_nids:
-            col_idx = {"title_tok": 0, "desc_tok": 1, "body_tok": 2}
-            for term, doc, col, cnt in _query_batched(
-                conn,
-                "SELECT term, doc, col, COUNT(*) FROM notes_fts_inst WHERE term IN ({ph}) GROUP BY term, doc, col",
-                active_terms,
-            ):
-                nid_i = int(doc)
-                if nid_i in cand_nids and (ci := col_idx.get(col)) is not None:
-                    posts_by_nid.setdefault(nid_i, ({}, {}, {}))[ci][term] = int(cnt)
+        col_idx = {"title_tok": 0, "desc_tok": 1, "body_tok": 2}
+        for term, doc, col, cnt in _query_batched(
+            conn,
+            "SELECT term, doc, col, COUNT(*) FROM notes_fts_inst WHERE term IN ({ph}) GROUP BY term, doc, col",
+            active_terms,
+        ):
+            nid_i = int(doc)
+            if nid_i in cand_nids and (ci := col_idx.get(col)) is not None:
+                posts_by_nid.setdefault(nid_i, ({}, {}, {}))[ci][term] = int(cnt)
 
         seed_nodes, n2s, s2n = {}, {}, {}
         lite_sql = "SELECT id, slug, tree_branch, is_stub, len_title, len_desc, len_body FROM nodes"
-        rows = conn.execute(lite_sql + " WHERE is_stub = 0") if has_vectors else _query_batched(conn, lite_sql + " WHERE id IN ({ph})", list(posts_by_nid))
-        for nid, slug, br, is_stub, lt, ld, lb in rows:
+        for nid, slug, br, is_stub, lt, ld, lb in _query_batched(conn, lite_sql + " WHERE id IN ({ph})", list(posts_by_nid)):
             nid_i = int(nid); n2s[nid_i], s2n[slug] = slug, nid_i
             tt, td, tb = posts_by_nid.get(nid_i, ({}, {}, {}))
             seed_nodes[slug] = {"slug": slug, "tree_branch": br, "is_stub": bool(is_stub), "len_title": int(lt), "len_desc": int(ld), "len_body": int(lb), "t_title": tt, "t_desc": td, "t_body": tb}
 
         bm25 = {"n_docs": n_docs, "avg_title": safe_float(bm25_meta.get("avg_title"), 5.0), "avg_desc": safe_float(bm25_meta.get("avg_desc"), 20.0), "avg_body": safe_float(bm25_meta.get("avg_body"), 100.0), "df": df_map}
-        top_seeds, matched_terms, sem_scores, triggered_syn, hybrid_mode = _score_seeds(kb_dir, query, q_low, unique_q, seed_nodes, bm25, synonym_groups, scope_branch, embed_cfg)
-        if not top_seeds: return [], hybrid_mode, n_docs, set(unique_q)
+        top_seeds, matched_terms, triggered_syn = _score_seeds(query, q_low, unique_q, seed_nodes, bm25, synonym_groups, scope_branch)
+        if not top_seeds: return [], n_docs, set(unique_q)
 
         seed_nids = [s2n[s] for s, _ in top_seeds if s in s2n]
         reached, frontier_nids, fetched, adj_by_id = set(seed_nids), set(seed_nids), set(), defaultdict(list)
@@ -1341,7 +1154,8 @@ def _recall_sqlite_seed_first(kb_dir: Path, query: str, q_low: str, unique_q: Li
             frontier_nids = next_f
 
         strong_nids = [s2n[s] for s, val in top_seeds[:4] if val >= 0.25 and s in s2n]
-        dyn_edges = _build_dynamic_hyperedges_sqlite(conn, strong_nids, n2s, set(unique_q) | {t for g in triggered_syn for t in g["exp_idfs"]}, n_docs, reached)
+        q_exp = set(unique_q) | {t for g in triggered_syn for t in g["exp_idfs"]}
+        dyn_edges = _build_dynamic_hyperedges_sqlite(conn, strong_nids, n2s, q_exp, n_docs, reached)
         full_nodes, stub_mt = {}, []
         for r in _query_batched(conn, f"SELECT {_NODE_COLS} FROM nodes WHERE id IN ({{ph}})", list(reached)):
             nd = _row_to_node(r); n2s[int(r[0])], full_nodes[nd["slug"]] = nd["slug"], nd
@@ -1349,8 +1163,7 @@ def _recall_sqlite_seed_first(kb_dir: Path, query: str, q_low: str, unique_q: Li
         for r in _query_batched(conn, f"SELECT {_NODE_COLS} FROM nodes WHERE slug IN ({{ph}})", [s for s in stub_mt if s not in full_nodes]):
             nd = _row_to_node(r); n2s[int(r[0])], full_nodes[nd["slug"]] = nd["slug"], nd
         adj = {n2s[si]: [{"to": n2s[di], "w": w, "kind": k} for di, w, k in outs if di in n2s] for si, outs in adj_by_id.items() if si in n2s}
-        q_exp = set(unique_q) | {t for g in triggered_syn for t in g["exp_idfs"]}
-        return _spread_and_score(top_seeds, full_nodes, _merge_hyperedges(adj, dyn_edges), superseded_set, activity, matched_terms, sem_scores, q_low, alpha, hops, now), hybrid_mode, n_docs, q_exp
+        return _spread_and_score(top_seeds, full_nodes, _merge_hyperedges(adj, dyn_edges), superseded_set, activity, matched_terms, {}, q_low, alpha, hops, now), n_docs, q_exp
     except (sqlite3.Error, json.JSONDecodeError, ValueError):
         return None
     finally:
@@ -1427,39 +1240,14 @@ def _collect_next_clues_sqlite(
         return []
 
 
-def _collect_next_clues_memory(
-    nodes: Dict[str, dict],
-    df: Dict[str, int],
-    activated_slugs: Sequence[str],
-    excluded_terms: Set[str],
-    n_docs: int,
-    max_clues: int = MAX_CLUES_DEFAULT,
-) -> List[Dict[str, Any]]:
-    if not activated_slugs or n_docs < 2 or max_clues <= 0:
-        return []
-    max_df = min(CLUE_DF_CAP, max(2, int(n_docs * 0.10)))
-    act_counts: Counter = Counter()
-    for slug in activated_slugs:
-        nd = nodes.get(slug)
-        if not nd or nd.get("is_stub"):
-            continue
-        tt, td, tb = nd.get("t_title", {}), nd.get("t_desc", {}), nd.get("t_body", {})
-        for tok in (set(tt) | set(td) | set(tb)):
-            if _is_bridge_entity(tok, excluded_terms) and (tt.get(tok, 0) or td.get(tok, 0) or tb.get(tok, 0) >= 2):
-                act_counts[tok] += 1
-    if not act_counts:
-        return []
-    df_map = {t: int(dc) for t in act_counts if 2 <= (dc := int(df.get(t, 0))) <= max_df}
-    return _rank_next_clues(act_counts, df_map, n_docs, max_clues)
-
-
 def recall_memories(
     kb_dir: Path, query: str, cwd: str = "", top_k: int = DEFAULT_TOP_K, threshold: float = DEFAULT_THRESHOLD,
     alpha: float = DEFAULT_ALPHA, hops: int = DEFAULT_HOPS, graph: Optional[dict] = None, now: Optional[datetime.datetime] = None,
     auto_build: bool = True, conn: Optional[sqlite3.Connection] = None, activity: Optional[dict] = None,
     synonym_groups: Optional[List[List[str]]] = None, project_map: Optional[Dict[str, str]] = None,
-    since: str = "", until: str = "",
+    since: str = "", until: str = "", relative_prune: float = RELATIVE_PRUNE_RATIO,
 ) -> dict:
+    _ = graph
     since_d = _parse_iso_date_arg(since, "since")
     until_d = _parse_iso_date_arg(until, "until")
     if since_d and until_d and since_d > until_d:
@@ -1468,74 +1256,64 @@ def recall_memories(
 
     t0, kb_dir = time.perf_counter(), Path(kb_dir)
     now, unique_q = now or datetime.datetime.now().astimezone(), list(dict.fromkeys(tokenize(query)))
-    empty = lambda mode="bm25", scope=None, toks=None: {
-        "query": query, "tokens": toks or [], "scope_branch": scope, "hybrid_mode": mode, "threshold": threshold,
+    empty = lambda scope=None, toks=None: {
+        "query": query, "tokens": toks or [], "scope_branch": scope, "hybrid_mode": "bm25", "threshold": threshold,
         "date_filter": date_filter, "activated": [], "next_clues": [], "below_gate_top": None,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
     }
     if not query or not query.strip(): return empty()
 
     q_low, syn_groups = query.lower(), synonym_groups if synonym_groups is not None else load_synonyms(kb_dir)
-    embed_cfg = get_embed_config(for_build=False)
-    has_vecs = embed_cfg["provider"] in ("ollama", "openai") and vectors_path(kb_dir).is_file()
-    act = activity if activity is not None else load_activity(kb_dir)
+    act = activity if activity is not None else load_activity(kb_dir, readonly=True)
     scope_branch = None
     if cwd:
         proj, tdir = infer_project_and_target(cwd, kb_dir, project_map if project_map is not None else load_project_map(kb_dir))
         if tdir.startswith("projects/"): scope_branch = f"projects/{proj}"
 
     scored: Optional[List[dict]] = None
-    hybrid_mode, sql_n_docs, sql_excluded = "bm25", 0, set(unique_q)
-    mem_nodes: Optional[Dict[str, dict]] = None
-    mem_df: Dict[str, int] = {}
-    mem_n_docs, mem_excluded = 0, set(unique_q)
-    own_conn = conn is None
-    ro_conn = conn
+    sql_n_docs, sql_excluded = 0, set(unique_q)
+    own_conn, ro_conn = conn is None, conn
     try:
-        if graph is None or graph.get("_sqlite_backed"):
-            if ro_conn is None and db_path(kb_dir).is_file():
-                ro_conn = _open_ro_db(db_path(kb_dir))
-            if ro_conn is not None and (sr := _recall_sqlite_seed_first(kb_dir, query, q_low, unique_q, syn_groups, scope_branch, embed_cfg, has_vecs, hops, alpha, act, now, conn=ro_conn)) is not None:
-                scored, hybrid_mode, sql_n_docs, sql_excluded = sr
-            if scored is None:
-                if (gp := graph_path(kb_dir)).is_file() and isinstance((cand := load_json(gp, None)), dict) and "nodes" in cand:
-                    graph = cand
-                if graph is None or graph.get("_sqlite_backed"):
-                    if not auto_build: return empty(scope=scope_branch, toks=unique_q)
-                    graph = build_brain_graph(kb_dir)
-                    if graph.get("_sqlite_backed"):
-                        if ro_conn is None and db_path(kb_dir).is_file():
-                            ro_conn = _open_ro_db(db_path(kb_dir))
-                        if ro_conn is not None and (sr := _recall_sqlite_seed_first(kb_dir, query, q_low, unique_q, syn_groups, scope_branch, embed_cfg, has_vecs, hops, alpha, act, now, conn=ro_conn)) is not None:
-                            scored, hybrid_mode, sql_n_docs, sql_excluded = sr
+        if ro_conn is None and db_path(kb_dir).is_file():
+            ro_conn = _open_ro_db(db_path(kb_dir))
+        if ro_conn is not None and (sr := _recall_sqlite_seed_first(kb_dir, query, q_low, unique_q, syn_groups, scope_branch, hops, alpha, act, now, conn=ro_conn)) is not None:
+            scored, sql_n_docs, sql_excluded = sr
         if scored is None:
-            assert graph is not None
-            nodes, adj, bm25 = graph["nodes"], graph["adj"], graph["bm25"]
-            top_seeds, matched_terms, sem_scores, triggered_syn, hybrid_mode = _score_seeds(kb_dir, query, q_low, unique_q, nodes, bm25, syn_groups, scope_branch, embed_cfg)
-            if not top_seeds: return empty(mode=hybrid_mode, scope=scope_branch, toks=unique_q)
-            mem_excluded = set(unique_q) | {t for g in triggered_syn for t in g["exp_idfs"]}
-            mem_n_docs = max(1, safe_int(bm25.get("n_docs"), 1))
-            mem_nodes, mem_df = nodes, bm25.get("df", {})
-            dyn = _build_dynamic_hyperedges_memory(nodes, mem_df, [s for s, v in top_seeds[:4] if v >= 0.25], mem_excluded, mem_n_docs)
-            scored = _spread_and_score(top_seeds, nodes, _merge_hyperedges(adj, dyn), set(graph.get("superseded", [])), act, matched_terms, sem_scores, q_low, alpha, hops, now)
+            if not auto_build:
+                return empty(scope=scope_branch, toks=unique_q)
+            if own_conn and ro_conn is not None:
+                ro_conn.close()
+                ro_conn = None
+            build_brain_graph(kb_dir)
+            if db_path(kb_dir).is_file():
+                if not own_conn:
+                    own_conn = True
+                ro_conn = _open_ro_db(db_path(kb_dir))
+            if ro_conn is not None and (sr := _recall_sqlite_seed_first(kb_dir, query, q_low, unique_q, syn_groups, scope_branch, hops, alpha, act, now, conn=ro_conn)) is not None:
+                scored, sql_n_docs, sql_excluded = sr
+        if not scored:
+            return empty(scope=scope_branch, toks=unique_q)
 
         if date_filter:
             scored = [it for it in scored if _matches_date_window(str(it.get("valid_from") or ""), since_d, until_d)]
-        activated = [it for it in scored if it["score"] >= threshold][:top_k]
+        passed = [it for it in scored if it["score"] >= threshold]
+        if passed and relative_prune > 0:
+            cutoff = passed[0]["score"] * relative_prune
+            activated = [
+                it for i, it in enumerate(passed)
+                if i == 0 or it["score"] >= cutoff or it.get("type") == "military-rule"
+            ][:top_k]
+        else:
+            activated = passed[:top_k]
         below = scored[0] if (not activated and scored) else None
         act_slugs = [str(it["slug"]) for it in activated]
-        if act_slugs and ro_conn is not None and sql_n_docs >= 2:
-            next_clues = _collect_next_clues_sqlite(ro_conn, act_slugs, sql_excluded, sql_n_docs)
-        elif act_slugs and mem_nodes is not None and mem_n_docs >= 2:
-            next_clues = _collect_next_clues_memory(mem_nodes, mem_df, act_slugs, mem_excluded, mem_n_docs)
-        else:
-            next_clues = []
+        next_clues = _collect_next_clues_sqlite(ro_conn, act_slugs, sql_excluded, sql_n_docs) if (act_slugs and ro_conn is not None and sql_n_docs >= 2) else []
     finally:
         if own_conn and ro_conn is not None:
             ro_conn.close()
 
     return {
-        "query": query, "tokens": unique_q, "scope_branch": scope_branch, "hybrid_mode": hybrid_mode,
+        "query": query, "tokens": unique_q, "scope_branch": scope_branch, "hybrid_mode": "bm25",
         "threshold": threshold, "date_filter": date_filter, "activated": activated,
         "next_clues": next_clues,
         "below_gate_top": ({"slug": below["slug"], "score": below["score"]} if below else None),
@@ -1729,7 +1507,7 @@ def recall_evidence(
     """Scoped lexical drill-down into sanitized archived transcripts linked by a note (and optional 1-hop neighbors)."""
     t0 = time.perf_counter()
     kb_root = Path(kb_dir).expanduser().resolve()
-    graph = load_or_build_graph(kb_root, conn=conn) if (conn is not None or db_path(kb_root).is_file() or graph_path(kb_root).is_file()) else {"nodes": {}, "adj": {}}
+    graph = load_or_build_graph(kb_root, conn=conn) if (conn is not None or db_path(kb_root).is_file()) else {"nodes": {}, "adj": {}}
     nodes, adj = graph.get("nodes") or {}, graph.get("adj") or {}
     resolved_slug, note_path = _resolve_kb_note_safe(kb_root, slug, nodes)
     src_doc, note_desc = _note_fm_meta(note_path)
@@ -1880,7 +1658,7 @@ def run_claude_hook(kb_dir: Path, payload: dict, top_k: int = DEFAULT_TOP_K, pri
     if os.environ.get("AGENT_DREAM_NO_HOOK") == "1": return None
     prompt = str(payload.get("prompt") or "").strip()
     if len(prompt) < 4 or prompt.startswith("/") or any(m in prompt for m in _SELF_DISTILL_MARKERS): return None
-    if not (db_path(kb_dir).is_file() or graph_path(kb_dir).is_file()): return None
+    if not db_path(kb_dir).is_file(): return None
 
     res = recall_memories(kb_dir, prompt, cwd=str(payload.get("cwd") or ""), top_k=top_k, threshold=neighbor_threshold, auto_build=False)
     items = res.get("activated") or []
@@ -1988,9 +1766,6 @@ def parse_args(argv: Sequence[str]) -> Any:
     sub = ap.add_subparsers(dest="cmd", required=True)
     p_b = sub.add_parser("build")
     p_b.add_argument("--prune", action="store_true"); p_b.add_argument("--mine-transcripts", action="store_true", default=None)
-    eg = p_b.add_mutually_exclusive_group()
-    eg.add_argument("--embed", dest="embed", action="store_true"); eg.add_argument("--no-embed", dest="embed", action="store_false")
-    p_b.set_defaults(embed=None)
     p_r = sub.add_parser("recall"); p_r.add_argument("query")
     for flag, kw in (("--cwd", {"default": ""}), ("--top-k", {"type": int, "default": DEFAULT_TOP_K}), ("--threshold", {"type": float, "default": DEFAULT_THRESHOLD}), ("--alpha", {"type": float, "default": DEFAULT_ALPHA}), ("--hops", {"type": int, "default": DEFAULT_HOPS}), ("--since", {"default": ""}), ("--until", {"default": ""}), ("--explain", {"action": "store_true"}), ("--json", {"action": "store_true"})):
         p_r.add_argument(flag, **kw)
@@ -2034,9 +1809,9 @@ def main(argv: Sequence[str]) -> int:
     args = parse_args(av)
     kb_dir = Path(args.kb_dir).expanduser().resolve() if args.kb_dir else default_kb_dir()
     if args.cmd == "build":
-        g = build_brain_graph(kb_dir, prune=args.prune, embed=args.embed, mine_transcripts=args.mine_transcripts)
+        g = build_brain_graph(kb_dir, prune=args.prune, mine_transcripts=args.mine_transcripts)
         st = g["stats"]
-        extra = (f"\n  mined: {st['mined_transcripts_now']} transcript(s)" if st.get("mined_transcripts_now") else "") + (f"\n  vectors: {st['vectors_cached']} cached ({st['vectors_updated']} updated)" if (st.get("vectors_cached") or st.get("vectors_updated")) else "")
+        extra = f"\n  mined: {st['mined_transcripts_now']} transcript(s)" if st.get("mined_transcripts_now") else ""
         print(f"Built brain graph in {g['build_ms']}ms -> {db_path(kb_dir)}\n  nodes: {st['living_nodes']} living + {st['stub_nodes']} stubs ({st['superseded_nodes']} superseded)\n  edges: {st['edges_total']} total {st['edges_by_kind']}\n  trees: {st['tree_branches']}{extra}")
         return 0
     if args.cmd == "recall":
@@ -2064,9 +1839,8 @@ def main(argv: Sequence[str]) -> int:
         return _run_hook_stdin(kb_dir, args.cmd, getattr(args, "top_k", DEFAULT_TOP_K), getattr(args, "primary_threshold", DEFAULT_HOOK_PRIMARY_THRESHOLD), getattr(args, "neighbor_threshold", DEFAULT_HOOK_NEIGHBOR_THRESHOLD))
     if args.cmd == "stats":
         g = load_or_build_graph(kb_dir)
-        st, act, vecs = g["stats"], load_activity(kb_dir), load_vectors(kb_dir)
+        st, act = g["stats"], load_activity(kb_dir, readonly=True)
         print(f"=== Brain Graph Stats ({g['built_at']}) ===\nNodes: {st['living_nodes']} living, {st['stub_nodes']} stubs, {st['superseded_nodes']} superseded\nEdges: {st['edges_total']} total | {st['edges_by_kind']}\nTrees: {st['tree_branches']}\nHebbian activity: {len(act.get('nodes', {}))} reinforced nodes, {len(act.get('coactivations', {}))} co-activation pairs, {len(act.get('mined_transcripts', []))} mined transcripts")
-        if vecs: print(f"Cached vectors: {len(vecs)}")
         print("Top hub nodes (out-degree):")
         for deg, slug in sorted(((len(v), k) for k, v in g["adj"].items()), reverse=True)[:10]:
             print(f"  - [[{slug}]] (deg={deg})")

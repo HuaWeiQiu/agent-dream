@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import argparse
 import datetime
-import difflib
 import json
 from pathlib import Path
 import re
@@ -129,10 +128,6 @@ def _clean_str_list(val: Any) -> List[str]:
 def _get_fm_field(fields: Dict[str, str], meta: Dict[str, str], name: str) -> str:
     k = dream_yaml.norm_key(name)
     return dream_yaml.clean_scalar(fields[k] if k in fields else meta.get(k, ""))
-
-
-def _count_body_chars(body: str) -> int:
-    return len(_WS_RE.sub("", body))
 
 
 def _sanitize_run_id(run_id: str) -> str:
@@ -386,7 +381,7 @@ def _render_candidate(
         if errs:
             return None, None, errs
         ntype = raw_type or old_type or "case-history"
-        locked = bool(patch["locked"]) if ("locked" in patch and patch["locked"] is not None) else (ntype == "military-rule")
+        locked = dream_io.parse_bool_strict(patch.get("locked"), default=(ntype == "military-rule")) if ("locked" in patch and patch["locked"] is not None) else (ntype == "military-rule")
         fm = _render_frontmatter(
             name=slug, description=desc, note_type=ntype, locked=locked,
             status=str(patch.get("status") or old_status or "").strip(),
@@ -415,7 +410,7 @@ def _render_candidate(
         else:
             desc = new_desc or old_desc or slug
         ntype = raw_type or old_type or "case-history"
-        locked = bool(patch["locked"]) if ("locked" in patch and patch["locked"] is not None) else old_locked
+        locked = dream_io.parse_bool_strict(patch.get("locked"), default=old_locked) if ("locked" in patch and patch["locked"] is not None) else old_locked
         aliases = list(dict.fromkeys(_clean_str_list(_get_fm_field(old_fields, old_meta, "aliases")) + _clean_str_list(patch.get("aliases"))))
         symptoms = list(dict.fromkeys(_clean_str_list(_get_fm_field(old_fields, old_meta, "symptoms")) + _clean_str_list(patch.get("symptoms"))))
         fm = _render_frontmatter(
@@ -463,8 +458,6 @@ def _render_candidate(
         )
         if existing_text is None:
             body = f"# SIM 自进化提案账本\n\n{entry_md}"
-        elif f"### {sim_id}:" in old_body or f"### {sim_id} " in old_body:
-            body = old_body.rstrip() + "\n"
         else:
             neg_marker = "## 负知识账本（Negative Knowledge Ledger — 不可回滚）"
             if neg_marker in old_body:
@@ -486,7 +479,7 @@ def _render_candidate(
         desc = _WS_RE.sub(" ", str(patch.get("description") or _get_fm_field(old_fields, old_meta, "description") or slug)).strip()
         fm = _render_frontmatter(
             name=slug, description=desc, note_type=raw_type or old_type or "decision",
-            locked=bool(patch["locked"]) if ("locked" in patch and patch["locked"] is not None) else old_locked,
+            locked=dream_io.parse_bool_strict(patch.get("locked"), default=old_locked) if ("locked" in patch and patch["locked"] is not None) else old_locked,
             status="superseded", superseded_by=sup_by,
             aliases=_clean_str_list(_get_fm_field(old_fields, old_meta, "aliases")),
             symptoms=_clean_str_list(_get_fm_field(old_fields, old_meta, "symptoms")),
@@ -520,7 +513,7 @@ def _check_governance(existing_text: str, candidate_text: str, rel: str, max_shr
         reasons.append(f"governance: cannot remove locked/military-rule protection on {rel}")
     if old_locked and dream_yaml.is_stub_body(new_body):
         reasons.append(f"governance: cannot replace locked/military-rule note with stub on {rel}")
-    old_chars, new_chars = _count_body_chars(old_body), _count_body_chars(new_body)
+    old_chars, new_chars = dream_yaml.count_body_chars(old_body), dream_yaml.count_body_chars(new_body)
     if old_locked and old_chars > 0 and new_chars < old_chars and new_chars < 10:
         reasons.append(f"governance: locked note shrunk below 10 chars ({old_chars} -> {new_chars}) on {rel}")
     elif old_chars >= 10 and (sh := (old_chars - new_chars) / old_chars) > max_shrink_ratio:
@@ -570,19 +563,7 @@ def _heading_matches(heading_text: str, kind: str, name: str) -> bool:
 
 
 def _non_fence_indices(lines: Sequence[str]) -> List[int]:
-    out, fence_char, fence_len = [], "", 0
-    for i, ln in enumerate(lines):
-        st = ln.strip()
-        if fence_char:
-            if len(st) >= fence_len and set(st) == {fence_char}:
-                fence_char, fence_len = "", 0
-            continue
-        m = dream_io._OPEN_FENCE_RE.match(ln.lstrip())
-        if m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
-            fence_char, fence_len = m.group(1)[0], len(m.group(1))
-            continue
-        out.append(i)
-    return out
+    return [ln_no - 1 for ln_no, _ in dream_io.iter_non_fence_lines("\n".join(lines))]
 
 
 def upsert_index_entries(kb_dir: Path, entries: Sequence[Dict[str, str]], *, dry_run: bool = False) -> int:
@@ -691,18 +672,8 @@ def format_reason_summary(reason_counts: Dict[str, int]) -> str:
 
 
 def _build_unified_diff(rel: str, old_text: Optional[str], new_text: str, *, max_lines: int = 120) -> Dict[str, Any]:
-    old_lines = (old_text or "").splitlines()
-    new_lines = new_text.splitlines()
-    diff_lines = list(
-        difflib.unified_diff(
-            old_lines,
-            new_lines,
-            fromfile=f"a/{rel}" if old_text is not None else "/dev/null",
-            tofile=f"b/{rel}",
-            lineterm="",
-            n=2,
-        )
-    )
+    raw_diff = dream_io.build_unified_diff(rel, old_text, new_text)
+    diff_lines = raw_diff.splitlines()
     added = sum(1 for ln in diff_lines if ln.startswith("+") and not ln.startswith("+++"))
     removed = sum(1 for ln in diff_lines if ln.startswith("-") and not ln.startswith("---"))
     truncated = len(diff_lines) > max_lines
@@ -738,13 +709,34 @@ def _summarize_quarantine_item(rec: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _slug_keys_for_target(rel: str, target_path: Path, patch: Dict[str, Any]) -> Set[str]:
-    keys: Set[str] = {target_path.stem.lower()}
+    """Build exact case-sensitive resolution keys matching validate.LibraryIndex.resolve."""
+    keys: Set[str] = {target_path.stem}
     if rel.endswith(".md"):
-        keys.add(rel[:-3].lower())
+        keys.add(rel[:-3])
+        keys.add(rel)
+    else:
+        keys.add(rel)
     nm = dream_yaml.normalize_slug(str(patch.get("name") or ""))
     if nm:
-        keys.add(nm.lower())
+        keys.add(nm)
     return keys
+
+
+def _planned_ref_match(ref: str, rel: str, target_set: Set[str]) -> Optional[str]:
+    t = dream_yaml.normalize_slug(ref)
+    if not t:
+        return None
+    src_dir = Path(rel).parent.as_posix()
+    t_key = t[:-3] if t.endswith(".md") else t
+    cands = [t] if t.endswith(".md") else [f"{t}.md", t]
+    if src_dir and src_dir != ".":
+        cands.append(f"{src_dir}/{t}" if t.endswith(".md") else f"{src_dir}/{t}.md")
+    if t_key.startswith("kb/"):
+        cands.append(f"{t_key[3:]}.md")
+    for rc in cands:
+        if rc in target_set:
+            return rc
+    return t_key if t_key in target_set else None
 
 
 def _extract_candidate_refs(val_mod: Any, candidate_text: str, rel: str, target_path: Path) -> List[str]:
@@ -780,7 +772,7 @@ def compile_patch_batch(
     t_index, transcript_cache = val_mod.TranscriptIndex(transcript_dir), {}
     applied_files, quarantined_records, index_entries, staged, orig_texts, diffs = [], [], [], {}, {}, []
 
-    with dream_io.file_lock(kb_root / ".dream" / ".compiler.lock"):
+    with dream_io.kb_write_lock(kb_root):
         lib = val_mod.LibraryIndex(val_mod.collect_markdown(kb_root), kb_root)
         planned_slugs: Set[str] = set()
         for patch in valid_batch["patches"]:
@@ -841,12 +833,10 @@ def compile_patch_batch(
                 for ref in _extract_candidate_refs(val_mod, candidate_text, rel, target_path):
                     if lib.resolve(ref, target_path) is not None:
                         continue
-                    ref_low = ref.lower()
-                    ref_tail = ref_low.rsplit("/", 1)[-1]
-                    if ref_low in own_keys or ref_tail in own_keys:
+                    if _planned_ref_match(ref, rel, own_keys) is not None:
                         continue
-                    if ref_low in planned_slugs or ref_tail in planned_slugs:
-                        batch_deps.add(ref_low if ref_low in planned_slugs else ref_tail)
+                    if (hit_dep := _planned_ref_match(ref, rel, planned_slugs)) is not None:
+                        batch_deps.add(hit_dep)
                     else:
                         reasons.append(f"broken_link: [[{ref}]] does not resolve to any existing or batch note")
 
@@ -860,8 +850,8 @@ def compile_patch_batch(
                 "own_keys": own_keys, "batch_deps": batch_deps,
             })
 
-        # Fixed-point convergence: quarantine any ready patch whose cross-patch link target was quarantined
-        dropped_rels: Set[str] = set()
+        # Fixed-point convergence: quarantine only same-rel patches at HIGHER index or broken cross-patch deps
+        dropped_rel_min_idx: Dict[str, int] = {}
         while True:
             live_keys: Set[str] = set()
             for item in ready:
@@ -870,9 +860,14 @@ def compile_patch_batch(
             changed = False
             for item in ready:
                 missing_deps = sorted(d for d in item["batch_deps"] if d not in live_keys)
-                if missing_deps or item["rel"] in dropped_rels:
+                earlier_dropped = (
+                    item["rel"] in dropped_rel_min_idx and int(item["index"]) > dropped_rel_min_idx[item["rel"]]
+                )
+                if missing_deps or earlier_dropped:
                     changed = True
-                    dropped_rels.add(item["rel"])
+                    cur_min = dropped_rel_min_idx.get(item["rel"])
+                    if cur_min is None or int(item["index"]) < cur_min:
+                        dropped_rel_min_idx[item["rel"]] = int(item["index"])
                     extra_reasons = [f"broken_link: [[{d}]] depended on a quarantined batch note" for d in missing_deps]
                     if not extra_reasons:
                         extra_reasons = [f"broken_link: earlier patch on {item['rel']} was quarantined"]
@@ -912,6 +907,9 @@ def compile_patch_batch(
             if not dry_run and write_quarantine:
                 prev = dream_io.load_json(q_path, None)
                 prev_items = prev["quarantined"] if isinstance(prev, dict) and isinstance(prev.get("quarantined"), list) else []
+                if prev_items:
+                    next_idx = max((int(r.get("index", i)) for i, r in enumerate(prev_items) if isinstance(r, dict)), default=-1) + 1
+                    safe_records = [{**r, "index": next_idx + pos} for pos, r in enumerate(safe_records)]
                 dream_io.save_json(
                     q_path,
                     {"version": SCHEMA_VERSION, "run_id": rid, "updated_at": dream_io.now_iso(utc=True), "quarantined": prev_items + safe_records},
@@ -995,29 +993,29 @@ def replay_quarantine(
     rid = _sanitize_run_id(run_id)
     kb_root = Path(kb_dir).expanduser().resolve()
     q_path = _quarantine_dir(kb_root) / f"{rid}.json"
-    raw = dream_io.load_json(q_path, None)
-    if not isinstance(raw, dict) or not isinstance(raw.get("quarantined"), list):
-        raise FileNotFoundError(f"quarantine run not found: {rid}")
-    records = [r for r in raw["quarantined"] if isinstance(r, dict)]
-    wanted: Optional[Set[int]] = set(indices) if indices is not None else None
-    selected: List[Tuple[int, Dict[str, Any]]] = [
-        (pos, rec) for pos, rec in enumerate(records)
-        if wanted is None or int(rec.get("index", pos)) in wanted
-    ]
-    if not selected:
-        raise ValueError(f"no matching quarantine items for run_id={rid} indices={indices}")
+    with dream_io.kb_write_lock(kb_root):
+        raw = dream_io.load_json(q_path, None)
+        if not isinstance(raw, dict) or not isinstance(raw.get("quarantined"), list):
+            raise FileNotFoundError(f"quarantine run not found: {rid}")
+        records = [r for r in raw["quarantined"] if isinstance(r, dict)]
+        wanted: Optional[Set[int]] = set(indices) if indices is not None else None
+        selected: List[Tuple[int, Dict[str, Any]]] = [
+            (pos, rec) for pos, rec in enumerate(records)
+            if wanted is None or int(rec.get("index", pos)) in wanted
+        ]
+        if not selected:
+            raise ValueError(f"no matching quarantine items for run_id={rid} indices={indices}")
 
-    batch = {"version": SCHEMA_VERSION, "patches": [rec.get("patch") for _, rec in selected]}
-    rep = compile_patch_batch(
-        kb_root, batch, rid, max_shrink_ratio=max_shrink_ratio,
-        dry_run=dry_run, include_diff=include_diff, write_quarantine=False,
-    )
-    failed_sub_indices = {int(it["index"]) for it in rep.get("quarantined_items", [])}
-    applied_positions = {pos for sub_i, (pos, _rec) in enumerate(selected) if sub_i not in failed_sub_indices}
+        batch = {"version": SCHEMA_VERSION, "patches": [rec.get("patch") for _, rec in selected]}
+        rep = compile_patch_batch(
+            kb_root, batch, rid, max_shrink_ratio=max_shrink_ratio,
+            dry_run=dry_run, include_diff=include_diff, write_quarantine=False,
+        )
+        failed_sub_indices = {int(it["index"]) for it in rep.get("quarantined_items", [])}
+        applied_positions = {pos for sub_i, (pos, _rec) in enumerate(selected) if sub_i not in failed_sub_indices}
 
-    remaining_count = len(records) - len(applied_positions)
-    if not dry_run and applied_positions:
-        with dream_io.file_lock(kb_root / ".dream" / ".compiler.lock"):
+        remaining_count = len(records) - len(applied_positions)
+        if not dry_run and applied_positions:
             kept: List[Dict[str, Any]] = []
             # Update reasons on still-failing replayed records while keeping untouched records intact
             failed_by_sub = {int(it["index"]): it for it in rep.get("quarantined_items", [])}
@@ -1063,7 +1061,7 @@ def dismiss_quarantine(
     kb_root = Path(kb_dir).expanduser().resolve()
     qdir = _quarantine_dir(kb_root)
     removed_items, removed_runs = 0, 0
-    with dream_io.file_lock(kb_root / ".dream" / ".compiler.lock"):
+    with dream_io.kb_write_lock(kb_root):
         if all_runs:
             if qdir.is_dir():
                 for p in sorted(qdir.glob("*.json")):

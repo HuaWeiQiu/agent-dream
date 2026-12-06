@@ -203,6 +203,59 @@ class DreamCorrectTestCase(unittest.TestCase):
             self.assertTrue(out2["ok"])
             self.assertEqual(out2["applied"], 2)
 
+    def test_step_a_barriers_hyphen_dates_and_apply_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = _seed_kb(Path(tmp))
+            (kb / ".dream" / "transcripts" / "2026-12-01-demo.txt").write_text("port 8080\n", encoding="utf-8")
+            # Override authoritative to use hyphenated valid-from / verified-at
+            auth = kb / "projects" / "demo" / "gateway-port.md"
+            auth.write_text(
+                "---\nname: gateway-port\ndescription: Gateway Port\nmetadata:\n"
+                "  type: decision\n  source-document: 2026-12-01-demo.txt\n"
+                '  source-quote: "port 8080"\n  valid-from: 2026-12-01\n'
+                "  verified-at: 2026-12-01\n  confidence: high\n---\n当前配置：网关默认端口 8080。\n",
+                encoding="utf-8",
+            )
+            guide = kb / "projects" / "demo" / "deploy-guide.md"
+            guide.write_text(
+                guide.read_text(encoding="utf-8")
+                + "\n<!-- multi-line\n网关默认端口 8080\ncomment -->\n"
+                + "行内双反引号 ``示例 网关默认端口 8080 `nested` `` 不应被改写。\n",
+                encoding="utf-8",
+            )
+            plan = dream_correct.build_correction_plan(
+                kb, target="gateway-port", old_text="网关默认端口 8080", new_text="网关默认端口 9090",
+                bump_date=True, today="2026-12-06",
+            )
+            res = dream_correct.apply_correction_plan(kb, plan, run_id="corr-edge", rebuild_brain=False)
+            self.assertTrue(res["ok"], res)
+            auth_after = auth.read_text(encoding="utf-8")
+            self.assertIn("valid-from: 2026-12-06", auth_after)
+            self.assertIn("verified-at: 2026-12-06", auth_after)
+            guide_after = guide.read_text(encoding="utf-8")
+            self.assertIn("<!-- multi-line\n网关默认端口 8080\ncomment -->", guide_after)
+            self.assertIn("``示例 网关默认端口 8080 `nested` ``", guide_after)
+            self.assertIn("详见 [[gateway-port]]", guide_after)
+
+            # Reject authoritative target that carries superseded-by
+            old_sup = kb / "projects" / "demo" / "old-design.md"
+            old_sup.write_text(
+                "---\nname: old-design\ndescription: Old\nmetadata:\n  type: decision\n"
+                "  superseded-by: [[gateway-port]]\n  valid-from: 2026-11-01\n  confidence: high\n---\n网关默认端口 8080\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                dream_correct.build_correction_plan(kb, target="old-design", old_text="8080", new_text="9090")
+
+            # apply_correction_plan must reject .dream/, stub, or PROTECTED_REVIEW mutations
+            for bad_rel in (".dream/always-on.env", "projects/demo/port-military-rule.md", "_index.md"):
+                bad_plan = {
+                    "schema_version": dream_correct.PLAN_SCHEMA_VERSION,
+                    "mutations": [{"rel": bad_rel, "role": "RESTATEMENT", "new_text": "tampered"}],
+                }
+                with self.assertRaises(ValueError):
+                    dream_correct.apply_correction_plan(kb, bad_plan, rebuild_brain=False)
+
 
 if __name__ == "__main__":
     unittest.main()

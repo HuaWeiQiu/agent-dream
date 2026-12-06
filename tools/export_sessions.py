@@ -43,8 +43,8 @@ DEFAULT_MAX_SINGLE_SESSION_TOKENS = default_int("MAX_SINGLE_SESSION_TOKENS")
 default_kb_dir = resolve_kb_dir
 
 SELF_DISTILL_MARKERS = (
-    "你是记忆维护与组织代理", "你是记忆目录收尾员",
-    "prompts/analyzer.zh.md", "prompts/organizer.zh.md",
+    "你是记忆维护与组织代理", "你是记忆目录收尾员", "你是**无状态、只读**的记忆提取器",
+    "prompts/extractor_ir.zh.md", "prompts/analyzer.zh.md", "prompts/organizer.zh.md",
     "analyzer_system.md", "organizer_system.md",
 )
 API_ERROR_PATTERNS = (

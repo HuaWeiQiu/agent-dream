@@ -139,18 +139,14 @@ class RunConfig:
     max_single_session_tokens: str = "25000"
     max_bytes: str = "120000"
     dream_runner: str = "auto"
-    distill_mode: str = "legacy"
+    distill_mode: str = "compiler"
     analyzer_runner: str = "auto"
-    organizer_runner: str = "auto"
     analyzer_model: str = ""
-    organizer_model: str = ""
     http_url: str = "http://127.0.0.1:3425/v1/chat/completions"
     http_key: str = ""
     http_max_turns: int = 36
     analyzer_max_budget_usd: str = "10.00"
-    organizer_max_budget_usd: str = "10.00"
     analyzer_timeout_sec: int = 900
-    organizer_timeout_sec: int = 900
     analyzer_concurrency: int = 2
     max_consecutive_failures: int = 5
     max_shrink_ratio: str = "0.25"
@@ -159,11 +155,6 @@ class RunConfig:
     preflight_timeout_sec: int = 90
     preflight_budget_usd: str = "0.50"
     heartbeat_thread: str = ""
-    embed_provider: str = "off"
-    embed_model: str = "bge-m3"
-    embed_url: str = "http://127.0.0.1:11434/api/embed"
-    embed_api_key: str = ""
-    embed_timeout_ms: str = "150"
     basic_memory_reindex: bool = False
     transcript_compress_days: int = 30
     transcript_delete_days: int = 90
@@ -177,10 +168,9 @@ class RunConfig:
         env, d = _load_merged_env(kb_dir), dream_config.DEFAULTS
         g = lambda k, dv="": env[k] if env.get(k) else dv
         gi = lambda k, dv, lo=0: max(lo, dream_io.safe_int(g(k, d.get(k, str(dv))), dv))
-        dr, ep = g("DREAM_RUNNER", "auto"), g("DREAM_EMBED_PROVIDER", "off")
-        eurl = g("DREAM_EMBED_URL", "https://api.openai.com/v1/embeddings" if ep == "openai" else "http://127.0.0.1:11434/api/embed")
+        dr = g("DREAM_RUNNER", "auto")
         child_env = {k: v for k, v in env.items() if k != "DREAM_HTTP_KEY"}
-        child_env.update({"KB_DIR": str(kb_dir), "DREAM_EMBED_PROVIDER": ep, "DREAM_EMBED_MODEL": g("DREAM_EMBED_MODEL", "bge-m3"), "DREAM_EMBED_URL": eurl, "DREAM_EMBED_API_KEY": g("DREAM_EMBED_API_KEY", ""), "DREAM_EMBED_TIMEOUT_MS": g("DREAM_EMBED_TIMEOUT_MS", "150")})
+        child_env["KB_DIR"] = str(kb_dir)
         return cls(
             kb_dir=kb_dir, script_dir=script_dir, repo_dir=script_dir.parent, env=child_env, dry_run=dry_run, force=force, mode=mode, preview_transcript=preview_transcript,
             dream_sources=g("DREAM_SOURCES", d["DREAM_SOURCES"]), min_hours=g("MIN_HOURS", d["MIN_HOURS"]),
@@ -188,19 +178,16 @@ class RunConfig:
             min_new_sessions=gi("MIN_NEW_SESSIONS", 1), min_new_tokens=gi("MIN_NEW_TOKENS", 1500),
             max_sessions=g("MAX_SESSIONS", d["MAX_SESSIONS"]), max_est_tokens=g("MAX_EST_TOKENS", d["MAX_EST_TOKENS"]),
             max_single_session_tokens=g("MAX_SINGLE_SESSION_TOKENS", d["MAX_SINGLE_SESSION_TOKENS"]), max_bytes=g("MAX_BYTES", d["MAX_BYTES"]),
-            dream_runner=dr, distill_mode=g("DREAM_DISTILL_MODE", "legacy").strip().lower(),
-            analyzer_runner=g("ANALYZER_RUNNER", dr), organizer_runner=g("ORGANIZER_RUNNER", dr),
-            analyzer_model=env.get("ANALYZER_MODEL") or "", organizer_model=env.get("ORGANIZER_MODEL") or "",
+            dream_runner=dr, distill_mode="compiler",
+            analyzer_runner=g("ANALYZER_RUNNER", dr), analyzer_model=env.get("ANALYZER_MODEL") or "",
             http_url=g("DREAM_HTTP_URL", "http://127.0.0.1:3425/v1/chat/completions"), http_key=env.get("DREAM_HTTP_KEY") or "",
             http_max_turns=gi("DREAM_HTTP_MAX_TURNS", 36, 1),
-            analyzer_max_budget_usd=g("ANALYZER_MAX_BUDGET_USD", "10.00"), organizer_max_budget_usd=g("ORGANIZER_MAX_BUDGET_USD", "10.00"),
-            analyzer_timeout_sec=gi("ANALYZER_TIMEOUT_SEC", 900, 1), organizer_timeout_sec=gi("ORGANIZER_TIMEOUT_SEC", 900, 1),
+            analyzer_max_budget_usd=g("ANALYZER_MAX_BUDGET_USD", "10.00"),
+            analyzer_timeout_sec=gi("ANALYZER_TIMEOUT_SEC", 900, 1),
             analyzer_concurrency=gi("ANALYZER_CONCURRENCY", 2, 1), max_consecutive_failures=gi("MAX_CONSECUTIVE_FAILURES", 5),
             max_shrink_ratio=g("MAX_SHRINK_RATIO", "0.25"), dream_notify=g("DREAM_NOTIFY", "1") == "1",
             preflight_models=g("DREAM_PREFLIGHT_MODELS", "1") == "1", preflight_timeout_sec=gi("DREAM_PREFLIGHT_TIMEOUT_SEC", 90, 1),
             preflight_budget_usd=g("DREAM_PREFLIGHT_BUDGET_USD", "0.50"), heartbeat_thread=env.get("HEARTBEAT_THREAD") or "",
-            embed_provider=ep, embed_model=child_env["DREAM_EMBED_MODEL"], embed_url=eurl,
-            embed_api_key=child_env["DREAM_EMBED_API_KEY"], embed_timeout_ms=child_env["DREAM_EMBED_TIMEOUT_MS"],
             basic_memory_reindex=g("DREAM_BASIC_MEMORY_REINDEX", "0").strip().lower() in ("1", "true", "on", "yes"),
             transcript_compress_days=gi("TRANSCRIPT_COMPRESS_DAYS", 30), transcript_delete_days=gi("TRANSCRIPT_DELETE_DAYS", 90),
         )
@@ -268,7 +255,7 @@ class DreamOrchestrator:
     log_file: Optional[Path] = None
     run_tmp_dir: Optional[Path] = None
     runner_analyzer: str = ""
-    runner_organizer: str = ""
+    runner_organizer: str = "compiler"
     snapshot_taken: bool = False
     rolled_back: bool = False
     lock_owned: bool = False
@@ -296,7 +283,7 @@ class DreamOrchestrator:
             "run_id": self.run_ts, "status": status, "message": message,
             "duration_sec": max(0, int(time.time() - self.run_start_ts)) if self.run_start_ts else 0,
             "analyzer": {"runner": self.runner_analyzer, "model": self.cfg.analyzer_model},
-            "organizer": {"runner": self.runner_organizer, "model": self.cfg.organizer_model},
+            "organizer": {"runner": "compiler", "model": ""},
             "analyzed_ok": analyzed_ok, "analyzed_fail": analyzed_fail, "validated_files": validated_files,
             "rolled_back": self.rolled_back, "sim_open": sim_open,
             "log_file": str(self.log_file) if self.log_file else "", "stage_sec": dict(self.stage_sec),
@@ -473,13 +460,15 @@ class DreamOrchestrator:
 
     # ---- Runner resolution & command builder ----
     def resolve_runner(self, role: str) -> str:
-        want, path_val = (self.cfg.analyzer_runner if role == "analyzer" else self.cfg.organizer_runner), self.cfg.env.get("PATH")
+        _ = role
+        want, path_val = self.cfg.analyzer_runner, self.cfg.env.get("PATH")
         if want != "auto":
             return "http" if want == "http" else (want if shutil.which(want, path=path_val) else "")
         return next((c for c in ("claude", "codex", "kimi") if shutil.which(c, path=path_val)), "")
 
     def runner_for_role(self, role: str) -> str:
-        return self.runner_organizer if role == "organizer" else self.runner_analyzer
+        _ = role
+        return self.runner_analyzer
 
     def _build_http_cmd(self, model: str, timeout_sec: int, extra_args: Sequence[str]) -> Tuple[List[str], Dict[str, str]]:
         return (
@@ -488,32 +477,25 @@ class DreamOrchestrator:
         )
 
     def _build_runner_cmd(
-        self, role: str, model: str, budget: str, prompt_text: str, *, probe: bool = False, job_idx: int = 0, read_only: bool = False
+        self, role: str, model: str, budget: str, prompt_text: str, *, probe: bool = False, job_idx: int = 0, read_only: bool = True
     ) -> Tuple[Optional[List[str]], Optional[Path], Dict[str, str], Optional[str], float, Optional[str]]:
+        _ = read_only
         runner, env = self.runner_for_role(role), dict(self.cfg.env)
-        is_ro = read_only or (not probe and role == "analyzer" and self.cfg.distill_mode == "compiler")
-        tmo = float(self.cfg.preflight_timeout_sec if probe else (self.cfg.organizer_timeout_sec if role == "organizer" else self.cfg.analyzer_timeout_sec))
+        tmo = float(self.cfg.preflight_timeout_sec if probe else self.cfg.analyzer_timeout_sec)
         if runner == "claude":
-            if probe:
-                cl_mode = ["--output-format", "text"]
-            elif is_ro:
-                cl_mode = ["--allowed-tools", "Read,Glob,Grep", "--add-dir", str(self.cfg.kb_dir)]
-            else:
-                cl_mode = ["--permission-mode", "acceptEdits", "--allowed-tools", "Read,Edit,Write,Glob,Grep", "--add-dir", str(self.cfg.kb_dir)]
+            cl_mode = ["--output-format", "text"] if probe else ["--allowed-tools", "Read,Glob,Grep", "--add-dir", str(self.cfg.kb_dir)]
             cmd = ["claude", "-p", "--no-session-persistence"] + cl_mode + (["--max-budget-usd", budget] if _budget_is_nonzero(budget) else []) + (["--model", model] if model else [])
             env["AGENT_DREAM_NO_HOOK"] = "1"
             return cmd, (None if probe else self.cfg.kb_dir), env, prompt_text, tmo, None
         if runner == "codex":
-            cmd = ["codex", "exec"] + ([] if probe else ["-C", str(self.cfg.kb_dir)]) + ["--skip-git-repo-check", "-s", "read-only" if (probe or is_ro) else "workspace-write"] + (["-m", model] if model else []) + ["-"]
+            cmd = ["codex", "exec"] + ([] if probe else ["-C", str(self.cfg.kb_dir)]) + ["--skip-git-repo-check", "-s", "read-only"] + (["-m", model] if model else []) + ["-"]
             return cmd, None, env, prompt_text, tmo, None
         if runner == "kimi":
-            cmd = ["kimi", "-y"] + ([] if probe else ["--add-dir", str(self.cfg.kb_dir)]) + (["-m", model] if model else [])
+            cmd = ["kimi", "--plan"] + ([] if probe else ["--add-dir", str(self.cfg.kb_dir)]) + (["-m", model] if model else [])
             return cmd, self.cfg.kb_dir, env, prompt_text, tmo, None
         if runner == "http":
             if not model: return None, None, env, None, tmo, "http runner requires model"
-            extra = ["--probe-tools"] if probe else ["--kb-dir", str(self.cfg.kb_dir), "--max-turns", str(self.cfg.http_max_turns)]
-            if not probe and is_ro:
-                extra.append("--read-only")
+            extra = ["--probe-tools"] if probe else ["--kb-dir", str(self.cfg.kb_dir), "--max-turns", str(self.cfg.http_max_turns), "--read-only"]
             if not probe and self.run_tmp_dir and self.run_tmp_dir.is_dir():
                 extra += ["--usage-file", str(self.run_tmp_dir / f"usage-{role}-{job_idx}-{os.getpid()}.json")]
             cmd, http_env = self._build_http_cmd(model, int(tmo), extra)
@@ -580,8 +562,8 @@ class DreamOrchestrator:
     def cmd_status(self) -> int:
         c = self.cfg
         print(f"=== agent-dream Always-On Status ===\nKB_DIR:   {c.kb_dir}\nREPO_DIR: {c.repo_dir}\nENV_FILE: {c.env_file} ({'present' if c.env_file.is_file() else 'default'})")
-        print(f"ANALYZER: {c.analyzer_runner}/{c.analyzer_model or '<default>'}   ORGANIZER: {c.organizer_runner}/{c.organizer_model or '<default>'}   DISTILL: {c.distill_mode}")
-        if "http" in (c.analyzer_runner, c.organizer_runner):
+        print(f"ANALYZER: {c.analyzer_runner}/{c.analyzer_model or '<default>'}   COMPILER: deterministic   DISTILL: compiler")
+        if c.analyzer_runner == "http":
             print(f"HTTP:     {c.http_url} (key={'set' if c.http_key else 'none'}, max_turns={c.http_max_turns})")
         print(f"PREFLIGHT: on (timeout={c.preflight_timeout_sec}s budget=${c.preflight_budget_usd})" if c.preflight_models else "PREFLIGHT: off")
         pid_s = "?"
@@ -658,7 +640,7 @@ class DreamOrchestrator:
                 print("提示：可先运行 `dream_gate.sh export` 导出新会话，或使用 `dream_always_on.sh --preview-compiler=<文件名>` 指定已有 transcript 试跑。")
                 return 0
         self.runner_analyzer = self.resolve_runner("analyzer")
-        if self.runner_analyzer in ("none", "invalid"):
+        if not self.runner_analyzer or self.runner_analyzer in ("none", "invalid"):
             print("ERROR: 未检测到可用 runner（请安装 claude/codex/kimi 或配置 DREAM_RUNNER=http）", file=sys.stderr)
             return 1
         if self.runner_analyzer == "http" and not c.analyzer_model:
@@ -708,7 +690,7 @@ class DreamOrchestrator:
         if not self.cfg.preflight_models: self.log.info("model preflight disabled (DREAM_PREFLIGHT_MODELS=0)"); return True
         t0, probe_results, seen, failed = time.time(), {}, set(), False
         self.log.info("--- Model Preflight ---")
-        roles = (("analyzer", self.cfg.analyzer_model),) if self.cfg.distill_mode == "compiler" else (("analyzer", self.cfg.analyzer_model), ("organizer", self.cfg.organizer_model))
+        roles = (("analyzer", self.cfg.analyzer_model),)
         for role, model in roles:
             key = (self.runner_for_role(role), model or "<default>")
             if key not in seen:
@@ -784,11 +766,9 @@ class DreamOrchestrator:
     # ---- Stages: analyze, validate, post-commit ----
     def _stage_analyze(self, pending_files: List[str]) -> Tuple[List[str], List[str]]:
         c, t0 = self.cfg, time.time()
-        is_compiler = c.distill_mode == "compiler"
-        prompt_name = "extractor_ir.zh.md" if is_compiler else "analyzer.zh.md"
-        tmpl = (c.repo_dir / "prompts" / prompt_name).read_text(encoding="utf-8")
+        tmpl = (c.repo_dir / "prompts" / "extractor_ir.zh.md").read_text(encoding="utf-8")
         self._last_analyzer_outputs = {}
-        self.log.info(f"analyzer_concurrency={c.analyzer_concurrency} pending_files={len(pending_files)} distill_mode={c.distill_mode}")
+        self.log.info(f"analyzer_concurrency={c.analyzer_concurrency} pending_files={len(pending_files)} distill_mode=compiler")
         groups: Dict[str, List[Tuple[int, str, Path]]] = {}
         for idx, fn in enumerate(pending_files, 1):
             tpath = c.dream_dir / "transcripts" / fn
@@ -802,11 +782,7 @@ class DreamOrchestrator:
             neg_sim_ctx = ""
 
         def _exec_one(jidx: int, fn: str, tpath: Path, stream: bool) -> Tuple[int, str, int, str, str]:
-            suffix = (
-                f"\n\n现在开始执行：只读分析 {tpath}，共享记忆目录在 {c.kb_dir}。严禁直接修改任何文件，仅输出 PatchBatch v1 JSON。\n"
-                if is_compiler
-                else f"\n\n现在开始执行：只处理 {tpath}，共享记忆目录在 {c.kb_dir}。严禁修改知识库目录之外的任何文件。\n"
-            )
+            suffix = f"\n\n现在开始执行：只读分析 {tpath}，共享记忆目录在 {c.kb_dir}。严禁直接修改任何文件，仅输出 PatchBatch v1 JSON。\n"
             prompt = (
                 tmpl.replace("{transcript_path}", str(tpath))
                 .replace("{mem_dir}", str(c.kb_dir))
@@ -908,9 +884,6 @@ class DreamOrchestrator:
 
     def run(self) -> int:
         c = self.cfg
-        if c.distill_mode not in ("legacy", "compiler"):
-            print(f"ERROR: invalid DREAM_DISTILL_MODE={c.distill_mode!r} (expected 'legacy' or 'compiler')", file=sys.stderr)
-            return 2
         c.dream_dir.mkdir(parents=True, exist_ok=True); c.logs_dir.mkdir(parents=True, exist_ok=True)
         if c.mode == "status": return self.cmd_status()
         if c.mode == "reset_breaker": return self.cmd_reset_breaker()
@@ -942,28 +915,25 @@ class DreamOrchestrator:
         if pending_count == 0 and (new_sessions < c.min_new_sessions or new_tokens < c.min_new_tokens):
             return self._exit_idle("idle_below_threshold", f"sessions={new_sessions} tokens={new_tokens}", f"IDLE below-threshold (sessions={new_sessions}<{c.min_new_sessions} or tokens={new_tokens}<{c.min_new_tokens})", preflight_extra)
         self.runner_analyzer = self.resolve_runner("analyzer")
-        self.runner_organizer = "compiler" if c.distill_mode == "compiler" else self.resolve_runner("organizer")
-        req_roles = (
-            (("analyzer", self.runner_analyzer, c.analyzer_runner, c.analyzer_model, "glm-5.3-flash"),)
-            if c.distill_mode == "compiler"
-            else (
-                ("analyzer", self.runner_analyzer, c.analyzer_runner, c.analyzer_model, "glm-5.3-flash"),
-                ("organizer", self.runner_organizer, c.organizer_runner, c.organizer_model, "glm-5.3"),
-            )
-        )
-        for role, resolved, want, model, example in req_roles:
-            if not resolved:
-                print(f"ERROR: {role} runner not found ({role.upper()}_RUNNER={want}; need claude/codex/kimi/http)", file=sys.stderr)
-                if role == "analyzer" and want == "auto": self.write_status("error_no_runner", "no headless runner (claude/codex/kimi) in PATH")
-                return 1
-            if resolved == "http" and not model:
-                print(f"ERROR: {role.upper()}_RUNNER=http requires {role.upper()}_MODEL (e.g. {example})", file=sys.stderr); return 1
+        self.runner_organizer = "compiler"
+        if not self.runner_analyzer:
+            print(f"ERROR: analyzer runner not found (ANALYZER_RUNNER={c.analyzer_runner}; need claude/codex/kimi/http)", file=sys.stderr)
+            if c.analyzer_runner == "auto": self.write_status("error_no_runner", "no headless runner (claude/codex/kimi) in PATH")
+            return 1
+        if self.runner_analyzer == "http" and not c.analyzer_model:
+            print("ERROR: ANALYZER_RUNNER=http requires ANALYZER_MODEL (e.g. glm-5.3-flash)", file=sys.stderr); return 1
         if c.dry_run:
-            print(f"WOULD_RUN analyzer={self.runner_analyzer}/{c.analyzer_model or '<default>'} organizer={self.runner_organizer}/{c.organizer_model or '<default>'} pending={pending_count} new_sessions={new_sessions} new_tokens={new_tokens}"); return 0
+            print(f"WOULD_RUN analyzer={self.runner_analyzer}/{c.analyzer_model or '<default>'} compiler=deterministic pending={pending_count} new_sessions={new_sessions} new_tokens={new_tokens}"); return 0
         if not self.acquire_lock(): return 0
 
         def _sig_handler(signum: int, _frame: Any) -> None:
-            for p in list(self._active_procs): _kill_proc_group(p, signal.SIGTERM)
+            for _ in range(3):
+                try:
+                    procs_snap = list(self._active_procs)
+                    break
+                except RuntimeError:
+                    procs_snap = []
+            for p in procs_snap: _kill_proc_group(p, signal.SIGTERM)
             raise SystemExit(128 + signum)
         in_main = threading.current_thread() is threading.main_thread()
         prev_term = signal.signal(signal.SIGTERM, _sig_handler) if in_main else None
@@ -1045,7 +1015,7 @@ class DreamOrchestrator:
         self.run_ts, self.run_start_ts = datetime.datetime.now().strftime("%Y-%m-%d-%H%M%S"), time.time()
         self.log_file = c.logs_dir / f"dream-{self.run_ts}.log"; self.log.open_log(self.log_file)
         self.log.info(f"=== Always-On Dream Wakeup ({self.run_ts}) ===")
-        self.log.info(f"analyzer={self.runner_analyzer}/{c.analyzer_model or '<default>'} organizer={self.runner_organizer}/{c.organizer_model or '<default>'} distill_mode={c.distill_mode}")
+        self.log.info(f"analyzer={self.runner_analyzer}/{c.analyzer_model or '<default>'} distill_mode=compiler")
         self.log.info(f"pending_before={pending_count} preflight_sessions={new_sessions} preflight_tokens={new_tokens}")
         self.cleanup_stale_snapshots(i_hold_lock=True)
         pending_files: List[str] = []
@@ -1066,7 +1036,7 @@ class DreamOrchestrator:
         baseline_fps, has_gov = _snapshot_md_fingerprints(c.kb_dir), (c.script_dir / "dream_governance.py").is_file()
         if has_gov:
             self.log.info(f"--- Snapshot (run_id={self.run_ts}) ---")
-            if self._run_py_tool("dream_governance.py", ["--kb-dir", str(c.kb_dir), "snapshot", "--run-id", self.run_ts], stream_to_log=True)[0] != 0:
+            if self._run_py_tool("dream_governance.py", ["--kb-dir", str(c.kb_dir), "snapshot", "--run-id", self.run_ts, "--owner-pid", str(os.getpid())], stream_to_log=True)[0] != 0:
                 return self._abort_stage("governance_failed", f"governance snapshot failed for run {self.run_ts}", f"ERROR: Governance snapshot failed for run {self.run_ts}; aborting before Analyzer.")
             self.snapshot_taken = True
         analyzed_ok, analyzed_fail = self._stage_analyze(pending_files)
@@ -1074,25 +1044,12 @@ class DreamOrchestrator:
             return self._abort_stage("analyzer_failed", f"0/{len(pending_files)} transcripts analyzed", "ERROR: All analyzer runs failed; keeping pending.json intact.", analyzed_fail=len(analyzed_fail))
         compiler_stats: Optional[Dict[str, int]] = None
         self._last_compiler_detail: Optional[Dict[str, Any]] = None
-        if c.distill_mode == "compiler":
-            t_org = time.time()
-            analyzed_ok, analyzed_fail, compiler_stats, comp_err = self._stage_compile(analyzed_ok, analyzed_fail)
-            self.stage_sec["organize"] = max(0, int(time.time() - t_org))
-            if comp_err is not None:
-                st_code, err_msg = comp_err
-                return self._abort_stage(st_code, err_msg, f"ERROR: {err_msg}; rolling back snapshot.", analyzed_ok=len(analyzed_ok), analyzed_fail=len(analyzed_fail), compiler=compiler_stats)
-            self.log.info("--- Organizer (skipped in compiler mode) ---")
-        else:
-            t_org = time.time(); self.log.info("--- Organizer ---")
-            org_prompt = (c.repo_dir / "prompts" / "organizer.zh.md").read_text(encoding="utf-8").replace("{mem_dir}", str(c.kb_dir))
-            analyzer_touched = _diff_touched_md(c.kb_dir, baseline_fps, exclude_index=True)
-            if analyzer_touched:
-                org_prompt += "\n\n本轮并发分析员新建/改动的笔记清单（请确保它们均已在 `_index.md` 收录且符合 ≤200 字节指针卡约束）：\n" + "\n".join(f"- {os.path.relpath(str(p), str(c.kb_dir))}" for p in analyzer_touched)
-            org_prompt += f"\n\n现在开始整理共享记忆目录 {c.kb_dir}。严禁修改知识库目录之外的任何文件。\n"
-            rc_org, _ = self.run_llm_prompt("organizer", c.organizer_model, c.organizer_max_budget_usd, org_prompt, job_idx=0, stream_to_log=True)
-            self.stage_sec["organize"] = max(0, int(time.time() - t_org))
-            if rc_org != 0:
-                return self._abort_stage("organizer_failed", "organizer returned non-zero", "ERROR: Organizer failed; keeping pending.json intact.", analyzed_ok=len(analyzed_ok), analyzed_fail=len(analyzed_fail))
+        t_org = time.time()
+        analyzed_ok, analyzed_fail, compiler_stats, comp_err = self._stage_compile(analyzed_ok, analyzed_fail)
+        self.stage_sec["organize"] = max(0, int(time.time() - t_org))
+        if comp_err is not None:
+            st_code, err_msg = comp_err
+            return self._abort_stage(st_code, err_msg, f"ERROR: {err_msg}; rolling back snapshot.", analyzed_ok=len(analyzed_ok), analyzed_fail=len(analyzed_fail), compiler=compiler_stats)
         sim_open = 0
         if (c.kb_dir / "meta" / "sim-proposals.md").is_file():
             with contextlib.suppress(Exception):

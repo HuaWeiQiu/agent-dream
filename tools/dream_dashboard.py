@@ -19,7 +19,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from dream_config import parse_env_file, resolve_kb_dir  # noqa: E402
-from dream_io import atomic_write_text, collect_md_files, is_within, load_json, now_iso, parse_iso_dt, pid_alive  # noqa: E402
+from dream_io import atomic_write_text, collect_md_files, is_within, iter_non_fence_lines, load_json, now_iso, parse_iso_dt, pid_alive  # noqa: E402
 import dream_store  # noqa: E402
 
 _CSP_HEADER = (
@@ -30,7 +30,7 @@ _LAUNCHD_CACHE: Dict[str, Any] = {"ts": 0.0, "val": None}
 _LAUNCHD_TTL_SEC = 30.0
 _FAIL_STATUSES = frozenset({
     "analyzer_failed", "organizer_failed", "validation_failed",
-    "governance_failed", "model_unavailable", "error_no_runner",
+    "governance_failed", "model_unavailable", "error_no_runner", "mark_done_failed",
 })
 CONFIG_EDITABLE = {
     "DREAM_DISTILL_MODE", "DREAM_RUNNER", "ANALYZER_RUNNER", "ORGANIZER_RUNNER", "ANALYZER_MODEL", "ORGANIZER_MODEL",
@@ -182,7 +182,7 @@ def _index_entry_lengths(kb: Path) -> Dict[str, Any]:
     if not idx.is_file():
         return {"exists": False}
     total = over = longest = 0
-    for line in idx.read_text(encoding="utf-8", errors="replace").splitlines():
+    for _, line in iter_non_fence_lines(idx.read_text(encoding="utf-8", errors="replace")):
         s = line.lstrip()
         if s.startswith("- [["):
             total += 1
@@ -299,7 +299,7 @@ def _distill_config(kb: Path) -> Dict[str, Any]:
     g = parse_env_file(kb / ".dream" / "always-on.env", env={}).get
     dr = g("DREAM_RUNNER") or "auto"
     ar, orr = g("ANALYZER_RUNNER") or dr, g("ORGANIZER_RUNNER") or dr
-    dm = (g("DREAM_DISTILL_MODE") or "legacy").strip().lower()
+    dm = (g("DREAM_DISTILL_MODE") or "compiler").strip().lower()
     return {
         "distill_mode": dm if dm in _VALID_DISTILL_MODE else "legacy",
         "default_runner": dr,
@@ -414,10 +414,11 @@ def notes_of(kb: Path, project: str, limit: int = 200) -> List[Dict[str, str]]:
         return []
     out: List[Dict[str, str]] = []
     in_sec = False
-    for line in idx.read_text(encoding="utf-8", errors="replace").splitlines():
+    for _, line in iter_non_fence_lines(idx.read_text(encoding="utf-8", errors="replace")):
         if line.startswith("## "):
             core = re.sub(r"[（(].*$", "", line[3:].strip()).strip().rstrip("/")
-            name = core.split(": ", 1)[1].strip() if ": " in core else core
+            parts = re.split(r"[:：]", core, maxsplit=1)
+            name = parts[1].strip() if len(parts) == 2 else core
             in_sec = name == project or core == project
         elif in_sec and line.lstrip().startswith("- [["):
             m = re.match(r"-\s*\[\[([^\]]+)\]\]\s*(?:—|-|–)?\s*(.*)", line.lstrip())
@@ -435,15 +436,9 @@ def graph_data(kb: Path) -> Dict[str, Any]:
     try:
         import dream_brain
         g = dream_brain.load_graph_from_sqlite(kb_root, include_postings=False)
-        if g is None:
-            gp = dream_brain.graph_path(kb_root)
-            if gp.is_file():
-                cand = load_json(gp, None)
-                if isinstance(cand, dict) and "nodes" in cand:
-                    g = cand
         if not isinstance(g, dict) or not g.get("nodes"):
             return empty
-        act = dream_brain.load_activity(kb_root)
+        act = dream_brain.load_activity(kb_root, readonly=True)
         act_nodes = act.get("nodes") if isinstance(act, dict) and isinstance(act.get("nodes"), dict) else {}
     except Exception:
         return empty

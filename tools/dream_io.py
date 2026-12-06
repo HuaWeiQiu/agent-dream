@@ -6,6 +6,8 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import datetime
+import difflib
+import gzip
 import hashlib
 import json
 import os
@@ -294,3 +296,73 @@ def redact_secrets(text: str) -> str:
         if updated != out:
             out, low = updated, None
     return out
+
+
+def build_unified_diff(rel: str, old_text: Optional[str], new_text: str) -> str:
+    old_lines = old_text.splitlines(keepends=True) if old_text is not None else []
+    new_lines = new_text.splitlines(keepends=True)
+    return "".join(
+        difflib.unified_diff(
+            old_lines,
+            new_lines,
+            fromfile=f"a/{rel}" if old_text is not None else "/dev/null",
+            tofile=f"b/{rel}",
+            n=3,
+        )
+    )
+
+
+def read_transcript_text(path: Path) -> str:
+    if path.suffix == ".gz":
+        with gzip.open(path, "rt", encoding="utf-8", errors="replace") as gz:
+            return gz.read()
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
+def parse_bool_strict(val: Any, default: bool = False) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in ("true", "1", "yes", "y", "on"):
+            return True
+        if s in ("false", "0", "no", "n", "off", ""):
+            return False
+    return bool(val)
+
+
+_KB_LOCK_GUARD = threading.Lock()
+_KB_LOCKS: Dict[str, Dict[str, Any]] = {}
+
+
+@contextmanager
+def kb_write_lock(kb_dir: Path) -> Iterator[None]:
+    """Process+thread safe re-entrant KB write lock serializing compiler/correct/sim/governance."""
+    kb_res = Path(kb_dir).expanduser().resolve()
+    key = str(kb_res)
+    with _KB_LOCK_GUARD:
+        slot = _KB_LOCKS.get(key)
+        if slot is None:
+            slot = {"rlock": threading.RLock(), "depth": 0, "cm": None}
+            _KB_LOCKS[key] = slot
+    slot["rlock"].acquire()
+    try:
+        if slot["depth"] == 0:
+            cm = file_lock(kb_res / ".dream" / ".kb-write.lock")
+            cm.__enter__()
+            slot["cm"] = cm
+        slot["depth"] += 1
+        try:
+            yield
+        finally:
+            slot["depth"] -= 1
+            if slot["depth"] == 0 and slot["cm"] is not None:
+                cm = slot["cm"]
+                slot["cm"] = None
+                cm.__exit__(None, None, None)
+    finally:
+        slot["rlock"].release()

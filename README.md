@@ -35,7 +35,6 @@ $KB_DIR/                                # 默认 ~/knowledge，可用 KB_DIR 覆
     ├── synonyms.json                   #   可选：Layer A 概念同义词组（零依赖，bootstrap 自动生成起步模板）
     ├── brain.db                        #   SQLite 原生 FTS5 Schema v3 倒排与邻接索引（O(1) 词元点查 + 2-stage 分词）
     ├── brain_activity.json             #   赫布强化计数、共激活边与已挖掘 transcript 游标
-    ├── brain_vectors.json              #   可选：Layer B 节点语义向量增量缓存（仅开启 Embedding 时生成）
     ├── ignore                          #   可选：排除目录或 session_id（类似 .gitignore）
     ├── history/                        #   蒸馏前快照与变更审计（90 天滚动，最多 100 次，支持 undo）
     ├── salvage.json                    #   被删减/移除段落的打捞区（支持 list / restore / dismiss）
@@ -57,11 +56,11 @@ tools/
   dream_compiler.py        Patch/Claim IR 确定性蒸馏编译器（逐条溯源/脱敏/军规/负知识查重预检、彩色 Diff 预览、`quarantine list|show|replay|dismiss` 闭环、规范 Markdown 渲染与确定性 _index.md 维护）
   dream_correct.py         三态事实纠错引擎（Write-Correctness Laws：唯一权威页更新 / 活笔记复述转 `[[wikilink]]` / 军规锁人工复核 / 历史冻结 + SHA-256 CAS + 自动校验回滚 + 接入 `undo` 账本）
   dream_governance.py      防退化治理引擎：snapshot(CAS 去重) / check-diff / undo / history / salvage（锁定军规防删、25% 缩减上限、90 天回滚）
-  dream_brain.py           类人脑记忆图谱与激活扩散召回引擎（SQLite 原生 FTS5 Schema v3 + 两级标识符感知分词 + `<untrusted-snippet>` 防注入围栏 + `since/until` 日期窗口 + `next_clues` 线索导引 + Hybrid Seed + 2 跳 PPR + SAG 2.0 + 受控原文钻取 `evidence` + 三路赫布 + `eval` 召回基准评测）
+  dream_brain.py           类人脑记忆图谱与激活扩散召回引擎（SQLite 原生 FTS5 Schema v3 + 两级标识符感知分词 + `<untrusted-snippet>` 防注入围栏 + `since/until` 日期窗口 + `next_clues` 线索导引 + 相对峰值动态剪枝 + Hybrid Seed + 2 跳 PPR + SAG 2.0 + 受控原文钻取 `evidence` + 三路赫布 + `eval` 召回基准评测）
   dream_brain_mcp.py       跨 Agent 零依赖 stdio MCP 服务（暴露 brain_recall / brain_read 含 `<untrusted-snippet>` 分级防注入围栏 / brain_evidence 关联归档原文按需钻取 / brain_stats 含熔断与图谱质检 / brain_brief 开工简报 / brain_recent 近 48h 跨工具热上下文 / brain_dashboard 状态快照）
   dream_dashboard.py       状态面板：一份 collect() 三种出口（--json 快照 / --serve 本地 HTTP / MCP brain_dashboard），含知识库图谱质检卡、「编译器 & 隔离区」试放行 Diff / 重放 / 忽略、SIM 审批与负知识账本、可编辑蒸馏配置页
   dream-panel/             macOS WKWebView 原生壳（main.swift + build.sh → /Applications/dream.app）
-  dream_http_chat.py       http runner 的 OpenAI 兼容沙箱工具循环客户端（纯标准库，5 文件工具，乐观锁 sha256 + 历史读折叠 + token 统计）
+  dream_http_chat.py       http runner 的 OpenAI 兼容沙箱只读工具循环客户端（纯标准库，3 只读工具 `glob` / `grep` / `read_file`，历史读折叠 + token 统计）
   install_launchd.sh       macOS launchd 定时唤醒一键安装/卸载/状态查询
   export_sessions.py       多源增量导出器（Alma / Claude / Codex / Antigravity / Kimi / DSH / ZCode / Cursor，turn 头标自动注入 [trust=...] 信任层级，支持 `--gc-transcripts` 分级保留）
   dream.sh                 手动按 thread-id 导出单条 Alma 对话的辅助脚本（日常增量/脱敏导出由 export_sessions.py 统一承接）
@@ -87,17 +86,14 @@ tools/
   test_export_sessions.py  导出器全边界单测（含 Alma 分页与 transcript GC 保护）
   test_validate.py         硬闸门、未链接提及、综合漂移与 OKF 信任校验单测
 prompts/
-  analyzer.zh.md           分析员（legacy 模式）：一份 transcript → 项目笔记 + 可选 SIM 规则/Skill 改进提案
-  extractor_ir.zh.md       只读抽取器（compiler 模式）：零磁盘写权限，仅输出结构化 PatchBatch v1 JSON 交 dream_compiler.py 编译
-  organizer.zh.md          收尾员（legacy 模式）：去重 / 合并 / 归位目录 / 维护 SIM 账本与 _index.md
+  extractor_ir.zh.md       只读抽取器（唯一核心蒸馏入口）：零磁盘写权限，输出结构化 PatchBatch v1 JSON 交 dream_compiler.py 编译与维护 _index.md
 ```
 
 ## 类人脑记忆图谱与跨 Agent MCP（三项核心升级）
 
-1. **Hybrid Seed 点火（零依赖同义词层 + 可选本地/远程 Embedding 插槽）**
+1. **零依赖 Hybrid Seed + 相对峰值动态剪枝**
    * **Layer A（常开、零外部依赖、`<1ms`）**：构图时自动解析笔记 frontmatter 中可选的 `aliases` / `symptoms`（口语表达与报错签名）并赋予高 BM25F 权重；召回时结合 `$KB_DIR/.dream/synonyms.json` 中的概念同义词组展开查询，即使未来提问换了措辞也能精准点火。
-   * **SAG 2.0 查询期动态实体超边（SQLite FTS5）**：强种子点燃后，自动从 `brain.db` 的 `notes_fts_vocab` / `notes_fts_inst` 提取高稀有度实体词元（`2 <= df <= 8%`），实时桥接共享同一实体的未显式互链笔记（`hyperedge:<entity>`）；同时支持可选 `since` / `until` 日期窗口过滤 `valid_from`，并在 `explain=True` 时吐出 `next_clues` 供主 Agent 发起 2 跳定向追查。
-   * **Layer B（可选插槽，默认 `DREAM_EMBED_PROVIDER=off`）**：纯标准库 `urllib.request` 对接本地 Ollama（如 `ollama pull bge-m3` 并在 `always-on.env` 设置 `DREAM_EMBED_PROVIDER=ollama`）或 OpenAI 兼容接口（`DREAM_EMBED_PROVIDER=openai`），节点向量按内容哈希增量缓存在 `.dream/brain_vectors.json`；查询期受 `DREAM_EMBED_TIMEOUT_MS=150` 严格超时保护，任何网络/服务异常均静默回退到 Layer A（strict fail-open）。
+   * **SAG 2.0 查询期动态实体超边（SQLite FTS5）**：强种子点燃后，自动从 `brain.db` 的 `notes_fts_vocab` / `notes_fts_inst` 提取高稀有度实体词元（`2 <= df <= 8%`），实时桥接共享同一实体的未显式互链笔记（`hyperedge:<entity>`）；支持可选 `since` / `until` 日期窗口、`next_clues` 2 跳追查导引，以及**相对峰值动态剪枝**（`score < top1 * 0.22` 自动剪除尾部弱相关噪音，对 `military-rule` 豁免）。
 2. **三路全自动赫布强化（用进废退）**
    * **Claude Code `PostToolUse(Read)`**：读取知识库笔记时通过 `dream_brain.py hook-read`（`<10ms`、静默 fail-open）自动记录同会话共读并强化节点与共现边。
    * **MCP `brain_read` 自动记账**：任意接入 MCP 的 Agent 通过 `brain_read` 展开笔记时，自动在同一会话内累计读过的节点并建立/加强赫布共现边。
@@ -111,10 +107,10 @@ prompts/
 * **防重复**：`state.json` 记录每个会话的 `turn_count + sha256`——内容未变直接跳过；长会话跨天续聊**只导出新增轮次**（`.turnsN-M.txt`，附 1 轮前文锚点）；自动跳过自蒸馏会话、Claude `isSidechain` 子代理与 Codex `forked_from_id` 已蒸馏父前缀。
 * **防半成品**：默认 **30 分钟冷静期**（`MIN_IDLE_MINUTES=30`），正在进行中的活跃会话先不导。
 * **控 Token 与防大长会话饥饿**：停跑很久重启默认最多回看 **7 天**（`MAX_LOOKBACK_DAYS=7`）；单次受 `MAX_SESSIONS=6`、`MAX_EST_TOKENS=100000` 与单会话公平上限 `MAX_SINGLE_SESSION_TOKENS=25000` 预算保护（默认值唯一来源 `tools/dream_config.py`，手动 `dream_gate.sh export` 与夜间 Always-On 同口径，均读取 `always-on.env` 覆盖）；**遇到超大长会话不再整段饿死**，自动按预算滑动游标切出前段完整 turns 导出并停在切点，剩余 turns 下次唤醒无缝续吃；自动跳过过短/纯 429 报错会话；工具输出折叠重复行并截断；超大 transcript 按 turn 边界自动切分为 `.part1ofN`（默认 `MAX_BYTES=120000` 字节/片）。
-* **Always-On 零消耗唤醒 + 并发加速**：`tools/dream_always_on.sh` + `tools/install_launchd.sh` 遵循 Anthropic Always-On 蓝图——平时 0 token 休眠，唤醒后先做零 token 预检（间隔 + 新增会话/token 阈值），未达阈值直接退出；达标后采用分级模型（Analyzer 轻量快模型支持 `ANALYZER_CONCURRENCY=2` 并发槽位 + Organizer 强模型），且 LLM 阶段禁用 Bash 工具防止提示词注入越权。
-* **按角色 runner + 沙箱 HTTP 工具循环**：`ANALYZER_RUNNER` / `ORGANIZER_RUNNER` 可分别为分析员与收尾员指定各自的执行器（`auto | claude | codex | kimi | http`），未设置回落 `DREAM_RUNNER`，老配置无感。选择 `http` 时，[dream_http_chat.py](tools/dream_http_chat.py) 以纯 Python 标准库直连任意 OpenAI 兼容网关（`DREAM_HTTP_URL` / `DREAM_HTTP_KEY`），提供严格锁死在 `$KB_DIR` 内的 **5 个沙箱文件工具**（`glob` / `grep` / `read_file` / `edit_file` / `write_file`，禁 Bash、禁路径穿越、禁写 `.dream/`、仅允许只读 `.dream/transcripts/`），支持 **`read_file` 返回 `sha256` + `write_file` 可选 `expected_sha256` 乐观锁**、**≥2 轮前的大段 `read_file` 输出自动折叠省 token**（`--no-fold-reads` 可关）以及 `--usage-file` 汇总 token/费用。
-* **`_index.md` 单写者 + 结构化运行账本**：并发 Analyzer 阶段仅可只读 `_index.md` 并在 JSON 输出中汇报 `index_entries`，由单线程 Organizer 统一维护 `_index.md`（从根上消除并发竞态覆盖）；每次真实运行均通过 [dream_ledger.py](tools/dream_ledger.py) 向 `.dream/runs.jsonl` 写入分阶段耗时（`preflight / analyze / organize / validate / govern`）、token/费用汇总、召回评测与回滚标记，并在 `last-auto-run.json` 中持久保留 `last_success`（不被后续 `idle_interval` 覆盖）。
-* **索引收敛、召回基准评测与 Transcript 分级保留**：主力检索索引收敛到自研 `brain.db`（配合可选 Ollama `bge-m3` 插槽），`basic-memory reindex` 降级为可选开关（默认 `DREAM_BASIC_MEMORY_REINDEX=0`，需启用时设 `1`）；在 `$KB_DIR/.dream/eval/recall.jsonl` 放置「查询 → 期望 slug」基准集后，可用 `dream_brain.py eval` 或夜间建图后自动产出 Hit@1/3/5 与 MRR 并对退步（`>0.05`）告警；未获任何笔记 `source_document` 引用且不在 `pending.json` 中的旧 transcript 按 `TRANSCRIPT_COMPRESS_DAYS=30` 自动 gzip 压缩、按 `TRANSCRIPT_DELETE_DAYS=90` 自动清理（被引用的原文永不动，保障 `validate.py --mode deep` 长期可溯源）。
+* **Always-On 零消耗唤醒 + Compiler 单轨加速**：`tools/dream_always_on.sh` + `tools/install_launchd.sh` 遵循 Anthropic Always-On 蓝图——平时 0 token 休眠，唤醒后先做零 token 预检（间隔 + 新增会话/token 阈值），未达阈值直接退出；达标后统一走只读 Extractor 并发提取（`ANALYZER_CONCURRENCY=2`）→ `dream_compiler.py` 确定性编译落盘、维护 `_index.md` 并受统一写锁 `.kb-write.lock` 保护，LLM 阶段完全零磁盘写权限。
+* **只读 HTTP 工具循环**：`ANALYZER_RUNNER=http` 时，[dream_http_chat.py](tools/dream_http_chat.py) 以纯 Python 标准库直连任意 OpenAI 兼容网关（`DREAM_HTTP_URL` / `DREAM_HTTP_KEY`），提供严格锁死在 `$KB_DIR` 内的 **3 个只读文件工具**（`glob` / `grep` / `read_file`，禁写盘、禁 Bash、禁路径穿越、禁读 `.dream/` 除 `.dream/transcripts/` 外路径），支持 **≥2 轮前的大段 `read_file` 输出自动折叠省 token**（`--no-fold-reads` 可关）以及 `--usage-file` 汇总 token/费用。
+* **结构化运行账本**：每次真实运行均通过 [dream_ledger.py](tools/dream_ledger.py) 向 `.dream/runs.jsonl` 写入分阶段耗时（`preflight / analyze / organize / validate / govern`）、token/费用汇总、召回评测与回滚标记，并在 `last-auto-run.json` 中持久保留 `last_success`（不被后续 `idle_interval` 覆盖）。
+* **索引收敛、召回基准评测与 Transcript 分级保留**：主力检索索引收敛到内置 SQLite `brain.db`，`basic-memory reindex` 降级为可选开关（默认 `DREAM_BASIC_MEMORY_REINDEX=0`，需启用时设 `1`）；在 `$KB_DIR/.dream/eval/recall.jsonl` 放置「查询 → 期望 slug」基准集后，可用 `dream_brain.py eval` 或夜间建图后自动产出 Hit@1/3/5 与 MRR 并对退步（`>0.05`）告警；未获任何笔记 `source_document` 引用且不在 `pending.json` 中的旧 transcript 按 `TRANSCRIPT_COMPRESS_DAYS=30` 自动 gzip 压缩、按 `TRANSCRIPT_DELETE_DAYS=90` 自动清理（被引用的原文永不动，保障 `validate.py --mode deep` 长期可溯源）。
 * **SIM 风格自进化提案账本**：借用 Google《Self-Improvement Memory》的记录格式（假设 → 预期 → 实测结果 → 验证上下文）以便跨模型迁移，但不复刻其自动评估闭环——本项目没有 benchmark，实测结果由人工回填；对反复出现的 Agent 规则/Skill 失效问题仅写入 `meta/sim-proposals.md`（状态 `pending_review`），绝不自动修改全局规则或 Skill，人工审批后再合并并回填验证结果。
 * **安全与重试**：导出期自动掩码 `sk-` / `ghp_` / `AKIA` / `PRIVATE KEY`；待蒸馏文件记入 `.dream/pending.json`，部分失败只重试未完成项。
 * **精准分类**：可选在 `$KB_DIR/.dream/projects.json` 配置路径映射，例如：
@@ -175,7 +171,7 @@ python3 tools/export_sessions.py --dry-run --verbose
 
 # 4. 蒸馏：对 pending.json 里每份 transcript 运行 Always-On（compiler 或 legacy 模式）
 ./tools/dream_always_on.sh --force --preview-compiler   # 无损预览 compiler 补丁与 Diff
-./tools/dream_always_on.sh --force                      # 正式执行（或手跑 prompts/analyzer.zh.md + organizer.zh.md）
+./tools/dream_always_on.sh --force                      # 正式执行（只读 Extractor -> 确定性 Compiler）
 
 # 5. 过硬闸门（deep 档回查原文、支持跨源合并引文、检查断链/目录规范/瞬态噪声/反僵尸/漂移/未链接提及）
 python3 tools/validate.py --check --mode deep --strict-layout --strict-readd --mentions --root "$KB_DIR"

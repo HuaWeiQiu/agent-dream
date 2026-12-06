@@ -914,6 +914,35 @@ metadata:
         self.assertEqual(rc_strict, 1, out_strict)
         self.assertIn("综合笔记漂移", out_strict)
 
+    def test_step_a_superseded_skips_stale_and_source_quote_redaction_hyphen(self) -> None:
+        import json
+
+        (self.root / ".dream" / "transcripts" / "2026-12-01-demo.txt").write_text("demo log\n", encoding="utf-8")
+        self.write_note(
+            "dep-new",
+            "---\nname: dep-new\ndescription: New\nmetadata:\n  type: decision\n"
+            '  source-document: 2026-12-01-demo.txt\n  source-quote: "demo log"\n'
+            "  valid-from: 2026-12-05\n  confidence: high\n---\nNew note.\n",
+        )
+        self.write_note(
+            "old-synth",
+            "---\nname: old-synth\ndescription: Superseded synth\nmetadata:\n  type: decision\n"
+            "  status: superseded\n  superseded-by: [[dep-new]]\n"
+            '  source-document: 2026-12-01-demo.txt\n  source-quote: "demo log"\n'
+            "  valid-from: 2026-11-01\n  verified-at: 2026-11-01\n  stale-after: 2026-11-02\n"
+            "  confidence: high\n---\n旧方案依赖 [[dep-new]]。\n",
+        )
+        (self.root / "_index.md").write_text("# Index\n- [[dep-new]] — new\n", encoding="utf-8")
+        rc, out = self.run_cli("--check", "--mode", "deep", "--json")
+        self.assertEqual(rc, 0, out)
+        data = json.loads(out)
+        self.assertEqual(data["counts"]["stale_syntheses"], 0)
+        self.assertEqual(data["counts"]["stale_verifications"], 0)
+        self.assertEqual(data["counts"]["stale_after_hits"], 0)
+
+        fm = 'name: n\nmetadata:\n  source-quote: "token [REDACTED:ghp]"\n  confidence: high'
+        self.assertEqual(validate.redacted_frontmatter_lines(fm), {2})
+
 
 if __name__ == "__main__":
     unittest.main()

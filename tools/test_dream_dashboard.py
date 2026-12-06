@@ -577,10 +577,12 @@ class ShellScriptsSecurityAndEdgeCaseTestCase(unittest.TestCase):
             # Without brain.db, graph_data stays strictly read-only and returns empty
             self.assertEqual(dd.graph_data(kb)["stats"]["living"], 0)
             self.assertFalse((kb / ".dream" / "brain.db").exists())
+            self.assertFalse((kb / ".dream" / "runtime.db").exists())
 
             dream_brain.build_brain_graph(kb)
             g = dd.graph_data(kb)
             self.assertEqual(g["stats"]["living"], 2)
+            self.assertFalse((kb / ".dream" / "runtime.db").exists())
             self.assertEqual(len(g["edges"]), 1)
             self.assertEqual(g["edges"][0]["kind"], "wikilink")
 
@@ -592,6 +594,16 @@ class ShellScriptsSecurityAndEdgeCaseTestCase(unittest.TestCase):
             self.assertIsNone(dd.note_content(kb, ".dream/secret.md"))
             self.assertIsNone(dd.note_content(kb, "../outside.md"))
             self.assertIsNone(dd.note_content(kb, "/etc/passwd"))
+
+    def test_notes_of_skips_fences_and_parses_fullwidth_colon(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = Path(tmp) / "kb"
+            kb.mkdir(parents=True)
+            (kb / "_index.md").write_text(
+                "# 索引\n## 项目：demo\n```markdown\n- [[fake-in-fence]] — ignore\n```\n- [[real-note]] — 真实摘要\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(dd.notes_of(kb, "demo"), [{"slug": "real-note", "one_liner": "真实摘要"}])
 
 
 if __name__ == "__main__":

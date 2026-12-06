@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""OpenAI-compatible HTTP runner: plain chat probe + sandboxed 5-tool file agent (stdlib-only)."""
+"""OpenAI-compatible HTTP runner: plain chat probe + sandboxed read-only 3-tool extractor agent (stdlib-only)."""
 
 from __future__ import annotations
 
@@ -25,29 +25,22 @@ import dream_io  # noqa: E402
 MAX_READ_LINES, MAX_READ_CHARS, MAX_TOOL_OUTPUT_CHARS = 400, 32000, 36000
 MAX_GLOB_RESULTS, MAX_GREP_MATCHES, MAX_GREP_PATTERN_LEN = 200, 80, 500
 MAX_GREP_SINGLE_FILE_BYTES, MAX_GREP_SCAN_FILE_BYTES = 10 * 1024 * 1024, 2 * 1024 * 1024
-MAX_FILE_READ_BYTES, MAX_FILE_EDIT_BYTES, MAX_FILE_WRITE_BYTES = 10 * 1024 * 1024, 10 * 1024 * 1024, 5 * 1024 * 1024
+MAX_FILE_READ_BYTES = 10 * 1024 * 1024
 MAX_TOOL_CALLS_PER_TURN, MAX_CONTEXT_CHARS = 16, 600000
 FOLD_READ_AFTER_TURNS, FOLD_READ_MIN_CHARS = 2, 800
 
 _BRACE_QUANT_RE = re.compile(r"\{(\d+)(?:,(\d*))?\}")
 _GLOB_TOK_RE = re.compile(r"\*\*|\*|\?|\[[!^]?\]?[^\]]*\]|.")
-_SYSTEM_PROMPT = (
-    "You have 5 sandboxed file tools scoped strictly to the knowledge base directory: "
-    "glob, grep, read_file, edit_file, write_file. Use these tools to actually inspect and update "
-    "the files on disk as instructed; do not merely describe edits in plain text. "
-    "When overwriting an existing file with write_file, pass expected_sha256 from read_file to avoid "
-    "clobbering concurrent edits. When all file edits and read-back verifications are complete, reply with your final summary."
-)
 _READ_ONLY_SYSTEM_PROMPT = (
     "You have 3 read-only sandboxed file tools scoped strictly to the knowledge base directory: "
-    "glob, grep, read_file. File editing and writing tools are disabled in read-only mode. "
+    "glob, grep, read_file. File editing and writing tools do not exist in this runtime. "
     "Use these read-only tools to inspect transcripts and existing knowledge notes, then reply directly "
-    "with your final structured output (e.g. JSON PatchBatch) without attempting to modify files on disk."
+    "with your final structured JSON PatchBatch output without attempting to modify files on disk."
 )
 
 
 def _resolve_sandbox_path(
-    kb_root: Path, raw_path: str, *, write: bool, allow_dir: bool = False
+    kb_root: Path, raw_path: str, *, allow_dir: bool = False
 ) -> Tuple[Optional[Path], Optional[str]]:
     if not isinstance(raw_path, str) or not raw_path.strip():
         return None, "path must be a non-empty string"
@@ -63,10 +56,8 @@ def _resolve_sandbox_path(
         return None, f"path escapes kb_dir sandbox: {raw_path}"
     parts = resolved.relative_to(kb_root).parts
     if not parts:
-        return (None, "cannot read or overwrite kb_dir root directly") if (write or not allow_dir) else (resolved, None)
+        return (None, "cannot read kb_dir root directly") if not allow_dir else (resolved, None)
     if parts[0].lower() == ".dream":
-        if write:
-            return None, "writing under .dream/ is forbidden (transcripts and state are read-only)"
         if len(parts) < 2 or parts[1].lower() != "transcripts":
             return None, "access to internal .dream/ metadata is forbidden"
         if any(p.startswith(".") for p in parts[2:]):
@@ -122,10 +113,6 @@ def _iter_sandbox_files(kb_root: Path, base_dir: Path, *, include_transcripts: b
                 continue
             if rp.is_file() and _is_searchable_rel(rel, include_transcripts):
                 yield rp, rel
-
-
-def _edit_lock_path(kb_root: Path, target: Path) -> Path:
-    return kb_root / ".dream" / ".edit-locks" / f"{dream_io.sha256_bytes(str(target.resolve(strict=False)).encode())[:16]}.lock"
 
 
 def _truncate(text: str, limit: int = MAX_TOOL_OUTPUT_CHARS) -> str:
@@ -229,7 +216,7 @@ def _tool_grep(kb_root: Path, args: Dict[str, Any]) -> str:
     except re.error as exc: return f"ERROR: invalid regex ({exc}); escape special characters or pass literal text"
     single_file = False
     if raw_path:
-        target, err = _resolve_sandbox_path(kb_root, raw_path, write=False, allow_dir=True)
+        target, err = _resolve_sandbox_path(kb_root, raw_path, allow_dir=True)
         if err or target is None: return f"ERROR: {err}"
         if not target.exists(): return f"ERROR: path not found: {raw_path}"
         if target.is_file():
@@ -260,7 +247,7 @@ def _tool_grep(kb_root: Path, args: Dict[str, Any]) -> str:
 
 def _tool_read_file(kb_root: Path, args: Dict[str, Any]) -> str:
     raw_path = args.get("path", "")
-    target, err = _resolve_sandbox_path(kb_root, raw_path, write=False, allow_dir=False)
+    target, err = _resolve_sandbox_path(kb_root, raw_path, allow_dir=False)
     if err or target is None: return f"ERROR: {err}"
     if not target.is_file(): return f"ERROR: file not found: {raw_path}"
     start_line = max(1, dream_io.safe_int(args.get("start_line", 1), 1))
@@ -290,77 +277,6 @@ def _tool_read_file(kb_root: Path, args: Dict[str, Any]) -> str:
     return _truncate(f"[file: {rel_posix} | sha256={file_sha} | lines {start_line}-{actual_end} of {total}]\n" + "\n".join(out_lines))
 
 
-def _tool_edit_file(kb_root: Path, args: Dict[str, Any]) -> str:
-    raw_path, old_s, new_s, rep_all = args.get("path", ""), args.get("old_string"), args.get("new_string"), bool(args.get("replace_all", False))
-    if not isinstance(old_s, str) or not old_s:
-        return "ERROR: old_string must be a non-empty string"
-    if not isinstance(new_s, str):
-        return "ERROR: new_string must be a string"
-    target, err = _resolve_sandbox_path(kb_root, raw_path, write=True, allow_dir=False)
-    if err or target is None:
-        return f"ERROR: {err}"
-    rel_posix = target.relative_to(kb_root).as_posix()
-    with dream_io.file_lock(_edit_lock_path(kb_root, target)):
-        if not target.is_file():
-            return f"ERROR: file not found: {raw_path}"
-        try:
-            sz_err = _check_size(target, MAX_FILE_EDIT_BYTES, "edit")
-            if sz_err:
-                return sz_err
-            content = target.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            return f"ERROR: failed to read UTF-8 file: {exc}"
-        count = content.count(old_s)
-        if count == 0:
-            return f"ERROR: old_string not found in {rel_posix}; re-read file and match exact text"
-        if count > 1 and not rep_all:
-            return f"ERROR: old_string matched {count} times in {rel_posix}; provide more surrounding context or set replace_all=true"
-        updated = content.replace(old_s, new_s) if rep_all else content.replace(old_s, new_s, 1)
-        try:
-            dream_io.atomic_write_text(target, updated)
-        except OSError as exc:
-            return f"ERROR: failed to write file: {exc}"
-    return f"OK: edited {rel_posix} (replacements={count if rep_all else 1}, bytes={len(updated.encode('utf-8'))})"
-
-
-def _tool_write_file(kb_root: Path, args: Dict[str, Any]) -> str:
-    raw_path, content, exp_sha = args.get("path", ""), args.get("content"), args.get("expected_sha256")
-    if not isinstance(content, str):
-        return "ERROR: content must be a string"
-    encoded = content.encode("utf-8")
-    if len(encoded) > MAX_FILE_WRITE_BYTES:
-        return f"ERROR: content too large to write ({len(encoded)} bytes > {MAX_FILE_WRITE_BYTES} bytes)"
-    target, err = _resolve_sandbox_path(kb_root, raw_path, write=True, allow_dir=False)
-    if err or target is None:
-        return f"ERROR: {err}"
-    rel_posix = target.relative_to(kb_root).as_posix()
-    with dream_io.file_lock(_edit_lock_path(kb_root, target)):
-        existed = target.exists()
-        if exp_sha is not None and exp_sha != "":
-            if not isinstance(exp_sha, str):
-                return "ERROR: expected_sha256 must be a string"
-            exp = exp_sha.strip()
-            if exp.upper() == "NEW":
-                if existed:
-                    return f"ERROR: optimistic lock conflict on {rel_posix}: file already exists (expected NEW); read_file and merge first"
-            elif not re.fullmatch(r"[0-9a-fA-F]{8,64}", exp):
-                return "ERROR: expected_sha256 must be 8-64 hex chars or 'NEW'"
-            elif not existed:
-                return f"ERROR: optimistic lock conflict on {rel_posix}: file does not exist (expected sha256={exp})"
-            else:
-                try:
-                    cur_sha = dream_io.sha256_bytes(target.read_bytes())
-                except OSError as exc:
-                    return f"ERROR: failed to hash existing file: {exc}"
-                if not cur_sha.startswith(exp.lower()):
-                    return f"ERROR: optimistic lock conflict on {rel_posix}: expected sha256={exp}, actual={cur_sha[:12]}; re-read file and merge before overwriting"
-        try:
-            dream_io.atomic_write_bytes(target, encoded)
-        except OSError as exc:
-            return f"ERROR: failed to write file: {exc}"
-    return f"OK: {'overwrote' if existed else 'created'} {rel_posix} (sha256={dream_io.sha256_bytes(encoded)[:12]}, bytes={len(encoded)})"
-
-
 def _schema(name: str, desc: str, props: Dict[str, Tuple[str, str]], req: Optional[List[str]] = None) -> Dict[str, Any]:
     params: Dict[str, Any] = {"type": "object", "properties": {k: {"type": t, "description": d} for k, (t, d) in props.items()}}
     if req: params["required"] = req
@@ -371,20 +287,16 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
     _schema("glob", "Find files in kb_dir matching a relative glob pattern.", {"pattern": ("string", "Relative glob pattern.")}, ["pattern"]),
     _schema("grep", "Regex search in kb_dir or a file/dir (including read-only .dream/transcripts/<file>).", {"pattern": ("string", "Regex."), "path": ("string", "Optional path."), "case_sensitive": ("boolean", "Default true."), "max_matches": ("integer", "Max 200.")}, ["pattern"]),
     _schema("read_file", "Read lines from a kb_dir file or .dream/transcripts/.", {"path": ("string", "File path."), "start_line": ("integer", "1-based start."), "limit": ("integer", "Max 400.")}, ["path"]),
-    _schema("edit_file", "Replace exact text in a kb_dir file (no .dream/ or hidden paths).", {"path": ("string", "Target file."), "old_string": ("string", "Exact text."), "new_string": ("string", "Replacement."), "replace_all": ("boolean", "Default false.")}, ["path", "old_string", "new_string"]),
-    _schema("write_file", "Create/overwrite a kb_dir file (no .dream/ or hidden paths).", {"path": ("string", "Target file."), "content": ("string", "UTF-8 text."), "expected_sha256": ("string", "Optional sha256 prefix or 'NEW'.")}, ["path", "content"]),
 ]
-_READ_ONLY_TOOLS = frozenset(("glob", "grep", "read_file"))
-READ_ONLY_TOOL_SCHEMAS: List[Dict[str, Any]] = [t for t in TOOL_SCHEMAS if t["function"]["name"] in _READ_ONLY_TOOLS]
+READ_ONLY_TOOL_SCHEMAS = TOOL_SCHEMAS
 PROBE_TOOL_SCHEMAS: List[Dict[str, Any]] = [_schema("ping", "No-op probe tool for tool-calling schema check.", {})]
 _TOOL_HANDLERS: Dict[str, Callable[[Path, Dict[str, Any]], str]] = {
-    "glob": _tool_glob, "grep": _tool_grep, "read_file": _tool_read_file, "edit_file": _tool_edit_file, "write_file": _tool_write_file,
+    "glob": _tool_glob, "grep": _tool_grep, "read_file": _tool_read_file,
 }
 
 
-def _dispatch_tool(kb_root: Path, name: str, raw_args: Any, *, read_only: bool = False) -> str:
-    if read_only and name not in _READ_ONLY_TOOLS:
-        return f"ERROR: tool '{name}' is disabled in read-only mode (available: {', '.join(sorted(_READ_ONLY_TOOLS))})"
+def _dispatch_tool(kb_root: Path, name: str, raw_args: Any, *, read_only: bool = True) -> str:
+    _ = read_only
     if isinstance(raw_args, str):
         try:
             args = json.loads(raw_args) if raw_args.strip() else {}
@@ -397,7 +309,7 @@ def _dispatch_tool(kb_root: Path, name: str, raw_args: Any, *, read_only: bool =
     if not isinstance(args, dict):
         return f"ERROR: tool arguments for {name} must be a JSON object"
     fn = _TOOL_HANDLERS.get(name)
-    return _truncate(fn(kb_root, args) if fn else f"ERROR: unknown tool '{name}' (available: {', '.join(_TOOL_HANDLERS)})")
+    return _truncate(fn(kb_root, args) if fn else f"ERROR: unknown read-only tool '{name}' (available: {', '.join(_TOOL_HANDLERS)})")
 
 
 def _extract_text(content: Any) -> str:
@@ -472,14 +384,13 @@ def _fold_old_reads(
 
 def run_agent_loop(
     *, url: str, key: str, model: str, prompt: str, kb_dir: Path, timeout: float,
-    max_turns: int, fold_reads: bool = True, read_only: bool = False, usage_out: Optional[Dict[str, Any]] = None,
+    max_turns: int, fold_reads: bool = True, read_only: bool = True, usage_out: Optional[Dict[str, Any]] = None,
 ) -> Tuple[int, str, str]:
+    _ = read_only
     kb_root = kb_dir.expanduser().resolve()
     if not kb_root.is_dir():
         return 2, "", f"kb_dir does not exist: {kb_root}"
-    sys_prompt = _READ_ONLY_SYSTEM_PROMPT if read_only else _SYSTEM_PROMPT
-    active_schemas = READ_ONLY_TOOL_SCHEMAS if read_only else TOOL_SCHEMAS
-    messages: List[Dict[str, Any]] = [{"role": "system", "content": sys_prompt}, {"role": "user", "content": prompt}]
+    messages: List[Dict[str, Any]] = [{"role": "system", "content": _READ_ONLY_SYSTEM_PROMPT}, {"role": "user", "content": prompt}]
     tool_meta: Dict[int, Tuple[int, str]] = {}
     usage: Dict[str, Any] = {"turns": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "folded_reads": 0}
 
@@ -498,7 +409,7 @@ def run_agent_loop(
         usage["folded_reads"] = max(usage["folded_reads"], folded_now)
         if sum((len(m["content"]) if isinstance(m.get("content"), str) else 0) + (len(json.dumps(m["tool_calls"], ensure_ascii=False)) if isinstance(m.get("tool_calls"), list) else 0) for m in req_msgs) > MAX_CONTEXT_CHARS:
             return _finish(1, "", f"http agent exceeded context size cap ({MAX_CONTEXT_CHARS} chars) at turn {turn}")
-        data, msg, err = _post_and_parse(url, key, {"model": model, "messages": req_msgs, "tools": active_schemas, "tool_choice": "auto", "stream": False}, timeout=min(per_req_cap, rem))
+        data, msg, err = _post_and_parse(url, key, {"model": model, "messages": req_msgs, "tools": TOOL_SCHEMAS, "tool_choice": "auto", "stream": False}, timeout=min(per_req_cap, rem))
         if data is not None:
             _accumulate_usage(usage, data)
         if err or msg is None:

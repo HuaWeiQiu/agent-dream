@@ -31,16 +31,13 @@ if [ ! -f "$KB_DIR/.dream/always-on.env" ]; then
   cat > "$KB_DIR/.dream/always-on.env" << 'EOF'
 # agent-dream Always-On 本机运行参数（:= 赋值允许命令行临时覆盖）
 : "${DREAM_RUNNER:=auto}"
-: "${DREAM_DISTILL_MODE:=legacy}"  # legacy | compiler
+: "${DREAM_DISTILL_MODE:=compiler}"
 : "${ANALYZER_RUNNER:=${DREAM_RUNNER}}"
-: "${ORGANIZER_RUNNER:=${DREAM_RUNNER}}"
 : "${DREAM_HTTP_URL:=http://127.0.0.1:3425/v1/chat/completions}"
 : "${DREAM_HTTP_KEY:=}"
 : "${DREAM_HTTP_MAX_TURNS:=36}"
 : "${ANALYZER_MODEL:=}"
-: "${ORGANIZER_MODEL:=}"
 : "${ANALYZER_MAX_BUDGET_USD:=10.00}"
-: "${ORGANIZER_MAX_BUDGET_USD:=10.00}"
 : "${ANALYZER_CONCURRENCY:=2}"
 : "${DREAM_PREFLIGHT_MODELS:=1}"
 : "${DREAM_PREFLIGHT_TIMEOUT_SEC:=90}"
@@ -54,10 +51,6 @@ if [ ! -f "$KB_DIR/.dream/always-on.env" ]; then
 : "${MAX_EST_TOKENS:=100000}"
 : "${MAX_SINGLE_SESSION_TOKENS:=25000}"
 : "${MAX_BYTES:=120000}"
-: "${DREAM_EMBED_PROVIDER:=off}"   # off | ollama | openai
-: "${DREAM_EMBED_MODEL:=bge-m3}"
-: "${DREAM_EMBED_URL:=http://127.0.0.1:11434/api/embed}"
-: "${DREAM_EMBED_TIMEOUT_MS:=150}"
 : "${DREAM_BASIC_MEMORY_REINDEX:=0}"
 : "${TRANSCRIPT_COMPRESS_DAYS:=30}"
 : "${TRANSCRIPT_DELETE_DAYS:=90}"

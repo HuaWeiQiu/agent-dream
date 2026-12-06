@@ -22,8 +22,8 @@ from __future__ import annotations
 
 import argparse
 import datetime
-import difflib
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -46,13 +46,13 @@ PLAN_SCHEMA_VERSION = 1
 
 _PROTECTED_SPAN_RE = re.compile(
     r"<!--[\s\S]*?-->"
-    r"|(?<!`)(`+)[^\n`]*?\1(?!`)"
+    r"|(?<!`)(`+)(?!`)(?:(?!\1)[^\n])*?\1(?!`)"
     r"|\[\[[^\]\n]+\]\]"
     r"|\[[^\]]*\]\([^)\n]+\)"
     r"|https?://[^\s<>\[\]()\"']+"
 )
-_VALID_FROM_LINE_RE = re.compile(r"^(\s*valid_from\s*:\s*)(.*)$", re.MULTILINE)
-_VERIFIED_AT_LINE_RE = re.compile(r"^(\s*verified_at\s*:\s*)(.*)$", re.MULTILINE)
+_VALID_FROM_LINE_RE = re.compile(r"^(\s*valid[_-]from\s*:\s*)(.*)$", re.MULTILINE)
+_VERIFIED_AT_LINE_RE = re.compile(r"^(\s*verified[_-]at\s*:\s*)(.*)$", re.MULTILINE)
 _META_BLOCK_RE = re.compile(r"^metadata\s*:\s*$", re.MULTILINE)
 _RUN_ID_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -68,16 +68,7 @@ def _is_truthy(raw: str) -> bool:
 
 
 def _build_diff(rel: str, old_text: str, new_text: str, *, max_lines: int = 120) -> str:
-    diff_lines = list(
-        difflib.unified_diff(
-            old_text.splitlines(),
-            new_text.splitlines(),
-            fromfile=f"a/{rel}",
-            tofile=f"b/{rel}",
-            lineterm="",
-            n=2,
-        )
-    )
+    diff_lines = dream_io.build_unified_diff(rel, old_text, new_text).splitlines()
     if len(diff_lines) > max_lines:
         diff_lines = diff_lines[:max_lines] + [f"... ({len(diff_lines) - max_lines} more diff lines truncated)"]
     return "\n".join(diff_lines)
@@ -109,19 +100,59 @@ def _replace_outside_protected(
 def _rewrite_body_lines(
     body: str, pattern: re.Pattern, repl: str
 ) -> Tuple[str, int, List[Dict[str, Any]]]:
-    """Rewrite matching prose lines outside fenced code blocks and inline protected spans."""
+    """Rewrite matching prose lines outside fenced code blocks, multiline HTML comments, and protected spans."""
     lines = body.splitlines(keepends=True)
     non_fence_set = {ln_no for ln_no, _ in dream_io.iter_non_fence_lines(body)}
     new_lines: List[str] = []
     total_hits = 0
     matches: List[Dict[str, Any]] = []
+    in_html_comment = False
+
+    def _rewrite_with_comment_state(text: str) -> Tuple[str, int]:
+        nonlocal in_html_comment
+        out_parts: List[str] = []
+        hits = 0
+        pos = 0
+        n = len(text)
+        while pos < n:
+            if in_html_comment:
+                end_idx = text.find("-->", pos)
+                if end_idx < 0:
+                    out_parts.append(text[pos:])
+                    return "".join(out_parts), hits
+                out_parts.append(text[pos : end_idx + 3])
+                in_html_comment = False
+                pos = end_idx + 3
+            else:
+                open_idx = text.find("<!--", pos)
+                if open_idx < 0:
+                    seg, c = _replace_outside_protected(text[pos:], pattern, repl)
+                    out_parts.append(seg)
+                    hits += c
+                    return "".join(out_parts), hits
+                close_idx = text.find("-->", open_idx + 4)
+                if close_idx >= 0:
+                    seg, c = _replace_outside_protected(text[pos : close_idx + 3], pattern, repl)
+                    out_parts.append(seg)
+                    hits += c
+                    pos = close_idx + 3
+                else:
+                    if open_idx > pos:
+                        seg, c = _replace_outside_protected(text[pos:open_idx], pattern, repl)
+                        out_parts.append(seg)
+                        hits += c
+                    out_parts.append(text[open_idx:])
+                    in_html_comment = True
+                    return "".join(out_parts), hits
+        return "".join(out_parts), hits
+
     for idx, raw_line in enumerate(lines, 1):
         if idx not in non_fence_set:
             new_lines.append(raw_line)
             continue
         eol = "\r\n" if raw_line.endswith("\r\n") else ("\n" if raw_line.endswith("\n") else "")
         core = raw_line[: len(raw_line) - len(eol)] if eol else raw_line
-        new_core, cnt = _replace_outside_protected(core, pattern, repl)
+        new_core, cnt = _rewrite_with_comment_state(core)
         if cnt > 0:
             total_hits += cnt
             matches.append({"line": idx, "before": core.strip()[:140], "after": new_core.strip()[:140], "count": cnt})
@@ -148,8 +179,9 @@ def _bump_frontmatter_dates(fm_text: Optional[str], today: str, *, set_verified_
 def _reassemble_note(raw_text: str, new_fm: Optional[str], new_body: str) -> str:
     if new_fm is None:
         return new_body
-    # Preserve standard YAML frontmatter delimiters
-    body_part = new_body.lstrip("\r\n")
+    # Preserve standard YAML frontmatter delimiters and up to one blank separator line
+    has_blank = new_body.startswith(("\n\n", "\r\n\r\n"))
+    body_part = ("\n" if has_blank else "") + new_body.lstrip("\r\n")
     return f"---\n{new_fm.strip(chr(10))}\n---\n{body_part}"
 
 
@@ -273,8 +305,11 @@ def build_correction_plan(
     if dream_yaml.is_stub_body(auth_body):
         raise ValueError(f"authoritative target cannot be a stub: {auth_rel}")
     auth_st = _fm_field(auth_fields, auth_meta, "status").lower()
+    auth_sup_by = _fm_field(auth_fields, auth_meta, "superseded-by")
     if auth_st in ("archived", "deprecated") or auth_st.startswith("superseded"):
         raise ValueError(f"authoritative target is {auth_st}: {auth_rel}")
+    if auth_sup_by and not dream_yaml.is_empty_value(auth_sup_by):
+        raise ValueError(f"authoritative target is superseded-by {auth_sup_by}: {auth_rel}")
 
     auth_slug = auth_path.stem
     date_s = (today or datetime.date.today().isoformat()).strip()
@@ -409,10 +444,13 @@ def apply_correction_plan(
     if not mutations:
         return {"ok": True, "applied": 0, "run_id": "", "modified": [], "rolled_back": False}
 
-    rid = _RUN_ID_SAFE_RE.sub("-", (run_id or f"correct-{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}")).strip("-")
+    rid = _RUN_ID_SAFE_RE.sub(
+        "-",
+        (run_id or f"correct-{datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f')[:20]}-{os.getpid()}"),
+    ).strip("-")
 
-    with dream_io.file_lock(kb_root / ".dream" / ".correct.lock"):
-        # 1) Pre-flight strict path sandbox + SHA-256 CAS check (0 mutations on any drift)
+    with dream_io.kb_write_lock(kb_root):
+        # 1) Pre-flight strict path sandbox + policy guard + SHA-256 CAS check (0 mutations on any drift)
         staged: List[Tuple[str, Path, str]] = []
         for item in mutations:
             rel = str(item.get("rel") or "")
@@ -421,14 +459,32 @@ def apply_correction_plan(
             if not rel or not exp_sha or not isinstance(new_text, str):
                 raise ValueError(f"malformed mutation entry: {rel!r}")
             dst = (kb_root / rel).resolve()
-            if not dream_io.is_within(dst, kb_root) or not dst.is_file():
+            if not dream_io.is_within(dst, kb_root) or dst == kb_root or not dst.is_file():
                 raise FileNotFoundError(f"target missing or outside kb_dir: {rel}")
-            cur_sha = dream_io.sha256_bytes(dst.read_bytes())
+            norm_rel = dst.relative_to(kb_root).as_posix()
+            parts = norm_rel.split("/")
+            if (
+                norm_rel == INDEX_NAME
+                or parts[0] in (".dream", "meta")
+                or any(p.startswith(".") for p in parts)
+                or dst.suffix.lower() != ".md"
+            ):
+                raise ValueError(f"plan mutation targets protected path: {norm_rel}")
+            raw_b = dst.read_bytes()
+            cur_sha = dream_io.sha256_bytes(raw_b)
             if cur_sha != exp_sha:
                 raise RuntimeError(
                     f"CAS mismatch on {rel}: expected {exp_sha[:12]}, got {cur_sha[:12]} (aborted with 0 files written)"
                 )
-            staged.append((rel, dst, new_text))
+            cur_fm, cur_body = dream_yaml.split_frontmatter(raw_b.decode("utf-8", errors="replace"))
+            cur_fields, cur_meta = dream_yaml.parse_frontmatter(cur_fm)
+            if dream_yaml.is_stub_body(cur_body):
+                raise ValueError(f"plan mutation targets moved stub: {norm_rel}")
+            if str(item.get("role") or "") != "AUTHORITATIVE":
+                cur_type = _fm_field(cur_fields, cur_meta, "type").lower()
+                if _is_truthy(_fm_field(cur_fields, cur_meta, "locked")) or cur_type == "military-rule":
+                    raise ValueError(f"plan mutation targets PROTECTED_REVIEW note: {norm_rel}")
+            staged.append((norm_rel, dst, new_text))
 
         # 2) Take governance CAS snapshot (enables automatic rollback and later `dream_gate.sh undo`)
         dream_governance.run_snapshot(kb_root, rid)

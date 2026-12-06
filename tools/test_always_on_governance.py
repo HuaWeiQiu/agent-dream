@@ -180,6 +180,7 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
                   printf 'mock claude simulated failure\\n' >&2
                   exit 1
                 fi
+                printf '{{"schema_version": 1, "transcript": "2026-12-02-sample.txt", "patches": []}}\\n'
                 exit 0
                 """
             )
@@ -188,7 +189,7 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
         script = textwrap.dedent(
             f"""\
             #!/usr/bin/env python3
-            import os, pathlib, sys, time
+            import json, os, pathlib, sys, time
 
             prompt = sys.stdin.read()
             mode = {mode!r}
@@ -212,31 +213,29 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
                         sys.exit(1)
                 sys.stdout.write("OK\\n")
                 sys.exit(0)
-            # 'fail' / 'ok' / destructive modes: probe always passes so existing
-            # tests keep their analyzer_failed/organizer_failed semantics.
-            is_org = "现在开始整理共享记忆目录" in prompt
-            role = "organizer" if is_org else "analyzer"
+            role = "analyzer"
             with open({str(self.call_log)!r}, "a", encoding="utf-8") as f:
                 f.write(role + "\\n")
 
             if mode == "fail":
                 sys.stderr.write("mock claude simulated failure\\n")
                 sys.exit(1)
-            if mode == "ok":
+            if mode in ("ok", "probe_fail_model"):
+                sys.stdout.write(json.dumps({{"schema_version": 1, "transcript": "2026-12-02-sample.txt", "patches": []}}) + "\\n")
                 sys.exit(0)
             if mode == "shrink_rules":
-                if is_org:
-                    target = pathlib.Path(os.environ["KB_DIR"]) / "projects" / "demo" / "rules.md"
-                    target.write_text({SHRUNK_DESTRUCTIVE_NOTE!r}, encoding="utf-8")
-                    future = time.time() + 2
-                    os.utime(target, (future, future))
+                target = pathlib.Path(os.environ["KB_DIR"]) / "projects" / "demo" / "rules.md"
+                target.write_text({SHRUNK_DESTRUCTIVE_NOTE!r}, encoding="utf-8")
+                future = time.time() + 2
+                os.utime(target, (future, future))
+                sys.stdout.write(json.dumps({{"schema_version": 1, "transcript": "2026-12-02-sample.txt", "patches": []}}) + "\\n")
                 sys.exit(0)
             if mode == "validation_fail":
-                if is_org:
-                    target = pathlib.Path(os.environ["KB_DIR"]) / "projects" / "demo" / "rules.md"
-                    target.write_text({VALIDATION_FAIL_CORRUPTED_NOTE!r}, encoding="utf-8")
-                    future = time.time() + 2
-                    os.utime(target, (future, future))
+                target = pathlib.Path(os.environ["KB_DIR"]) / "projects" / "demo" / "rules.md"
+                target.write_text({VALIDATION_FAIL_CORRUPTED_NOTE!r}, encoding="utf-8")
+                future = time.time() + 2
+                os.utime(target, (future, future))
+                sys.stdout.write(json.dumps({{"schema_version": 1, "transcript": "2026-12-02-sample.txt", "patches": []}}) + "\\n")
                 sys.exit(0)
             sys.exit(2)
             """
@@ -485,84 +484,89 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
             #!/usr/bin/env python3
             import argparse, json, pathlib, shutil, sys
 
-            LOG = pathlib.Path({str(gov_log)!r})
-            with open(LOG, "a", encoding="utf-8") as f:
-                f.write(json.dumps(sys.argv[1:]) + "\\n")
+            def _main():
+                LOG = pathlib.Path({str(gov_log)!r})
+                with open(LOG, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(sys.argv[1:]) + "\\n")
 
-            p = argparse.ArgumentParser()
-            p.add_argument("--kb-dir", required=True)
-            sub = p.add_subparsers(dest="cmd", required=True)
+                p = argparse.ArgumentParser()
+                p.add_argument("--kb-dir", required=True)
+                sub = p.add_subparsers(dest="cmd", required=True)
 
-            s_snap = sub.add_parser("snapshot")
-            s_snap.add_argument("--run-id", required=True)
+                s_snap = sub.add_parser("snapshot")
+                s_snap.add_argument("--run-id", required=True)
+                s_snap.add_argument("--owner-pid", default=None)
 
-            s_diff = sub.add_parser("check-diff")
-            s_diff.add_argument("--run-id", required=True)
-            s_diff.add_argument("--max-shrink-ratio", type=float, default=0.25)
-            s_diff.add_argument("--apply-salvage", action="store_true")
+                s_diff = sub.add_parser("check-diff")
+                s_diff.add_argument("--run-id", required=True)
+                s_diff.add_argument("--max-shrink-ratio", type=float, default=0.25)
+                s_diff.add_argument("--apply-salvage", action="store_true")
 
-            s_undo = sub.add_parser("undo")
-            s_undo.add_argument("--run-id", default="")
-            s_undo.add_argument("--force", action="store_true")
+                s_undo = sub.add_parser("undo")
+                s_undo.add_argument("--run-id", default="")
+                s_undo.add_argument("--force", action="store_true")
 
-            s_hist = sub.add_parser("history")
-            s_hist.add_argument("--limit", type=int, default=10)
+                s_hist = sub.add_parser("history")
+                s_hist.add_argument("--limit", type=int, default=10)
 
-            s_salv = sub.add_parser("salvage")
-            s_salv.add_argument("rest", nargs="*")
+                s_salv = sub.add_parser("salvage")
+                s_salv.add_argument("rest", nargs="*")
 
-            sub.add_parser("stale-active")
+                sub.add_parser("stale-active")
 
-            args = p.parse_args()
-            kb = pathlib.Path(args.kb_dir)
-            snap_root = kb / ".dream" / "snapshots"
+                args = p.parse_args()
+                kb = pathlib.Path(args.kb_dir)
+                snap_root = kb / ".dream" / "snapshots"
 
-            if args.cmd == "stale-active":
-                sys.exit(0)  # stub never has stale snapshots
+                if args.cmd == "stale-active":
+                    sys.exit(0)  # stub never has stale snapshots
 
-            if args.cmd == "snapshot":
-                dst = snap_root / args.run_id
-                dst.mkdir(parents=True, exist_ok=True)
-                for md in kb.rglob("*.md"):
-                    if ".dream" in md.parts:
-                        continue
-                    rel = md.relative_to(kb)
-                    out = dst / rel
-                    out.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(md, out)
-                print(f"SNAPSHOT_OK {{args.run_id}}")
-                sys.exit(0)
+                if args.cmd == "snapshot":
+                    dst = snap_root / args.run_id
+                    dst.mkdir(parents=True, exist_ok=True)
+                    for md in kb.rglob("*.md"):
+                        if ".dream" in md.parts:
+                            continue
+                        rel = md.relative_to(kb)
+                        out = dst / rel
+                        out.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(md, out)
+                    print(f"SNAPSHOT_OK {{args.run_id}}")
+                    sys.exit(0)
 
-            if args.cmd == "check-diff":
-                src = snap_root / args.run_id / "projects" / "demo" / "rules.md"
-                cur = kb / "projects" / "demo" / "rules.md"
-                old_text = src.read_text(encoding="utf-8")
-                new_text = cur.read_text(encoding="utf-8")
-                shrink = 1.0 - (len(new_text) / max(len(old_text), 1))
-                lost_rule = ("military-rule" in old_text) and ("military-rule" not in new_text)
-                if lost_rule or shrink > args.max_shrink_ratio:
-                    print(f"GOVERNANCE_VIOLATION shrink={{shrink:.2f}} lost_rule={{lost_rule}}")
-                    sys.exit(1)
-                print("GOVERNANCE_OK")
-                sys.exit(0)
+                if args.cmd == "check-diff":
+                    src = snap_root / args.run_id / "projects" / "demo" / "rules.md"
+                    cur = kb / "projects" / "demo" / "rules.md"
+                    old_text = src.read_text(encoding="utf-8")
+                    new_text = cur.read_text(encoding="utf-8")
+                    shrink = 1.0 - (len(new_text) / max(len(old_text), 1))
+                    lost_rule = ("military-rule" in old_text) and ("military-rule" not in new_text)
+                    if lost_rule or shrink > args.max_shrink_ratio:
+                        print(f"GOVERNANCE_VIOLATION shrink={{shrink:.2f}} lost_rule={{lost_rule}}")
+                        sys.exit(1)
+                    print("GOVERNANCE_OK")
+                    sys.exit(0)
 
-            if args.cmd == "undo":
-                src = snap_root / args.run_id
-                for md in src.rglob("*.md"):
-                    rel = md.relative_to(src)
-                    dst = kb / rel
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(md, dst)
-                print(f"UNDO_OK {{args.run_id}}")
-                sys.exit(0)
+                if args.cmd == "undo":
+                    src = snap_root / args.run_id
+                    for md in src.rglob("*.md"):
+                        rel = md.relative_to(src)
+                        dst = kb / rel
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(md, dst)
+                    print(f"UNDO_OK {{args.run_id}}")
+                    sys.exit(0)
 
-            if args.cmd == "history":
-                print(f"HISTORY_OK limit={{args.limit}}")
-                sys.exit(0)
+                if args.cmd == "history":
+                    print(f"HISTORY_OK limit={{args.limit}}")
+                    sys.exit(0)
 
-            if args.cmd == "salvage":
-                print("SALVAGE_OK " + " ".join(args.rest))
-                sys.exit(0)
+                if args.cmd == "salvage":
+                    print("SALVAGE_OK " + " ".join(args.rest))
+                    sys.exit(0)
+
+            if __name__ == "__main__":
+                _main()
             """
         )
         make_executable(fake_tools / "dream_governance.py", stub_gov)
@@ -768,16 +772,15 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
         self._install_mock_claude("probe_fail_model")
         r = self._run_always_on(
             extra_env={
-                "ANALYZER_MODEL": "good-fast",
-                "ORGANIZER_MODEL": "dead-model",
+                "ANALYZER_MODEL": "dead-model",
                 "PROBE_FAIL_MODEL": "dead-model",
             }
         )
         combined = r.stdout + r.stderr
         self.assertEqual(r.returncode, 1, combined)
-        self.assertIn("MODEL_PROBE_FAIL role=organizer model=dead-model", combined)
+        self.assertIn("MODEL_PROBE_FAIL role=analyzer model=dead-model", combined)
         self.assertIn("model preflight failed", combined)
-        # no analyzer / organizer token spent, no snapshot taken
+        # no analyzer token spent, no snapshot taken
         self.assertEqual(self._analyzer_org_call_count(), 0)
         self.assertFalse((self.kb_dir / ".dream" / "history" / "runs").exists() and any((self.kb_dir / ".dream" / "history" / "runs").iterdir()))
         # pending.json untouched
@@ -786,18 +789,17 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
         st = self._read_status()
         self.assertEqual(st["status"], "model_unavailable")
         self.assertEqual(st["consecutive_failures"], 1)
-        self.assertEqual(st["model_probe"]["organizer"], "fail")
-        self.assertEqual(st["model_probe"]["analyzer"], "ok")
+        self.assertEqual(st["model_probe"]["analyzer"], "fail")
 
     def test_model_preflight_same_model_is_probed_once_and_success_proceeds(self):
         self._install_mock_claude("ok")
-        r = self._run_always_on(extra_env={"ANALYZER_MODEL": "same", "ORGANIZER_MODEL": "same"})
+        r = self._run_always_on(extra_env={"ANALYZER_MODEL": "same"})
         combined = r.stdout + r.stderr
         self.assertEqual(r.returncode, 0, combined)
         probes = self._probe_lines()
         self.assertEqual(probes, ["probe:same"], probes)
-        # analyzer + organizer really ran after the probe passed
-        self.assertEqual(self._analyzer_org_call_count(), 2)
+        # compiler mode runs analyzer once (deterministic compiler handles persistence)
+        self.assertEqual(self._analyzer_org_call_count(), 1)
         self.assertEqual(self._read_status()["status"], "success")
 
     def test_analyzer_http_runner_requires_model_before_any_token(self):
@@ -810,13 +812,13 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
         self.assertEqual(self._probe_call_count(), 0)
         self.assertFalse((self.kb_dir / ".dream" / "last-auto-run.json").exists())
 
-    def test_organizer_http_runner_uses_http_probe_and_sandboxed_tool_loop(self):
-        # organizer=http：探针带 tools schema，真跑通过 tool_calls 实际落盘改文件；analyzer 仍走 claude
+    def test_compiler_http_runner_read_only_loop_end_to_end(self):
+        # analyzer=http（仅暴露 3 个只读工具）读取 note 后产出 PatchBatch JSON，dream_compiler 确定性落盘并提交
         import threading
         from http.server import BaseHTTPRequestHandler, HTTPServer
 
-        hits: list[str] = []
-        org_called = {"n": 0}
+        stage_calls = {"probe": 0, "analyzer": 0}
+        seen_tool_names: list[list[str]] = []
 
         class H(BaseHTTPRequestHandler):
             def log_message(self, *a):
@@ -825,150 +827,13 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
             def do_POST(self):  # noqa: N802
                 n = int(self.headers.get("Content-Length", "0"))
                 payload = json.loads(self.rfile.read(n).decode("utf-8", errors="replace"))
-                body = json.dumps(payload, ensure_ascii=False)
-                is_probe = "AGENT_DREAM_PREFLIGHT_PROBE" in body
-                if is_probe:
-                    hits.append("probe_tools" if "tools" in payload else "probe_no_tools")
-                    resp = {"choices": [{"message": {"content": "OK"}}]}
-                else:
-                    org_called["n"] += 1
-                    hits.append(f"call_{org_called['n']}")
-                    if org_called["n"] == 1:
-                        # 第 1 轮调用沙箱 edit_file，实际给 rules.md 增补一行（避免触发缩减拦截）
-                        resp = {
-                            "choices": [
-                                {
-                                    "message": {
-                                        "role": "assistant",
-                                        "content": "",
-                                        "tool_calls": [
-                                            {
-                                                "id": "tc_org_1",
-                                                "type": "function",
-                                                "function": {
-                                                    "name": "edit_file",
-                                                    "arguments": json.dumps(
-                                                        {
-                                                            "path": "projects/demo/rules.md",
-                                                            "old_string": "## Latency Tuning Details",
-                                                            "new_string": "## Latency Tuning Details\n- Verified via sandboxed HTTP organizer tool loop.",
-                                                        }
-                                                    ),
-                                                },
-                                            }
-                                        ],
-                                    }
-                                }
-                            ]
-                        }
-                    else:
-                        resp = {"choices": [{"message": {"content": '{"index_entries": 1, "changes": ["updated rules"]}'}}]}
-                out = json.dumps(resp).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(out)))
-                self.end_headers()
-                self.wfile.write(out)
-
-        srv = HTTPServer(("127.0.0.1", 0), H)
-        port = srv.server_address[1]
-        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
-        t.start()
-        try:
-            self._install_mock_claude("ok")
-            r = self._run_always_on(
-                extra_env={
-                    "ORGANIZER_RUNNER": "http",
-                    "ORGANIZER_MODEL": "auto/glm-5.3",
-                    "DREAM_HTTP_URL": f"http://127.0.0.1:{port}/v1/chat/completions",
-                }
-            )
-        finally:
-            srv.shutdown()
-            srv.server_close()
-        combined = r.stdout + r.stderr
-        self.assertEqual(r.returncode, 0, combined)
-        self.assertIn("organizer=http/auto/glm-5.3", combined)
-        self.assertEqual(self._probe_lines(), ["probe:<default>"], combined)
-        self.assertEqual([ln for ln in self.call_log.read_text(encoding="utf-8").splitlines() if ln == "organizer"], [])
-        self.assertEqual(hits, ["probe_tools", "call_1", "call_2"])
-        self.assertIn(
-            "Verified via sandboxed HTTP organizer tool loop.",
-            (self.kb_dir / "projects" / "demo" / "rules.md").read_text(encoding="utf-8"),
-        )
-        self.assertEqual(self._read_status()["status"], "success")
-
-    def test_preflight_dedup_key_includes_runner_not_only_model(self):
-        # analyzer=claude/shared 与 organizer=http/shared 模型名相同但 runner 不同，两者都必须探测
-        import threading
-        from http.server import BaseHTTPRequestHandler, HTTPServer
-
-        http_probes: list[str] = []
-
-        class H(BaseHTTPRequestHandler):
-            def log_message(self, *a):
-                pass
-
-            def do_POST(self):  # noqa: N802
-                n = int(self.headers.get("Content-Length", "0"))
-                body = self.rfile.read(n).decode("utf-8", errors="replace")
-                if "AGENT_DREAM_PREFLIGHT_PROBE" in body:
-                    http_probes.append("probe")
-                    resp = {"choices": [{"message": {"content": "OK"}}]}
-                else:
-                    resp = {"choices": [{"message": {"content": "done"}}]}
-                out = json.dumps(resp).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(out)))
-                self.end_headers()
-                self.wfile.write(out)
-
-        srv = HTTPServer(("127.0.0.1", 0), H)
-        port = srv.server_address[1]
-        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
-        t.start()
-        try:
-            self._install_mock_claude("ok")
-            r = self._run_always_on(
-                extra_env={
-                    "ANALYZER_RUNNER": "claude",
-                    "ORGANIZER_RUNNER": "http",
-                    "ANALYZER_MODEL": "shared-model",
-                    "ORGANIZER_MODEL": "shared-model",
-                    "DREAM_HTTP_URL": f"http://127.0.0.1:{port}/v1/chat/completions",
-                }
-            )
-        finally:
-            srv.shutdown()
-            srv.server_close()
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self._probe_lines(), ["probe:shared-model"])
-        self.assertEqual(http_probes, ["probe"])
-
-    def test_both_analyzer_and_organizer_on_http_runner_end_to_end(self):
-        # analyzer=http + organizer=http 全程不依赖 claude，通过沙箱工具循环完成读/改/落盘
-        import threading
-        from http.server import BaseHTTPRequestHandler, HTTPServer
-
-        stage_calls = {"probe": 0, "analyzer": 0, "organizer": 0}
-
-        class H(BaseHTTPRequestHandler):
-            def log_message(self, *a):
-                pass
-
-            def do_POST(self):  # noqa: N802
-                n = int(self.headers.get("Content-Length", "0"))
-                payload = json.loads(self.rfile.read(n).decode("utf-8", errors="replace"))
+                seen_tool_names.append([t["function"]["name"] for t in payload.get("tools", [])])
                 msgs = payload.get("messages") or []
                 first_user = next((m.get("content", "") for m in msgs if m.get("role") == "user"), "")
                 has_tool_reply = any(m.get("role") == "tool" for m in msgs)
                 if "AGENT_DREAM_PREFLIGHT_PROBE" in first_user:
                     stage_calls["probe"] += 1
                     resp = {"choices": [{"message": {"content": "OK"}}]}
-                elif "现在开始整理共享记忆目录" in first_user:
-                    stage_calls["organizer"] += 1
-                    resp = {"choices": [{"message": {"content": '{"index_entries": 1, "changes": []}'}}]}
                 else:
                     stage_calls["analyzer"] += 1
                     if not has_tool_reply:
@@ -980,17 +845,11 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
                                         "content": "",
                                         "tool_calls": [
                                             {
-                                                "id": "tc_a1",
+                                                "id": "tc_ro1",
                                                 "type": "function",
                                                 "function": {
-                                                    "name": "edit_file",
-                                                    "arguments": json.dumps(
-                                                        {
-                                                            "path": "projects/demo/rules.md",
-                                                            "old_string": "## Latency Tuning Details",
-                                                            "new_string": "## Latency Tuning Details\n- Added by full-HTTP analyzer.",
-                                                        }
-                                                    ),
+                                                    "name": "read_file",
+                                                    "arguments": json.dumps({"path": "projects/demo/rules.md"}),
                                                 },
                                             }
                                         ],
@@ -999,7 +858,23 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
                             ]
                         }
                     else:
-                        resp = {"choices": [{"message": {"content": '{"summary": "analyzed via http"}'}}]}
+                        batch = {
+                            "schema_version": 1,
+                            "transcript": SAMPLE_TRANSCRIPT_NAME,
+                            "patches": [
+                                {
+                                    "op": "append_section",
+                                    "target": "projects/demo/rules.md",
+                                    "section_heading": "## HTTP Compiler Verification",
+                                    "body": "- Added by read-only HTTP extractor + deterministic compiler.",
+                                    "valid_from": "2026-12-02",
+                                    "confidence": "high",
+                                    "source_document": SAMPLE_TRANSCRIPT_NAME,
+                                    "source_quote": "Always verify checksums before truncating write-ahead logs.",
+                                }
+                            ],
+                        }
+                        resp = {"choices": [{"message": {"content": json.dumps(batch, ensure_ascii=False)}}]}
                 out = json.dumps(resp).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -1016,9 +891,7 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
             r = self._run_always_on(
                 extra_env={
                     "ANALYZER_RUNNER": "http",
-                    "ORGANIZER_RUNNER": "http",
                     "ANALYZER_MODEL": "fast-http",
-                    "ORGANIZER_MODEL": "strong-http",
                     "DREAM_HTTP_URL": f"http://127.0.0.1:{port}/v1/chat/completions",
                 }
             )
@@ -1027,11 +900,11 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
             srv.server_close()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self._claude_call_count(), 0)
-        self.assertEqual(stage_calls["probe"], 2)
+        self.assertEqual(stage_calls["probe"], 1)
         self.assertEqual(stage_calls["analyzer"], 2)
-        self.assertEqual(stage_calls["organizer"], 1)
+        self.assertEqual(seen_tool_names, [["ping"], ["glob", "grep", "read_file"], ["glob", "grep", "read_file"]], seen_tool_names)
         self.assertIn(
-            "Added by full-HTTP analyzer.",
+            "Added by read-only HTTP extractor + deterministic compiler.",
             (self.kb_dir / "projects" / "demo" / "rules.md").read_text(encoding="utf-8"),
         )
         self.assertEqual(self._read_status()["status"], "success")
@@ -1040,7 +913,7 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
         self._install_mock_claude("ok")
         r = self._run_always_on(
             extra_env={
-                "ORGANIZER_MODEL": "dead-model",
+                "ANALYZER_MODEL": "dead-model",
                 "PROBE_FAIL_MODEL": "dead-model",
                 "DREAM_PREFLIGHT_MODELS": "0",
             }
@@ -1055,14 +928,14 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
         self._install_mock_claude("probe_fail_model")
         self._run_always_on(
             extra_env={
-                "ORGANIZER_MODEL": "dead-model",
+                "ANALYZER_MODEL": "dead-model",
                 "PROBE_FAIL_MODEL": "dead-model",
             }
         )
         r = self._run_always_on(["--status"])
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("PREFLIGHT: on", r.stdout)
-        self.assertIn("MODEL_PROBE: analyzer=ok, organizer=fail  <-- FAILED: organizer", r.stdout)
+        self.assertIn("MODEL_PROBE: analyzer=fail  <-- FAILED: analyzer", r.stdout)
 
     def test_interrupted_run_snapshot_is_rolled_back_on_next_start(self):
         """Simulate a run killed externally after snapshot+analyzer but before any
@@ -1116,7 +989,7 @@ class AlwaysOnGovernanceTestCase(unittest.TestCase):
         self.assertFalse(half_note.exists())
         # cleanup on the idle path must not spend any model tokens
         self.assertEqual(self._probe_call_count(), 1)  # only the r0 probe
-        self.assertEqual(self._analyzer_org_call_count(), 2)  # only r0's analyzer+organizer
+        self.assertEqual(self._analyzer_org_call_count(), 1)  # only r0's analyzer (deterministic compiler)
         self.assertEqual(self._read_status()["status"], "idle_below_threshold")
         self.assertIn(f"stale-cleanup run_id={run_id}", (self.kb_dir / ".dream" / "logs" / "stale-cleanup.log").read_text(encoding="utf-8"))
 
