@@ -169,7 +169,7 @@ git clone https://github.com/HuaWeiQiu/agent-dream.git ~/Projects/agent-dream
 python3 tools/export_sessions.py --dry-run --verbose
 ./tools/dream_gate.sh export
 
-# 4. 蒸馏：对 pending.json 里每份 transcript 运行 Always-On（compiler 或 legacy 模式）
+# 4. 蒸馏：对 pending.json 里每份 transcript 运行 Always-On（只读提取 + 确定性 Compiler 模式）
 ./tools/dream_always_on.sh --force --preview-compiler   # 无损预览 compiler 补丁与 Diff
 ./tools/dream_always_on.sh --force                      # 正式执行（只读 Extractor -> 确定性 Compiler）
 

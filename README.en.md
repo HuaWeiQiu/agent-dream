@@ -51,7 +51,7 @@ tools/
   bootstrap.sh                 One-command portable setup (init empty KB & synonyms, wire Agent rules/MCP & Claude hooks)
   dream_gate.sh                Gate CLI: check / pending / export / mark-done / history / undo / salvage / quarantine / sim / correct
   dream_always_on.sh           Thin Bash launcher for launchd (sets PATH, loads always-on.env, execs dream_run.py; supports `--preview-compiler` shadow preview)
-  dream_run.py                 Always-On Python stage state machine (preflight, locking, legacy Analyzer/Organizer or Patch IR compiler mode, negative-knowledge injection, shadow preview, validation, rollback, recall eval, GC)
+  dream_run.py                 Always-On Python stage state machine (preflight, locking, read-only Extractor + deterministic Patch IR compiler, negative-knowledge injection, shadow preview, validation, rollback, recall eval, GC)
   dream_store.py               Unified SQLite WAL runtime store (.dream/runtime.db — 11 tables for cursors/pending/runs/Hebbian/salvage/snapshots with seamless legacy migration)
   dream_compiler.py            Deterministic Patch/Claim IR compiler (per-patch provenance/secret/lock/negative-SIM pre-check, color unified diff preview, `quarantine list|show|replay|dismiss` lifecycle, canonical Markdown & _index.md upsert)
   dream_correct.py             Tri-state fact correction engine (Write-Correctness Laws: authoritative update, restatement -> `[[wikilink]]`, locked/military-rule review guard, historical freeze, SHA-256 CAS, deep validate auto-rollback, undoable ledger)
