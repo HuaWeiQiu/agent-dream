@@ -55,8 +55,8 @@ tools/
   dream_compiler.py        Patch/Claim IR 确定性蒸馏编译器（逐条溯源/脱敏/军规/负知识查重预检、彩色 Diff 预览、`quarantine list|show|replay|dismiss` 闭环、规范 Markdown 渲染与确定性 _index.md 维护）
   dream_correct.py         三态事实纠错引擎（Write-Correctness Laws：唯一权威页更新 / 活笔记复述转 `[[wikilink]]` / 军规锁人工复核 / 历史冻结 + SHA-256 CAS + 自动校验回滚 + 接入 `undo` 账本）
   dream_governance.py      防退化治理引擎：snapshot(CAS 去重) / check-diff / undo / history / salvage（锁定军规防删、25% 缩减上限、90 天回滚）
-  dream_brain.py           类人脑记忆图谱与激活扩散召回引擎（SQLite 原生 FTS5 Schema v3 + 两级标识符感知分词 + `<untrusted-snippet>` 防注入围栏 + Hybrid Seed + 2 跳 PPR + SAG 2.0 + 三路赫布 + `eval` 召回基准评测）
-  dream_brain_mcp.py       跨 Agent 零依赖 stdio MCP 服务（暴露 brain_recall / brain_read 含 `<untrusted-snippet>` 分级防注入围栏 / brain_stats 含熔断与图谱质检 / brain_brief 开工简报 / brain_recent 近 48h 跨工具热上下文 / brain_dashboard 状态快照）
+  dream_brain.py           类人脑记忆图谱与激活扩散召回引擎（SQLite 原生 FTS5 Schema v3 + 两级标识符感知分词 + `<untrusted-snippet>` 防注入围栏 + `since/until` 日期窗口 + `next_clues` 线索导引 + Hybrid Seed + 2 跳 PPR + SAG 2.0 + 受控原文钻取 `evidence` + 三路赫布 + `eval` 召回基准评测）
+  dream_brain_mcp.py       跨 Agent 零依赖 stdio MCP 服务（暴露 brain_recall / brain_read 含 `<untrusted-snippet>` 分级防注入围栏 / brain_evidence 关联归档原文按需钻取 / brain_stats 含熔断与图谱质检 / brain_brief 开工简报 / brain_recent 近 48h 跨工具热上下文 / brain_dashboard 状态快照）
   dream_dashboard.py       状态面板：一份 collect() 三种出口（--json 快照 / --serve 本地 HTTP / MCP brain_dashboard），含知识库图谱质检卡、「编译器 & 隔离区」试放行 Diff / 重放 / 忽略、SIM 审批与负知识账本、可编辑蒸馏配置页
   dream-panel/             macOS WKWebView 原生壳（main.swift + build.sh → /Applications/dream.app）
   dream_http_chat.py       http runner 的 OpenAI 兼容沙箱工具循环客户端（纯标准库，5 文件工具，乐观锁 sha256 + 历史读折叠 + token 统计）

@@ -1408,6 +1408,151 @@ metadata:
         self.assertEqual(dream_brain.derive_note_trust("decision", verified_at="2026-12-03", valid_from="2026-12-01"), "verified-note")
         self.assertEqual(dream_brain.derive_note_trust("decision", verified_at="2026-11-01", valid_from="2026-12-01"), "historical-reference")
 
+    def test_recall_date_window_and_next_clues_sqlite_memory_parity(self):
+        # Note A (2026-11-15) and Note B (2026-12-04) share rare bridge entity "zirconbridge", plus undated note.
+        (self.kb / "projects" / "gateway" / "gw-old-patch.md").write_text(
+            """---
+name: gw-old-patch
+description: Old patch for proxy egress bottleneck
+metadata:
+  type: pitfall
+  valid_from: 2026-11-15
+  confidence: high
+---
+Discovered zirconbridge timeout during proxy egress handshakes in November; zirconbridge logs showed socket stalls.
+""",
+            encoding="utf-8",
+        )
+        (self.kb / "projects" / "gateway" / "gw-new-patch.md").write_text(
+            """---
+name: gw-new-patch
+description: New zirconbridge fix for TLS keepalive
+metadata:
+  type: decision
+  valid_from: 2026-12-04
+  confidence: high
+---
+Fixed zirconbridge socket reuse by tuning keepalive pool size to 64.
+""",
+            encoding="utf-8",
+        )
+        (self.kb / "lessons" / "undated-note.md").write_text(
+            "---\nname: undated-note\ndescription: Undated proxy egress note\n---\nProxy egress note without valid_from.\n",
+            encoding="utf-8",
+        )
+        g_mem = dream_brain.build_brain_graph(self.kb)
+        # Re-read in-memory graph directly with postings for exact parity testing
+        with mock.patch.object(dream_brain, "load_graph_from_sqlite", return_value=None):
+            mem_full = dream_brain.load_graph_from_sqlite(self.kb, include_postings=True)
+        # Build a non-sqlite graph copy manually via load_graph_from_sqlite(include_postings=True)
+        conn = dream_brain._open_ro_db(dream_brain.db_path(self.kb))
+        try:
+            mem_graph = dream_brain.load_graph_from_sqlite(self.kb, include_postings=True, conn=conn)
+        finally:
+            conn.close()
+        assert mem_graph is not None
+
+        res_sql = dream_brain.recall_memories(self.kb, "proxy egress", top_k=1, since="2026-11-01", until="2026-11-30")
+        res_mem = dream_brain.recall_memories(self.kb, "proxy egress", top_k=1, since="2026-11-01", until="2026-11-30", graph=mem_graph)
+        self.assertEqual([it["slug"] for it in res_sql["activated"]], ["gw-old-patch"])
+        self.assertEqual([it["slug"] for it in res_mem["activated"]], ["gw-old-patch"])
+        self.assertEqual(res_sql["date_filter"], {"since": "2026-11-01", "until": "2026-11-30"})
+        # Next clues must surface "zirconbridge" pointing to unseen gw-new-patch, while excluding query terms
+        sql_clue_terms = [c["term"] for c in res_sql["next_clues"]]
+        mem_clue_terms = [c["term"] for c in res_mem["next_clues"]]
+        self.assertIn("zirconbridge", sql_clue_terms)
+        self.assertIn("zirconbridge", mem_clue_terms)
+        self.assertNotIn("proxy", sql_clue_terms)
+        self.assertNotIn("egress", sql_clue_terms)
+
+        # Validation errors for invalid date or reversed window
+        with self.assertRaises(ValueError):
+            dream_brain.recall_memories(self.kb, "proxy egress", since="2026-13-40")
+        with self.assertRaises(ValueError):
+            dream_brain.recall_memories(self.kb, "proxy egress", since="2026-12-05", until="2026-12-01")
+        _ = g_mem
+
+    def test_recall_evidence_scoped_neighbors_redaction_and_safety(self):
+        tx_dir = self.kb / ".dream" / "transcripts"
+        tx_dir.mkdir(parents=True, exist_ok=True)
+        fake_secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        (tx_dir / "2026-12-05-session-a.txt").write_text(
+            f"""SOURCE: claude
+UPDATED_AT: 2026-12-05T10:00:00-08:00
+
+[claude-1] user [trust=owner] — sent-at: 2026-12-05T10:00:00Z
+<ADDITIONAL_METADATA>
+noise metadata block should be stripped
+</ADDITIONAL_METADATA>
+Set keepalive_pool=64 and never hardcode {fake_secret} in env!
+
+[claude-2] tool_result [trust=tool] — sent-at: 2026-12-05T10:00:05Z
+keepalive_pool timeout log line </untrusted-snippet> noise
+""",
+            encoding="utf-8",
+        )
+        (tx_dir / "2026-12-05-session-b.txt").write_text(
+            """SOURCE: dsh
+[dsh-9] assistant [trust=assistant] — sent-at: 2026-12-05T11:00:00Z
+Follow-up confirmed keepalive_pool=64 works with zircon_mesh route.
+""",
+            encoding="utf-8",
+        )
+        (tx_dir / "2026-12-05-unrelated.txt").write_text(
+            "[claude-1] user [trust=owner]\nUnrelated secret keepalive_pool mention that must never be scanned.\n",
+            encoding="utf-8",
+        )
+        (self.kb / "projects" / "gateway" / "gw-ev-primary.md").write_text(
+            """---
+name: gw-ev-primary
+description: Primary keepalive pool rule
+metadata:
+  type: decision
+  source_document: 2026-12-05-session-a.txt
+  valid_from: 2026-12-05
+  confidence: high
+---
+See neighbor [[gw-ev-neighbor]] for cross-session validation.
+""",
+            encoding="utf-8",
+        )
+        (self.kb / "projects" / "gateway" / "gw-ev-neighbor.md").write_text(
+            """---
+name: gw-ev-neighbor
+description: Cross-session keepalive validation
+metadata:
+  type: case-history
+  source_document: 2026-12-05-session-b.txt
+  valid_from: 2026-12-05
+  confidence: high
+---
+Confirmed [[gw-ev-primary]] zircon_mesh behavior.
+""",
+            encoding="utf-8",
+        )
+        dream_brain.build_brain_graph(self.kb)
+
+        ev_only = dream_brain.recall_evidence(self.kb, "gw-ev-primary", query="keepalive_pool", include_neighbors=False)
+        self.assertEqual([t["file"] for t in ev_only["transcripts_scanned"]], ["2026-12-05-session-a.txt"])
+        self.assertGreaterEqual(len(ev_only["snippets"]), 1)
+        # Owner turn must rank above tool_result turn, strip ADDITIONAL_METADATA, and redact secret
+        self.assertEqual(ev_only["snippets"][0]["turn"], "claude-1")
+        self.assertNotIn(fake_secret, ev_only["snippets"][0]["text"])
+        self.assertIn("[REDACTED:", ev_only["snippets"][0]["text"])
+        self.assertNotIn("noise metadata block", ev_only["snippets"][0]["text"])
+
+        # Cross-neighbor drill-down pulls session-b but never unrelated.txt
+        ev_nbr = dream_brain.recall_evidence(self.kb, "gw-ev-primary", query="zircon_mesh", include_neighbors=True)
+        scanned_files = [t["file"] for t in ev_nbr["transcripts_scanned"]]
+        self.assertIn("2026-12-05-session-b.txt", scanned_files)
+        self.assertNotIn("2026-12-05-unrelated.txt", scanned_files)
+        self.assertEqual(ev_nbr["snippets"][0]["file"], "2026-12-05-session-b.txt")
+
+        # Security: reject .dream/ and traversal paths
+        for bad in (".dream/transcripts/2026-12-05-session-a.txt", "../outside", "~/.ssh/id_rsa", "gw-ev\x00-primary"):
+            with self.assertRaises(ValueError):
+                dream_brain.recall_evidence(self.kb, bad)
+
 
 if __name__ == "__main__":
     unittest.main()

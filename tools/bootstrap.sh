@@ -117,8 +117,9 @@ description: >
 ## 何时主动查记忆（按问题类型选工具）
 
 1. **具体项目 / 历史报错 / 性能基线 / 架构取舍 / 军规红线 / 「之前怎么做的」**：
-   - 动手前优先调用 `agent-dream` MCP 的 `brain_recall`（无 MCP 时回退执行 `python3 "{repo_dir}/tools/dream_brain.py" recall "<关键词/现象>" --cwd "$PWD" --explain` 或读 `{kb_dir}/_index.md`）。
+   - 动手前优先调用 `agent-dream` MCP 的 `brain_recall`（支持可选 `since` / `until` 日期窗口；`explain=True` 时会给出 `next_clues` 供 2 跳定向追查；无 MCP 时回退执行 `python3 "{repo_dir}/tools/dream_brain.py" recall "<关键词/现象>" --cwd "$PWD" --explain` 或读 `{kb_dir}/_index.md`）。
    - 命中相关 `[[slug]]` 后，通过 MCP `brain_read` 展开 1–3 篇笔记（`{kb_dir}/projects/<项目名>/` 或 `{kb_dir}/lessons/`），遵守军规并避开已证伪弯路。
+   - 仅当 `brain_read` 编译笔记和 `source_quote` 仍缺少具体命令/报错细节时，按需调用 `brain_evidence(slug, query, include_neighbors=...)` 钻取关联脱敏原文片段（严格隔离于 `raw-transcript-evidence` 围栏内）。
 2. **某项目近 7 天动态 / 开工热身**：
    - 调用 `agent-dream` MCP 的 `brain_brief(cwd="<项目目录>")` 获取最新必读笔记、7 天变更和待闭环 SIM。
 3. **跨项目泛问「最近在忙什么 / 这两天改了什么 / 近期进展」**：
@@ -148,7 +149,7 @@ def upsert_rule(p: Path) -> None:
     block = (
         f"{start}\n# 全局项目记忆触发规则（agent-dream）\n\n"
         f"本机所有 AI Agent 共读同一份项目经验库：`{kb_dir}`（由 `{repo_dir}` 维护，Always-On 自动蒸馏）。\n\n"
-        f'- **动手前查记忆**：具体项目/报错/基线/军规优先调用 `agent-dream` MCP 的 `brain_recall` / `brain_read`（无 MCP 回退 `python3 "{repo_dir}/tools/dream_brain.py" recall "<现象>" --cwd "$PWD"` 或 `{kb_dir}/_index.md`）；查近 48h 跨工具动态用 `brain_recent(days=2)` + `brain_dashboard` / `brain_brief(cwd)`；仅展开 1–3 篇，实机优先。\n'
+        f'- **动手前查记忆**：具体项目/报错/基线/军规优先调用 `agent-dream` MCP 的 `brain_recall`（可带 `since`/`until` 及用 `next_clues` 多跳）/`brain_read`（缺原话细节再按需 `brain_evidence`；无 MCP 回退 `python3 "{repo_dir}/tools/dream_brain.py" recall "<现象>" --cwd "$PWD"` 或 `{kb_dir}/_index.md`）；查近 48h 跨工具动态用 `brain_recent(days=2)` + `brain_dashboard` / `brain_brief(cwd)`；仅展开 1–3 篇，实机优先。\n'
         f"- **沉淀记忆（Dream）**：每日自动蒸馏，手动立即触发用 `{repo_dir}/tools/dream_always_on.sh --force`。\n"
         f"{end}\n"
     )

@@ -23,14 +23,14 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from dream_config import resolve_kb_dir  # noqa: E402
 from dream_io import (  # noqa: E402
-    collect_md_files, file_lock, infer_project_and_target, iter_non_fence_lines,
-    load_json, load_project_map, now_iso, parse_iso_dt, safe_float, safe_int,
+    collect_md_files, file_lock, infer_project_and_target, is_within, iter_non_fence_lines,
+    load_json, load_project_map, now_iso, parse_iso_dt, redact_secrets, safe_float, safe_int,
     save_json, sha256_bytes, sqlite_ro_uri,
 )
 import dream_store  # noqa: E402
 from dream_yaml import (  # noqa: E402
     clean_scalar, extract_refs, is_stub_body, norm_key, normalize_slug,
-    parse_frontmatter, split_frontmatter, value_items,
+    parse_frontmatter, resolve_source_documents, split_frontmatter, value_items,
 )
 
 INDEX_NAME, SCHEMA_VERSION, TOKENIZER_VERSION, SQL_CHUNK = "_index.md", "3", "2", 400
@@ -47,6 +47,25 @@ DEFAULT_OLLAMA_EMBED_URL = "http://127.0.0.1:11434/api/embed"
 DEFAULT_OPENAI_EMBED_URL = "https://api.openai.com/v1/embeddings"
 DEFAULT_EMBED_RECALL_TIMEOUT_MS, DEFAULT_EMBED_BUILD_TIMEOUT_MS = 150.0, 5000.0
 SESSION_MAX_AGE_DAYS, MAX_SESSION_COACT_WINDOW, MAX_SLUGS_PER_TRANSCRIPT = 7, 9, 10
+MAX_CLUES_DEFAULT, CLUE_DF_CAP = 5, 10
+MAX_EVIDENCE_FILES, MAX_EVIDENCE_FILE_BYTES = 5, 2 * 1024 * 1024
+DEFAULT_EVIDENCE_SNIPPETS, MAX_EVIDENCE_SNIPPETS = 4, 8
+DEFAULT_EVIDENCE_MAX_CHARS, MAX_EVIDENCE_SNIPPET_CHARS = 3500, 600
+_EVIDENCE_TURN_RE = re.compile(
+    r"^\[([a-z][a-z0-9_-]*-\d+)\]\s+(owner|user|human|assistant|system|tool_call|tool_result|tool)"
+    r"(?:\s+\[context-anchor\])?(?:\s+\[trust=([a-z0-9_+-]+)\])?(?:\s+\[context-anchor\])?"
+    r"(?:\s+[—-]\s+sent-at:\s*([^\s]+))?\s*$",
+    re.IGNORECASE,
+)
+_EVIDENCE_ADD_META_RE = re.compile(r"<ADDITIONAL_METADATA>[\s\S]*?(?:</ADDITIONAL_METADATA>|$)", re.IGNORECASE)
+_EVIDENCE_TRUST_WEIGHTS: Dict[str, float] = {
+    "owner": 1.25,
+    "assistant": 1.05,
+    "owner+quoted": 0.90,
+    "tool": 0.55,
+    "tool_result": 0.55,
+    "tool_call": 0.55,
+}
 
 _SELF_DISTILL_MARKERS = (
     "你是记忆维护与组织代理", "你是记忆目录收尾员", "prompts/analyzer.zh.md",
@@ -1248,7 +1267,7 @@ def _spread_and_score(top_seeds: List[Tuple[str, float]], nodes: Dict[str, dict]
     return scored
 
 
-def _recall_sqlite_seed_first(kb_dir: Path, query: str, q_low: str, unique_q: List[str], synonym_groups: Sequence[Sequence[str]], scope_branch: Optional[str], embed_cfg: dict, has_vectors: bool, hops: int, alpha: float, activity: dict, now: datetime.datetime, conn: Optional[sqlite3.Connection] = None) -> Optional[Tuple[List[dict], str]]:
+def _recall_sqlite_seed_first(kb_dir: Path, query: str, q_low: str, unique_q: List[str], synonym_groups: Sequence[Sequence[str]], scope_branch: Optional[str], embed_cfg: dict, has_vectors: bool, hops: int, alpha: float, activity: dict, now: datetime.datetime, conn: Optional[sqlite3.Connection] = None) -> Optional[Tuple[List[dict], str, int, Set[str]]]:
     own, conn = conn is None, conn if conn is not None else _open_ro_db(db_path(kb_dir))
     if conn is None: return None
     try:
@@ -1265,7 +1284,7 @@ def _recall_sqlite_seed_first(kb_dir: Path, query: str, q_low: str, unique_q: Li
                 df_map[term] = int(doc_cnt)
         active_terms = sorted(df_map, key=lambda t: (df_map[t], t))
         if not active_terms and not has_vectors:
-            return [], "bm25"
+            return [], "bm25", n_docs, set(unique_q)
 
         cand_nids: Set[int] = set()
         for i in range(0, len(active_terms), _FTS5_MATCH_CHUNK):
@@ -1278,7 +1297,7 @@ def _recall_sqlite_seed_first(kb_dir: Path, query: str, q_low: str, unique_q: Li
             ):
                 cand_nids.add(int(rid))
         if not cand_nids and not has_vectors:
-            return [], "bm25"
+            return [], "bm25", n_docs, set(unique_q)
 
         posts_by_nid: Dict[int, Tuple[Dict[str, int], Dict[str, int], Dict[str, int]]] = {}
         if active_terms and cand_nids:
@@ -1302,7 +1321,7 @@ def _recall_sqlite_seed_first(kb_dir: Path, query: str, q_low: str, unique_q: Li
 
         bm25 = {"n_docs": n_docs, "avg_title": safe_float(bm25_meta.get("avg_title"), 5.0), "avg_desc": safe_float(bm25_meta.get("avg_desc"), 20.0), "avg_body": safe_float(bm25_meta.get("avg_body"), 100.0), "df": df_map}
         top_seeds, matched_terms, sem_scores, triggered_syn, hybrid_mode = _score_seeds(kb_dir, query, q_low, unique_q, seed_nodes, bm25, synonym_groups, scope_branch, embed_cfg)
-        if not top_seeds: return [], hybrid_mode
+        if not top_seeds: return [], hybrid_mode, n_docs, set(unique_q)
 
         seed_nids = [s2n[s] for s, _ in top_seeds if s in s2n]
         reached, frontier_nids, fetched, adj_by_id = set(seed_nids), set(seed_nids), set(), defaultdict(list)
@@ -1330,11 +1349,108 @@ def _recall_sqlite_seed_first(kb_dir: Path, query: str, q_low: str, unique_q: Li
         for r in _query_batched(conn, f"SELECT {_NODE_COLS} FROM nodes WHERE slug IN ({{ph}})", [s for s in stub_mt if s not in full_nodes]):
             nd = _row_to_node(r); n2s[int(r[0])], full_nodes[nd["slug"]] = nd["slug"], nd
         adj = {n2s[si]: [{"to": n2s[di], "w": w, "kind": k} for di, w, k in outs if di in n2s] for si, outs in adj_by_id.items() if si in n2s}
-        return _spread_and_score(top_seeds, full_nodes, _merge_hyperedges(adj, dyn_edges), superseded_set, activity, matched_terms, sem_scores, q_low, alpha, hops, now), hybrid_mode
+        q_exp = set(unique_q) | {t for g in triggered_syn for t in g["exp_idfs"]}
+        return _spread_and_score(top_seeds, full_nodes, _merge_hyperedges(adj, dyn_edges), superseded_set, activity, matched_terms, sem_scores, q_low, alpha, hops, now), hybrid_mode, n_docs, q_exp
     except (sqlite3.Error, json.JSONDecodeError, ValueError):
         return None
     finally:
         if own: conn.close()
+
+
+def _parse_iso_date_arg(val: Optional[str], field: str) -> Optional[str]:
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s:
+        return None
+    if not ISO_DATE_RE.fullmatch(s):
+        raise ValueError(f"Invalid '{field}': expected YYYY-MM-DD.")
+    try:
+        datetime.date.fromisoformat(s)
+    except ValueError:
+        raise ValueError(f"Invalid '{field}': not a valid calendar date.")
+    return s
+
+
+def _matches_date_window(valid_from: str, since_d: Optional[str], until_d: Optional[str]) -> bool:
+    if not since_d and not until_d:
+        return True
+    vf = (valid_from or "").strip()[:10]
+    if not ISO_DATE_RE.fullmatch(vf):
+        return False
+    if since_d and vf < since_d:
+        return False
+    if until_d and vf > until_d:
+        return False
+    return True
+
+
+def _rank_next_clues(act_counts: Counter, df_map: Dict[str, int], n_docs: int, max_clues: int) -> List[Dict[str, Any]]:
+    cands: List[Tuple[float, int, str, int]] = []
+    for term, act_cnt in act_counts.items():
+        dc = int(df_map.get(term, 0))
+        unseen = dc - int(act_cnt)
+        if dc < 2 or unseen < 1:
+            continue
+        cands.append((_bm25_idf(dc, max(2, n_docs)), unseen, term, dc))
+    cands.sort(key=lambda x: (-x[0], -x[1], x[2]))
+    return [{"term": t, "notes": dc, "unseen_notes": unseen} for _, unseen, t, dc in cands[: max(0, max_clues)]]
+
+
+def _collect_next_clues_sqlite(
+    conn: sqlite3.Connection,
+    activated_slugs: Sequence[str],
+    excluded_terms: Set[str],
+    n_docs: int,
+    max_clues: int = MAX_CLUES_DEFAULT,
+) -> List[Dict[str, Any]]:
+    if not activated_slugs or n_docs < 2 or max_clues <= 0:
+        return []
+    max_df = min(CLUE_DF_CAP, max(2, int(n_docs * 0.10)))
+    act_counts: Counter = Counter()
+    try:
+        for ex_raw, in _query_batched(conn, "SELECT extra_json FROM nodes WHERE slug IN ({ph}) AND is_stub = 0", list(activated_slugs)):
+            if not ex_raw:
+                continue
+            bt = json.loads(ex_raw).get("bt", "")
+            for tok in dict.fromkeys(bt.split()):
+                if _is_bridge_entity(tok, excluded_terms):
+                    act_counts[tok] += 1
+        if not act_counts:
+            return []
+        df_map = {
+            term: int(dc)
+            for term, dc in _query_batched(conn, "SELECT term, doc FROM notes_fts_vocab WHERE term IN ({ph}) AND doc BETWEEN 2 AND ?", list(act_counts), extra=(max_df,))
+        }
+        return _rank_next_clues(act_counts, df_map, n_docs, max_clues)
+    except (sqlite3.Error, json.JSONDecodeError, ValueError):
+        return []
+
+
+def _collect_next_clues_memory(
+    nodes: Dict[str, dict],
+    df: Dict[str, int],
+    activated_slugs: Sequence[str],
+    excluded_terms: Set[str],
+    n_docs: int,
+    max_clues: int = MAX_CLUES_DEFAULT,
+) -> List[Dict[str, Any]]:
+    if not activated_slugs or n_docs < 2 or max_clues <= 0:
+        return []
+    max_df = min(CLUE_DF_CAP, max(2, int(n_docs * 0.10)))
+    act_counts: Counter = Counter()
+    for slug in activated_slugs:
+        nd = nodes.get(slug)
+        if not nd or nd.get("is_stub"):
+            continue
+        tt, td, tb = nd.get("t_title", {}), nd.get("t_desc", {}), nd.get("t_body", {})
+        for tok in (set(tt) | set(td) | set(tb)):
+            if _is_bridge_entity(tok, excluded_terms) and (tt.get(tok, 0) or td.get(tok, 0) or tb.get(tok, 0) >= 2):
+                act_counts[tok] += 1
+    if not act_counts:
+        return []
+    df_map = {t: int(dc) for t in act_counts if 2 <= (dc := int(df.get(t, 0))) <= max_df}
+    return _rank_next_clues(act_counts, df_map, n_docs, max_clues)
 
 
 def recall_memories(
@@ -1342,10 +1458,21 @@ def recall_memories(
     alpha: float = DEFAULT_ALPHA, hops: int = DEFAULT_HOPS, graph: Optional[dict] = None, now: Optional[datetime.datetime] = None,
     auto_build: bool = True, conn: Optional[sqlite3.Connection] = None, activity: Optional[dict] = None,
     synonym_groups: Optional[List[List[str]]] = None, project_map: Optional[Dict[str, str]] = None,
+    since: str = "", until: str = "",
 ) -> dict:
+    since_d = _parse_iso_date_arg(since, "since")
+    until_d = _parse_iso_date_arg(until, "until")
+    if since_d and until_d and since_d > until_d:
+        raise ValueError("Invalid date range: 'since' must not be after 'until'.")
+    date_filter = {"since": since_d, "until": until_d} if (since_d or until_d) else None
+
     t0, kb_dir = time.perf_counter(), Path(kb_dir)
     now, unique_q = now or datetime.datetime.now().astimezone(), list(dict.fromkeys(tokenize(query)))
-    empty = lambda mode="bm25", scope=None, toks=None: {"query": query, "tokens": toks or [], "scope_branch": scope, "hybrid_mode": mode, "threshold": threshold, "activated": [], "below_gate_top": None, "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2)}
+    empty = lambda mode="bm25", scope=None, toks=None: {
+        "query": query, "tokens": toks or [], "scope_branch": scope, "hybrid_mode": mode, "threshold": threshold,
+        "date_filter": date_filter, "activated": [], "next_clues": [], "below_gate_top": None,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
+    }
     if not query or not query.strip(): return empty()
 
     q_low, syn_groups = query.lower(), synonym_groups if synonym_groups is not None else load_synonyms(kb_dir)
@@ -1357,29 +1484,359 @@ def recall_memories(
         proj, tdir = infer_project_and_target(cwd, kb_dir, project_map if project_map is not None else load_project_map(kb_dir))
         if tdir.startswith("projects/"): scope_branch = f"projects/{proj}"
 
-    scored, hybrid_mode = None, "bm25"
-    if graph is None or graph.get("_sqlite_backed"):
-        if (conn is not None or db_path(kb_dir).is_file()) and (sr := _recall_sqlite_seed_first(kb_dir, query, q_low, unique_q, syn_groups, scope_branch, embed_cfg, has_vecs, hops, alpha, act, now, conn=conn)) is not None:
-            scored, hybrid_mode = sr
+    scored: Optional[List[dict]] = None
+    hybrid_mode, sql_n_docs, sql_excluded = "bm25", 0, set(unique_q)
+    mem_nodes: Optional[Dict[str, dict]] = None
+    mem_df: Dict[str, int] = {}
+    mem_n_docs, mem_excluded = 0, set(unique_q)
+    own_conn = conn is None
+    ro_conn = conn
+    try:
+        if graph is None or graph.get("_sqlite_backed"):
+            if ro_conn is None and db_path(kb_dir).is_file():
+                ro_conn = _open_ro_db(db_path(kb_dir))
+            if ro_conn is not None and (sr := _recall_sqlite_seed_first(kb_dir, query, q_low, unique_q, syn_groups, scope_branch, embed_cfg, has_vecs, hops, alpha, act, now, conn=ro_conn)) is not None:
+                scored, hybrid_mode, sql_n_docs, sql_excluded = sr
+            if scored is None:
+                if (gp := graph_path(kb_dir)).is_file() and isinstance((cand := load_json(gp, None)), dict) and "nodes" in cand:
+                    graph = cand
+                if graph is None or graph.get("_sqlite_backed"):
+                    if not auto_build: return empty(scope=scope_branch, toks=unique_q)
+                    graph = build_brain_graph(kb_dir)
+                    if graph.get("_sqlite_backed"):
+                        if ro_conn is None and db_path(kb_dir).is_file():
+                            ro_conn = _open_ro_db(db_path(kb_dir))
+                        if ro_conn is not None and (sr := _recall_sqlite_seed_first(kb_dir, query, q_low, unique_q, syn_groups, scope_branch, embed_cfg, has_vecs, hops, alpha, act, now, conn=ro_conn)) is not None:
+                            scored, hybrid_mode, sql_n_docs, sql_excluded = sr
         if scored is None:
-            if (gp := graph_path(kb_dir)).is_file() and isinstance((cand := load_json(gp, None)), dict) and "nodes" in cand:
-                graph = cand
-            if graph is None or graph.get("_sqlite_backed"):
-                if not auto_build: return empty(scope=scope_branch, toks=unique_q)
-                graph = build_brain_graph(kb_dir)
-                if graph.get("_sqlite_backed") and (sr := _recall_sqlite_seed_first(kb_dir, query, q_low, unique_q, syn_groups, scope_branch, embed_cfg, has_vecs, hops, alpha, act, now)) is not None:
-                    scored, hybrid_mode = sr
-    if scored is None:
-        assert graph is not None
-        nodes, adj, bm25 = graph["nodes"], graph["adj"], graph["bm25"]
-        top_seeds, matched_terms, sem_scores, triggered_syn, hybrid_mode = _score_seeds(kb_dir, query, q_low, unique_q, nodes, bm25, syn_groups, scope_branch, embed_cfg)
-        if not top_seeds: return empty(mode=hybrid_mode, scope=scope_branch, toks=unique_q)
-        dyn = _build_dynamic_hyperedges_memory(nodes, bm25.get("df", {}), [s for s, v in top_seeds[:4] if v >= 0.25], set(unique_q) | {t for g in triggered_syn for t in g["exp_idfs"]}, max(1, safe_int(bm25.get("n_docs"), 1)))
-        scored = _spread_and_score(top_seeds, nodes, _merge_hyperedges(adj, dyn), set(graph.get("superseded", [])), act, matched_terms, sem_scores, q_low, alpha, hops, now)
+            assert graph is not None
+            nodes, adj, bm25 = graph["nodes"], graph["adj"], graph["bm25"]
+            top_seeds, matched_terms, sem_scores, triggered_syn, hybrid_mode = _score_seeds(kb_dir, query, q_low, unique_q, nodes, bm25, syn_groups, scope_branch, embed_cfg)
+            if not top_seeds: return empty(mode=hybrid_mode, scope=scope_branch, toks=unique_q)
+            mem_excluded = set(unique_q) | {t for g in triggered_syn for t in g["exp_idfs"]}
+            mem_n_docs = max(1, safe_int(bm25.get("n_docs"), 1))
+            mem_nodes, mem_df = nodes, bm25.get("df", {})
+            dyn = _build_dynamic_hyperedges_memory(nodes, mem_df, [s for s, v in top_seeds[:4] if v >= 0.25], mem_excluded, mem_n_docs)
+            scored = _spread_and_score(top_seeds, nodes, _merge_hyperedges(adj, dyn), set(graph.get("superseded", [])), act, matched_terms, sem_scores, q_low, alpha, hops, now)
 
-    activated = [it for it in scored if it["score"] >= threshold][:top_k]
-    below = scored[0] if (not activated and scored) else None
-    return {"query": query, "tokens": unique_q, "scope_branch": scope_branch, "hybrid_mode": hybrid_mode, "threshold": threshold, "activated": activated, "below_gate_top": ({"slug": below["slug"], "score": below["score"]} if below else None), "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2)}
+        if date_filter:
+            scored = [it for it in scored if _matches_date_window(str(it.get("valid_from") or ""), since_d, until_d)]
+        activated = [it for it in scored if it["score"] >= threshold][:top_k]
+        below = scored[0] if (not activated and scored) else None
+        act_slugs = [str(it["slug"]) for it in activated]
+        if act_slugs and ro_conn is not None and sql_n_docs >= 2:
+            next_clues = _collect_next_clues_sqlite(ro_conn, act_slugs, sql_excluded, sql_n_docs)
+        elif act_slugs and mem_nodes is not None and mem_n_docs >= 2:
+            next_clues = _collect_next_clues_memory(mem_nodes, mem_df, act_slugs, mem_excluded, mem_n_docs)
+        else:
+            next_clues = []
+    finally:
+        if own_conn and ro_conn is not None:
+            ro_conn.close()
+
+    return {
+        "query": query, "tokens": unique_q, "scope_branch": scope_branch, "hybrid_mode": hybrid_mode,
+        "threshold": threshold, "date_filter": date_filter, "activated": activated,
+        "next_clues": next_clues,
+        "below_gate_top": ({"slug": below["slug"], "score": below["score"]} if below else None),
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
+    }
+
+
+# --- Controlled Raw-Transcript Evidence Drill-Down (SAG-Mem Layer 2) ---
+def _resolve_kb_note_safe(kb_root: Path, raw_slug: str, nodes: Dict[str, dict]) -> Tuple[str, Path]:
+    if not isinstance(raw_slug, str) or "\x00" in raw_slug:
+        raise ValueError("Invalid slug: must be a non-empty string.")
+    s = raw_slug.strip()
+    if s.startswith("[[") and s.endswith("]]"):
+        s = s[2:-2].strip()
+    cleaned = s.split("|", 1)[0].split("#", 1)[0].strip("'\" ")
+    if not cleaned:
+        raise ValueError("Invalid slug: must be a non-empty string.")
+    if cleaned.startswith(("/", "\\", "~")) or (len(cleaned) >= 2 and cleaned[1] == ":" and cleaned[0].isalpha()):
+        raise ValueError("Invalid slug: absolute or home-relative paths are forbidden.")
+    parts = [p for p in cleaned.replace("\\", "/").split("/") if p]
+    if any(p in ("..", ".") or p.lower() == ".dream" or p.startswith(".") for p in parts):
+        raise ValueError("Invalid slug: path traversal, hidden paths, and .dream/ access are forbidden.")
+
+    norm_no_md = cleaned[:-3] if cleaned.lower().endswith(".md") else cleaned
+    norm_rel = cleaned.replace("\\", "/")
+    norm_rel_md = norm_rel if norm_rel.lower().endswith(".md") else f"{norm_rel}.md"
+    low_no_md, low_rel_md = norm_no_md.lower(), norm_rel_md.lower()
+
+    resolved_slug, candidate = None, None
+    if cleaned in nodes:
+        resolved_slug, candidate = cleaned, kb_root / nodes[cleaned]["rel"]
+    elif norm_no_md in nodes:
+        resolved_slug, candidate = norm_no_md, kb_root / nodes[norm_no_md]["rel"]
+    else:
+        for sk, nd in nodes.items():
+            rel_str = str(nd.get("rel") or "").replace("\\", "/")
+            rl = rel_str.lower()
+            if sk.lower() == low_no_md or rl == low_rel_md or (rl.endswith(".md") and rl[:-3] == low_no_md):
+                resolved_slug, candidate = sk, kb_root / rel_str
+                break
+    if candidate is None:
+        direct = kb_root / norm_rel_md
+        if direct.is_file():
+            resolved_slug, candidate = direct.stem, direct
+        elif "/" not in norm_rel:
+            for p in collect_md_files(kb_root, include_index=False):
+                if p.stem.lower() == low_no_md:
+                    resolved_slug, candidate = p.stem, p
+                    break
+    if candidate is None or resolved_slug is None:
+        raise ValueError(f"Note not found: {cleaned}")
+    target = candidate.resolve()
+    dream_root = (kb_root / ".dream").resolve()
+    if not is_within(target, kb_root) or target == kb_root:
+        raise ValueError("Access denied: resolved path escapes knowledge base root.")
+    if is_within(target, dream_root) or any(p.startswith(".") or p.lower() == ".dream" for p in target.relative_to(kb_root).parts):
+        raise ValueError("Access denied: hidden paths and .dream/ cannot be read.")
+    if target.suffix.lower() != ".md" or not target.is_file():
+        raise ValueError(f"Note file does not exist: {cleaned}")
+    return resolved_slug, target
+
+
+def _note_fm_meta(path: Path) -> Tuple[str, str]:
+    try:
+        fm_text, _ = split_frontmatter(path.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return "", ""
+    if not fm_text:
+        return "", ""
+    fields, meta = parse_frontmatter(fm_text)
+    def fv(k: str) -> str:
+        nk = norm_key(k)
+        return clean_scalar(fields.get(nk) if nk in fields else meta.get(nk))
+    return fv("source-document"), fv("description")
+
+
+def _list_safe_transcripts(kb_root: Path) -> Dict[str, Path]:
+    tx_dir = kb_root / ".dream" / "transcripts"
+    if not tx_dir.is_dir():
+        return {}
+    try:
+        tx_res = tx_dir.resolve()
+    except OSError:
+        return {}
+    if not is_within(tx_res, kb_root):
+        return {}
+    out: Dict[str, Path] = {}
+    try:
+        for entry in sorted(tx_res.iterdir(), key=lambda p: p.name):
+            if entry.name.startswith(".") or not entry.is_file():
+                continue
+            try:
+                resolved = entry.resolve()
+            except OSError:
+                continue
+            if is_within(resolved, tx_res):
+                out[entry.name] = resolved
+    except OSError:
+        return {}
+    return out
+
+
+def _split_transcript_turns(text: str) -> List[Dict[str, str]]:
+    turns: List[Dict[str, str]] = []
+    cur: Optional[Dict[str, Any]] = None
+    has_structured = False
+
+    def _flush() -> None:
+        if cur is None:
+            return
+        body = _EVIDENCE_ADD_META_RE.sub(" ", "\n".join(cur["lines"])).strip()
+        if body:
+            turns.append({"turn": cur["turn"], "role": cur["role"], "trust": cur["trust"], "sent_at": cur["sent_at"], "text": body})
+
+    for line in text.splitlines():
+        if (m := _EVIDENCE_TURN_RE.match(line)):
+            has_structured = True
+            _flush()
+            role = m.group(2).lower()
+            trust = (m.group(3) or ("owner" if role in ("owner", "user", "human") else role)).lower()
+            sent_at = (m.group(4) or "").strip()
+            cur = {"turn": m.group(1), "role": role, "trust": trust, "sent_at": sent_at[:10] if len(sent_at) >= 10 else sent_at, "lines": []}
+        elif cur is not None:
+            cur["lines"].append(line)
+    _flush()
+
+    if has_structured or not text.strip():
+        return turns
+
+    # Legacy plain-Markdown transcript fallback: split on blank lines and pack ~700-char chunks.
+    paras = [p.strip() for p in re.split(r"\n\s*\n+", _EVIDENCE_ADD_META_RE.sub(" ", text)) if p.strip()]
+    buf: List[str] = []
+    buf_len, idx = 0, 1
+    for p in paras:
+        if buf and buf_len + len(p) > 700:
+            turns.append({"turn": f"chunk-{idx}", "role": "transcript", "trust": "raw", "sent_at": "", "text": "\n\n".join(buf)})
+            idx += 1
+            buf, buf_len = [p], len(p)
+        else:
+            buf.append(p)
+            buf_len += len(p)
+    if buf:
+        turns.append({"turn": f"chunk-{idx}", "role": "transcript", "trust": "raw", "sent_at": "", "text": "\n\n".join(buf)})
+    return turns
+
+
+def _extract_evidence_window(body: str, match_anchors: Sequence[str], max_chars: int = MAX_EVIDENCE_SNIPPET_CHARS) -> str:
+    clean = re.sub(r"\n{3,}", "\n\n", body).strip()
+    if len(clean) <= max_chars:
+        return clean
+    low = clean.lower()
+    best_pos = 0
+    for a in match_anchors:
+        if a and (pos := low.find(a.lower())) >= 0:
+            best_pos = pos
+            break
+    start = max(0, best_pos - max_chars // 3)
+    if start > 0:
+        nl = clean.find("\n", start, best_pos + 1)
+        if 0 <= nl < best_pos:
+            start = nl + 1
+        else:
+            sp = clean.find(" ", start, best_pos + 1)
+            if 0 <= sp < best_pos:
+                start = sp + 1
+    end = min(len(clean), start + max_chars)
+    if end < len(clean):
+        nl_end = clean.rfind("\n", start + max_chars // 2, end)
+        sp_end = clean.rfind(" ", start + max_chars // 2, end)
+        if nl_end > start:
+            end = nl_end
+        elif sp_end > start:
+            end = sp_end
+    frag = clean[start:end].strip()
+    if start > 0:
+        frag = "..." + frag
+    if end < len(clean):
+        frag = frag + "..."
+    return frag
+
+
+def recall_evidence(
+    kb_dir: Path,
+    slug: str,
+    query: str = "",
+    include_neighbors: bool = False,
+    max_snippets: int = DEFAULT_EVIDENCE_SNIPPETS,
+    max_chars: int = DEFAULT_EVIDENCE_MAX_CHARS,
+    conn: Optional[sqlite3.Connection] = None,
+) -> dict:
+    """Scoped lexical drill-down into sanitized archived transcripts linked by a note (and optional 1-hop neighbors)."""
+    t0 = time.perf_counter()
+    kb_root = Path(kb_dir).expanduser().resolve()
+    graph = load_or_build_graph(kb_root, conn=conn) if (conn is not None or db_path(kb_root).is_file() or graph_path(kb_root).is_file()) else {"nodes": {}, "adj": {}}
+    nodes, adj = graph.get("nodes") or {}, graph.get("adj") or {}
+    resolved_slug, note_path = _resolve_kb_note_safe(kb_root, slug, nodes)
+    src_doc, note_desc = _note_fm_meta(note_path)
+
+    tx_map = _list_safe_transcripts(kb_root)
+    avail_names = list(tx_map)
+    file_queue: List[Tuple[str, str, bool]] = []
+    seen_files: Set[str] = set()
+
+    def _enqueue(raw_src: str, via_slug: str, is_primary: bool) -> None:
+        if not raw_src or not avail_names or len(file_queue) >= MAX_EVIDENCE_FILES:
+            return
+        matched, _ = resolve_source_documents(raw_src, avail_names)
+        for fname in matched:
+            if fname not in seen_files and fname in tx_map:
+                seen_files.add(fname)
+                file_queue.append((fname, via_slug, is_primary))
+                if len(file_queue) >= MAX_EVIDENCE_FILES:
+                    break
+
+    _enqueue(src_doc, resolved_slug, True)
+    if include_neighbors and len(file_queue) < MAX_EVIDENCE_FILES:
+        nbr_edges = sorted(adj.get(resolved_slug) or [], key=lambda e: (-safe_float(e.get("w"), 0.0), str(e.get("to") or "")))
+        for edge in nbr_edges:
+            if len(file_queue) >= MAX_EVIDENCE_FILES:
+                break
+            nbr_slug = str(edge.get("to") or "")
+            nd = nodes.get(nbr_slug)
+            if not nd or nd.get("is_stub"):
+                continue
+            rel = str(nd.get("rel") or "")
+            if not rel:
+                continue
+            nbr_path = (kb_root / rel).resolve()
+            if not is_within(nbr_path, kb_root) or not nbr_path.is_file():
+                continue
+            nbr_src, _ = _note_fm_meta(nbr_path)
+            _enqueue(nbr_src, nbr_slug, False)
+
+    eff_query = query.strip() if isinstance(query, str) and query.strip() else f"{resolved_slug} {note_desc}".strip()
+    q_tokens = list(dict.fromkeys(tokenize(eff_query)))
+    q_raw = {m.group(0).strip("._/-:").lower() for m in ASCII_TOKEN_RE.finditer(eff_query) if len(m.group(0).strip("._/-:")) >= 2}
+    q_phrase = eff_query.lower() if isinstance(query, str) and query.strip() else ""
+    limit_n = max(1, min(MAX_EVIDENCE_SNIPPETS, int(max_snippets)))
+    char_budget = max(500, min(6000, int(max_chars)))
+
+    candidates: List[Dict[str, Any]] = []
+    for fname, via_slug, is_primary in file_queue:
+        fpath = tx_map[fname]
+        try:
+            with fpath.open("rb") as fh:
+                raw_text = fh.read(MAX_EVIDENCE_FILE_BYTES).decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        for t in _split_transcript_turns(raw_text):
+            body = t["text"]
+            counts = Counter(tokenize(body))
+            hits = [tok for tok in q_tokens if counts.get(tok, 0) > 0]
+            exact_hit = bool(q_phrase and len(q_phrase) >= 3 and q_phrase in body.lower())
+            if not hits and not exact_hit:
+                continue
+            strong_hits = [tok for tok in hits if (not q_raw or tok in q_raw or not tok.isascii())]
+            is_strong = bool(exact_hit or strong_hits)
+            base = (sum((1.0 if (tok in q_raw or not tok.isascii()) else 0.35) * (1.0 + 0.35 * math.log1p(counts[tok])) for tok in hits) / max(1, len(q_tokens)))
+            cov = len(hits) / max(1, len(q_tokens))
+            raw_score = base * (0.45 + 0.55 * cov) + (0.65 if exact_hit else 0.0)
+            role_w = _EVIDENCE_TRUST_WEIGHTS.get(t["trust"], _EVIDENCE_TRUST_WEIGHTS.get(t["role"], 0.85))
+            score = round(raw_score * role_w * (1.15 if is_primary else 1.0), 3)
+            anchors = ([eff_query] if exact_hit else []) + sorted(hits, key=lambda x: -len(x))
+            snippet_txt = redact_secrets(_extract_evidence_window(body, anchors, MAX_EVIDENCE_SNIPPET_CHARS))
+            candidates.append({
+                "file": fname,
+                "via_slug": via_slug,
+                "turn": t["turn"],
+                "role": t["role"],
+                "trust": t["trust"],
+                "sent_at": t["sent_at"],
+                "score": score,
+                "matched_terms": hits[:8],
+                "text": snippet_txt,
+                "_strong": is_strong,
+            })
+
+    if q_phrase and any(c["_strong"] for c in candidates):
+        candidates = [c for c in candidates if c["_strong"]]
+    for c in candidates:
+        c.pop("_strong", None)
+    candidates.sort(key=lambda c: (-c["score"], c["file"], c["turn"]))
+    chosen: List[Dict[str, Any]] = []
+    used_chars = 0
+    for c in candidates:
+        if len(chosen) >= limit_n:
+            break
+        tlen = len(c["text"])
+        if chosen and used_chars + tlen > char_budget:
+            continue
+        chosen.append(c)
+        used_chars += tlen
+
+    return {
+        "slug": resolved_slug,
+        "query": query.strip() if isinstance(query, str) else "",
+        "include_neighbors": bool(include_neighbors),
+        "transcripts_scanned": [{"file": f, "via_slug": vs, "primary": isp} for f, vs, isp in file_queue],
+        "snippets": chosen,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
+    }
 
 
 # --- Hebbian Reinforcement & Claude Code Hooks ---
@@ -1489,8 +1946,10 @@ def print_recall_human(res: dict, explain: bool = False) -> None:
             print(f"[SILENT] 低于丘脑门控阈值 {res.get('threshold')}，不注入记忆{top_s} [{res['elapsed_ms']}ms]")
         return
     scope_s = f" | scope={res['scope_branch']}" if res.get("scope_branch") else ""
+    df_info = res.get("date_filter")
+    date_s = f" | date={df_info.get('since') or '*'}..{df_info.get('until') or '*'}" if isinstance(df_info, dict) else ""
     mode_s = f" | {res['hybrid_mode']}" if res.get("hybrid_mode") and res["hybrid_mode"] != "bm25" else ""
-    print(f"=== 联想激活 ({len(items)} 条{scope_s}{mode_s} | {res['elapsed_ms']}ms) ===")
+    print(f"=== 联想激活 ({len(items)} 条{scope_s}{date_s}{mode_s} | {res['elapsed_ms']}ms) ===")
     for idx, it in enumerate(items, 1):
         role = "直击+扩散" if (it["seed_score"] > 0 and it["via"]) else ("直击种子" if it["seed_score"] > 0 else "纯图联想")
         desc = it["description"][:107].rstrip() + "..." if len(it["description"]) > 110 else it["description"]
@@ -1501,6 +1960,25 @@ def print_recall_human(res: dict, explain: bool = False) -> None:
             print(f"   能量: seed={it['seed_score']}{sem_s} spread={it['spread_score']} | 乘子(type={m['type']}, conf={m['confidence']}, rec={m['recency']}, heb={m['hebbian']})")
             print("   命中词: " + (", ".join(it["matched_terms"]) if it["matched_terms"] else "(无直接词命中，全靠图传播点亮)"))
             if it["via"]: print("   传播路: " + " ; ".join(f"← [[{v['from']}]] ({v['kind']}, hop{v['hop']}, +{v['delta']})" for v in it["via"]))
+    if explain and res.get("next_clues"):
+        clues_s = ", ".join(f"{c['term']} (+{c['unseen_notes']} 未展开笔记)" for c in res["next_clues"])
+        print(f"多跳线索 (next_clues): {clues_s}")
+
+
+def print_evidence_human(res: dict) -> None:
+    txs = res.get("transcripts_scanned") or []
+    snippets = res.get("snippets") or []
+    print(f"=== 原文证据钻取 [[{res['slug']}]] (扫描 {len(txs)} 份归档 | 命中 {len(snippets)} 段 | {res['elapsed_ms']}ms) ===")
+    if not txs:
+        print("(该笔记未关联可用的 .dream/transcripts/ 归档原文)")
+        return
+    if not snippets:
+        print("(已扫描关联归档，未命中匹配的对话片段)")
+        return
+    for idx, sn in enumerate(snippets, 1):
+        dt = f" {sn['sent_at']}" if sn.get("sent_at") else ""
+        print(f"{idx}. [{sn['file']}#{sn['turn']}] ({sn['trust']}{dt} | via=[[{sn['via_slug']}]] | score={sn['score']})")
+        print(wrap_untrusted_snippet(sn["text"], source=f"transcript:{sn['file']}#{sn['turn']}", trust="raw-transcript-evidence"))
 
 
 def parse_args(argv: Sequence[str]) -> Any:
@@ -1514,8 +1992,11 @@ def parse_args(argv: Sequence[str]) -> Any:
     eg.add_argument("--embed", dest="embed", action="store_true"); eg.add_argument("--no-embed", dest="embed", action="store_false")
     p_b.set_defaults(embed=None)
     p_r = sub.add_parser("recall"); p_r.add_argument("query")
-    for flag, kw in (("--cwd", {"default": ""}), ("--top-k", {"type": int, "default": DEFAULT_TOP_K}), ("--threshold", {"type": float, "default": DEFAULT_THRESHOLD}), ("--alpha", {"type": float, "default": DEFAULT_ALPHA}), ("--hops", {"type": int, "default": DEFAULT_HOPS}), ("--explain", {"action": "store_true"}), ("--json", {"action": "store_true"})):
+    for flag, kw in (("--cwd", {"default": ""}), ("--top-k", {"type": int, "default": DEFAULT_TOP_K}), ("--threshold", {"type": float, "default": DEFAULT_THRESHOLD}), ("--alpha", {"type": float, "default": DEFAULT_ALPHA}), ("--hops", {"type": int, "default": DEFAULT_HOPS}), ("--since", {"default": ""}), ("--until", {"default": ""}), ("--explain", {"action": "store_true"}), ("--json", {"action": "store_true"})):
         p_r.add_argument(flag, **kw)
+    p_ev = sub.add_parser("evidence"); p_ev.add_argument("slug")
+    for flag, kw in (("--query", {"default": ""}), ("--include-neighbors", {"action": "store_true"}), ("--max-snippets", {"type": int, "default": DEFAULT_EVIDENCE_SNIPPETS}), ("--json", {"action": "store_true"})):
+        p_ev.add_argument(flag, **kw)
     p_rf = sub.add_parser("reinforce"); p_rf.add_argument("slugs", nargs="+"); p_rf.add_argument("--rebuild", action="store_true")
     p_h = sub.add_parser("hook")
     for flag, kw in (("--top-k", {"type": int, "default": DEFAULT_TOP_K}), ("--primary-threshold", {"type": float, "default": DEFAULT_HOOK_PRIMARY_THRESHOLD}), ("--neighbor-threshold", {"type": float, "default": DEFAULT_HOOK_NEIGHBOR_THRESHOLD})):
@@ -1559,8 +2040,20 @@ def main(argv: Sequence[str]) -> int:
         print(f"Built brain graph in {g['build_ms']}ms -> {db_path(kb_dir)}\n  nodes: {st['living_nodes']} living + {st['stub_nodes']} stubs ({st['superseded_nodes']} superseded)\n  edges: {st['edges_total']} total {st['edges_by_kind']}\n  trees: {st['tree_branches']}{extra}")
         return 0
     if args.cmd == "recall":
-        res = recall_memories(kb_dir, args.query, args.cwd, args.top_k, args.threshold, args.alpha, args.hops)
+        try:
+            res = recall_memories(kb_dir, args.query, args.cwd, args.top_k, args.threshold, args.alpha, args.hops, since=args.since, until=args.until)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         print(json.dumps(res, ensure_ascii=False, indent=2)) if args.json else print_recall_human(res, explain=args.explain)
+        return 0
+    if args.cmd == "evidence":
+        try:
+            res = recall_evidence(kb_dir, args.slug, query=args.query, include_neighbors=args.include_neighbors, max_snippets=args.max_snippets)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(res, ensure_ascii=False, indent=2)) if args.json else print_evidence_human(res)
         return 0
     if args.cmd == "reinforce":
         out = reinforce_memories(kb_dir, args.slugs)
