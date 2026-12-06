@@ -556,6 +556,43 @@ class ShellScriptsSecurityAndEdgeCaseTestCase(unittest.TestCase):
             self.assertEqual(len(snap1["sim"]["negative_entries"]), 1)
             self.assertIn("误报率过高", snap1["sim"]["negative_entries"][0]["reason"])
 
+    def test_graph_data_and_note_content_sandbox(self) -> None:
+        import dream_brain
+
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = Path(tmp) / "kb"
+            (kb / "projects" / "demo").mkdir(parents=True)
+            (kb / ".dream").mkdir(parents=True)
+            (kb / ".dream" / "secret.md").write_text("SECRET_DO_NOT_READ", encoding="utf-8")
+            (kb / "projects" / "demo" / "alpha.md").write_text(
+                "---\nname: alpha\ndescription: Alpha node\nmetadata:\n  type: military-rule\n"
+                "  valid_from: 2026-12-01\n  confidence: high\n---\nLinks [[beta]].\n",
+                encoding="utf-8",
+            )
+            (kb / "projects" / "demo" / "beta.md").write_text(
+                "---\nname: beta\ndescription: Beta node\nmetadata:\n  type: decision\n"
+                "  valid_from: 2026-12-01\n  confidence: high\n---\nBody beta.\n",
+                encoding="utf-8",
+            )
+            # Without brain.db, graph_data stays strictly read-only and returns empty
+            self.assertEqual(dd.graph_data(kb)["stats"]["living"], 0)
+            self.assertFalse((kb / ".dream" / "brain.db").exists())
+
+            dream_brain.build_brain_graph(kb)
+            g = dd.graph_data(kb)
+            self.assertEqual(g["stats"]["living"], 2)
+            self.assertEqual(len(g["edges"]), 1)
+            self.assertEqual(g["edges"][0]["kind"], "wikilink")
+
+            # note_content returns valid note and blocks traversal / .dream
+            ok = dd.note_content(kb, "projects/demo/alpha.md")
+            self.assertIsNotNone(ok)
+            assert ok is not None
+            self.assertIn("Links [[beta]].", ok["content"])
+            self.assertIsNone(dd.note_content(kb, ".dream/secret.md"))
+            self.assertIsNone(dd.note_content(kb, "../outside.md"))
+            self.assertIsNone(dd.note_content(kb, "/etc/passwd"))
+
 
 if __name__ == "__main__":
     unittest.main()

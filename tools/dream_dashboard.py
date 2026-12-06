@@ -19,7 +19,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from dream_config import parse_env_file, resolve_kb_dir  # noqa: E402
-from dream_io import atomic_write_text, load_json, now_iso, parse_iso_dt, pid_alive  # noqa: E402
+from dream_io import atomic_write_text, collect_md_files, is_within, load_json, now_iso, parse_iso_dt, pid_alive  # noqa: E402
 import dream_store  # noqa: E402
 
 _CSP_HEADER = (
@@ -428,6 +428,150 @@ def notes_of(kb: Path, project: str, limit: int = 200) -> List[Dict[str, str]]:
     return out
 
 
+def graph_data(kb: Path) -> Dict[str, Any]:
+    """Read-only 2D brain graph payload from brain.db (never mutates KB if DB missing)."""
+    kb_root = Path(kb).expanduser()
+    empty = {"nodes": [], "edges": [], "branches": [], "stats": {"living": 0, "edges": 0, "hebbian_nodes": 0, "drift_nodes": 0}}
+    try:
+        import dream_brain
+        g = dream_brain.load_graph_from_sqlite(kb_root, include_postings=False)
+        if g is None:
+            gp = dream_brain.graph_path(kb_root)
+            if gp.is_file():
+                cand = load_json(gp, None)
+                if isinstance(cand, dict) and "nodes" in cand:
+                    g = cand
+        if not isinstance(g, dict) or not g.get("nodes"):
+            return empty
+        act = dream_brain.load_activity(kb_root)
+        act_nodes = act.get("nodes") if isinstance(act, dict) and isinstance(act.get("nodes"), dict) else {}
+    except Exception:
+        return empty
+
+    gh = _graph_health(kb_root, use_cache=True)
+    drift_rels = {str(x.get("rel") or "") for x in (gh.get("stale_syntheses") or [])}
+    sup_set = set(g.get("superseded") or [])
+
+    raw_nodes: Dict[str, Dict[str, Any]] = g.get("nodes") or {}
+    living_slugs = {s for s, nd in raw_nodes.items() if isinstance(nd, dict) and not nd.get("is_stub")}
+    adj: Dict[str, List[Dict[str, Any]]] = g.get("adj") or {}
+
+    edge_map: Dict[Tuple[str, str, str], float] = {}
+    deg_cnt: Dict[str, int] = {s: 0 for s in living_slugs}
+    for src, outs in adj.items():
+        if src not in living_slugs or not isinstance(outs, list):
+            continue
+        for e in outs:
+            if not isinstance(e, dict):
+                continue
+            dst = str(e.get("to") or "")
+            if dst not in living_slugs or dst == src:
+                continue
+            raw_k = str(e.get("kind") or "")
+            if raw_k == "backlink" or raw_k == "moved_to":
+                continue
+            if raw_k.startswith("wikilink"):
+                kind = "wikilink"
+            elif raw_k == "hebbian":
+                kind = "hebbian"
+            elif raw_k == "co_source":
+                kind = "co_source"
+            elif raw_k in ("supersedes", "superseded_by"):
+                kind = "supersedes"
+            else:
+                continue
+            a, b = (src, dst) if src < dst else (dst, src)
+            w = float(e.get("w") or 0.3)
+            key = (a, b, kind)
+            if w > edge_map.get(key, -1.0):
+                edge_map[key] = w
+
+    edges: List[Dict[str, Any]] = []
+    for (a, b, kind), w in sorted(edge_map.items(), key=lambda kv: (-kv[1], kv[0])):
+        edges.append({"src": a, "dst": b, "kind": kind, "w": round(w, 3)})
+        if kind in ("wikilink", "hebbian", "supersedes"):
+            deg_cnt[a] = deg_cnt.get(a, 0) + 1
+            deg_cnt[b] = deg_cnt.get(b, 0) + 1
+
+    nodes: List[Dict[str, Any]] = []
+    branches_set: set = set()
+    hebbian_n = 0
+    drift_n = 0
+    for s in sorted(living_slugs):
+        nd = raw_nodes[s]
+        rel = str(nd.get("rel") or "")
+        br = str(nd.get("tree_branch") or "other")
+        branches_set.add(br)
+        hb_info = act_nodes.get(s) if isinstance(act_nodes.get(s), dict) else {}
+        hb = int(hb_info.get("count") or 0)
+        if hb > 0:
+            hebbian_n += 1
+        is_drift = rel in drift_rels
+        if is_drift:
+            drift_n += 1
+        nodes.append({
+            "id": s,
+            "rel": rel,
+            "branch": br,
+            "type": str(nd.get("type") or "note"),
+            "confidence": str(nd.get("confidence") or "medium"),
+            "valid_from": str(nd.get("valid_from") or ""),
+            "desc": str(nd.get("description") or "")[:140],
+            "deg": deg_cnt.get(s, 0),
+            "hebbian": hb,
+            "drift": is_drift,
+            "superseded": s in sup_set,
+        })
+    nodes.sort(key=lambda x: (-x["deg"], -x["hebbian"], x["id"]))
+    return {
+        "nodes": nodes,
+        "edges": edges,
+        "branches": sorted(branches_set),
+        "stats": {"living": len(nodes), "edges": len(edges), "hebbian_nodes": hebbian_n, "drift_nodes": drift_n},
+    }
+
+
+def note_content(kb: Path, slug_or_rel: str, max_chars: int = 65536) -> Optional[Dict[str, Any]]:
+    """Read-only sandboxed Markdown note loader for the dashboard graph reader drawer."""
+    raw = (slug_or_rel or "").strip()
+    if not raw or len(raw) > 240 or "\x00" in raw or "\\" in raw or raw.startswith("/"):
+        return None
+    if any(p in ("..", ".") or p.startswith(".") or p.lower() == ".dream" for p in Path(raw).parts):
+        return None
+    kb_root = Path(kb).expanduser().resolve()
+    if not kb_root.is_dir():
+        return None
+
+    target: Optional[Path] = None
+    cand = (kb_root / raw).resolve()
+    if cand.is_file() and cand.suffix.lower() == ".md" and is_within(cand, kb_root):
+        target = cand
+    else:
+        want = raw[:-3] if raw.endswith(".md") else raw
+        for p in collect_md_files(kb_root, include_index=False):
+            if p.stem == want or p.relative_to(kb_root).as_posix() == raw:
+                rp = p.resolve()
+                if is_within(rp, kb_root):
+                    target = rp
+                    break
+    if target is None:
+        return None
+    rel = target.relative_to(kb_root).as_posix()
+    if any(seg.startswith(".") or seg.lower() == ".dream" for seg in Path(rel).parts):
+        return None
+    try:
+        text = target.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    return {
+        "slug": target.stem,
+        "rel": rel,
+        "size": len(text.encode("utf-8")),
+        "truncated": len(text) > max_chars,
+        "content": text[:max_chars],
+    }
+
+
 def collect(kb_dir: Optional[Path] = None, *, _cache_launchd: bool = False) -> Dict[str, Any]:
     kb = Path(kb_dir).expanduser() if kb_dir else resolve_kb_dir()
     last = dream_store.load_status(kb, readonly=True) or {}
@@ -503,12 +647,14 @@ table{width:100%;border-collapse:separate;border-spacing:0;background:var(--pane
 .csel{position:relative;width:100%}.csel select{display:none}.csel-btn{width:100%;height:36px;padding:0 34px 0 12px;border:1px solid rgba(255,255,255,.10);border-radius:8px;background:#17171a;color:var(--fg);font:inherit;font-size:13px;text-align:left;cursor:pointer;display:flex;align-items:center;justify-content:space-between;transition:border-color .15s,background .15s,box-shadow .15s;position:relative}.csel-btn:hover{border-color:rgba(255,255,255,.20);background:#1c1c20}.csel.open .csel-btn,.csel-btn:focus{outline:none;border-color:var(--accent);background:#17171a;box-shadow:0 0 0 3px rgba(91,184,160,.18)}.csel-val{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.csel-chev{position:absolute;right:11px;top:50%;transform:translateY(-50%);width:14px;height:14px;stroke:var(--muted);fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;transition:transform .16s,stroke .16s;pointer-events:none}.csel.open .csel-chev{transform:translateY(-50%) rotate(180deg);stroke:var(--accent)}.csel-menu{display:none;position:absolute;left:0;right:0;top:calc(100% + 5px);z-index:40;background:#232328;border:1px solid rgba(255,255,255,.13);border-radius:10px;padding:4px;box-shadow:0 14px 36px rgba(0,0,0,.62),0 0 0 1px rgba(0,0,0,.35);max-height:240px;overflow:auto}.csel.open .csel-menu{display:block}.csel.up .csel-menu{top:auto;bottom:calc(100% + 5px)}.csel-opt{padding:7px 10px;border-radius:6px;cursor:pointer;font-size:13px;color:var(--fg-2);display:flex;align-items:center;justify-content:space-between;gap:10px;transition:background .1s,color .1s}.csel-opt:hover,.csel-opt.hi{background:rgba(255,255,255,.07);color:var(--fg)}.csel-opt.sel{background:rgba(91,184,160,.13);color:var(--fg);font-weight:500}.csel-opt .chk{color:var(--accent);font-size:12px;font-weight:700;opacity:0;flex-shrink:0}.csel-opt.sel .chk{opacity:1}
 .btn{font:inherit;font-size:13px;padding:7px 15px;white-space:nowrap;flex-shrink:0;border-radius:8px;border:1px solid rgba(255,255,255,.10);background:var(--panel-2);cursor:pointer;color:var(--fg);font-weight:500;transition:background .12s,border-color .12s,opacity .12s}.btn:hover{background:var(--panel-3);border-color:rgba(255,255,255,.18)}.btn.primary{background:var(--accent);color:#0e1a16;border-color:var(--accent);font-weight:600}.btn.primary:hover{background:#69c4ac;border-color:#69c4ac}.btn.sm{font-size:11px;padding:4px 10px;border-radius:6px}.btn.danger{color:var(--red);border-color:rgba(229,99,90,.35)}.btn:disabled{opacity:.5;cursor:default}.hint{font-size:11px;color:var(--muted);margin-top:6px;line-height:1.5}.cfg-actions{display:flex;gap:10px;align-items:center;padding-top:14px;margin-top:6px;border-top:1px solid var(--line)}.toast{position:fixed;bottom:24px;right:24px;background:var(--panel-3);color:var(--fg);padding:10px 18px;border-radius:10px;font-size:12px;font-weight:500;opacity:0;transition:opacity .2s;pointer-events:none;border:1px solid var(--line-2);box-shadow:0 10px 30px rgba(0,0,0,.4)}.toast.on{opacity:1}
 .qitem{padding:12px 14px;border-bottom:1px solid var(--line);user-select:text}.qitem:last-child{border-bottom:0}.qhead{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.qmeta{color:var(--muted);font-size:11px;margin-top:5px;line-height:1.6}.qreasons{margin:6px 0 0;padding-left:18px;color:var(--yellow);font-size:12px}.qactions{margin-left:auto;display:flex;gap:6px}.qdiff{margin-top:8px;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px 12px;font-family:ui-monospace,Menlo,monospace;font-size:11px;line-height:1.55;overflow:auto;max-height:260px;white-space:pre}.qdiff .add{color:var(--green)}.qdiff .del{color:var(--red)}.qdiff .hunk{color:var(--blue)}
+.g-bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:12px}.g-bar .ctrl-in{width:210px;height:32px;font-size:12px}.g-bar select{height:32px;padding:0 10px;border:1px solid rgba(255,255,255,.10);border-radius:8px;background:#17171a;color:var(--fg);font:inherit;font-size:12px}.g-chip{padding:4px 10px;border-radius:7px;border:1px solid var(--line-2);background:var(--panel);color:var(--muted);font-size:11px;cursor:pointer;display:inline-flex;align-items:center;gap:5px;transition:all .12s}.g-chip.on{background:rgba(91,184,160,.15);border-color:var(--accent-2);color:var(--fg)}.g-chip:hover{color:var(--fg-2)}.g-wrap{display:grid;grid-template-columns:1fr 340px;gap:12px;height:calc(100vh - 168px);min-height:480px}@media(max-width:980px){.g-wrap{grid-template-columns:1fr;height:auto}.g-stage{height:460px}}.g-stage{position:relative;background:#141417;border:1px solid var(--line);border-radius:12px;overflow:hidden}.g-stage canvas{display:block;width:100%;height:100%;cursor:grab}.g-stage canvas.drag{cursor:grabbing}.g-hud{position:absolute;left:12px;bottom:10px;display:flex;gap:10px;flex-wrap:wrap;background:rgba(20,20,23,.84);backdrop-filter:blur(6px);border:1px solid var(--line);border-radius:8px;padding:6px 10px;font-size:11px;color:var(--muted);pointer-events:none}.g-leg{display:inline-flex;align-items:center;gap:5px}.g-leg i{display:inline-block;width:8px;height:8px;border-radius:50%}.g-drawer{background:var(--panel);border:1px solid var(--line);border-radius:12px;display:flex;flex-direction:column;overflow:hidden}.g-drawer .hd{padding:12px 14px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:8px}.g-drawer .bd{padding:12px 14px;overflow:auto;flex:1;user-select:text}.g-nbrs{display:flex;flex-wrap:wrap;gap:5px;margin:8px 0 12px}.g-nbr{padding:2px 8px;border-radius:6px;background:var(--panel-2);border:1px solid var(--line);font-size:11px;color:var(--fg-2);cursor:pointer;font-family:ui-monospace,Menlo,monospace}.g-nbr:hover{border-color:var(--accent-2);color:var(--fg)}.g-pre{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,Menlo,monospace;font-size:11.5px;line-height:1.6;color:var(--fg-2);background:#17171a;border:1px solid var(--line);border-radius:8px;padding:10px 12px}
 </style></head><body>
 <header>
   <div class="brand"><span class="dot" id="light"></span>dream <span id="modePill" class="pill" style="font-size:10px"></span></div>
   <nav>
     <div class="nav on" data-s="overview"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>总览</div>
     <div class="nav" data-s="kb"><svg viewBox="0 0 24 24"><path d="M4 4h7v16H4zM13 4h7v7h-7zM13 13h7v7h-7z"/></svg>知识库</div>
+    <div class="nav" data-s="graph"><svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="7" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M8.2 7.2l7.4-.4M7.4 8.1l3.4 7.7M16.7 9.1l-3.4 6.8"/></svg>脑图</div>
     <div class="nav" data-s="runs"><svg viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>运行历史</div>
     <div class="nav" data-s="compiler"><svg viewBox="0 0 24 24"><path d="M8 6l-6 6 6 6M16 6l6 6-6 6M14 4l-4 16"/></svg>编译器 <span id="qBadge" class="badge"></span></div>
     <div class="nav" data-s="sim"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>SIM 提案 <span id="simBadge" class="badge"></span></div>
@@ -519,6 +665,22 @@ table{width:100%;border-collapse:separate;border-spacing:0;background:var(--pane
 <main>
   <div class="section on" id="s-overview"><div class="kpis" id="kpis"></div><h2>最近一次运行 <span class="r" id="runAge"></span></h2><div class="card run"><div class="bd" id="lastRun"></div></div><h2>知识库 <span class="r" id="kbTotal"></span></h2><div class="grid3" id="projects"></div></div>
   <div class="section" id="s-kb"><div class="kpis" id="kbCards"></div><h2>图谱质检健康度 <span class="r" id="kbLintSub"></span></h2><div class="card"><div class="bd" id="kbLintCard"></div><div class="ft"><span>深度扫描 <kbd>validate.py --audit --mode deep --mentions</kbd></span><span>严格漂移门禁 <kbd>--strict-drift</kbd></span></div></div><h2>项目</h2><div class="grid3" id="kbProjects"></div></div>
+  <div class="section" id="s-graph">
+    <div class="g-bar">
+      <input class="ctrl-in" id="gSearch" placeholder="搜索节点 slug / 摘要…">
+      <select id="gBranch"><option value="">全部分支</option></select>
+      <span class="g-chip on" data-gk="wikilink">[[wikilink]]</span>
+      <span class="g-chip on" data-gk="hebbian">赫布共激活</span>
+      <span class="g-chip" data-gk="co_source">同源共现</span>
+      <span class="g-chip" id="gOnlyFlag">仅漂移/军规</span>
+      <button type="button" class="btn sm" id="gReset">重置视图</button>
+      <span id="gStat" style="margin-left:auto;color:var(--muted);font-size:11px"></span>
+    </div>
+    <div class="g-wrap">
+      <div class="g-stage"><canvas id="gCanvas"></canvas><div class="g-hud" id="gLegend"></div></div>
+      <div class="g-drawer"><div class="hd"><span style="font-weight:600;font-size:13px" id="gTitle">节点详情</span><span class="r" style="margin-left:auto;font-size:11px;color:var(--muted)" id="gMeta">点击图谱节点阅读</span></div><div class="bd" id="gBody"><div class="empty">点击左侧任意节点查看关联与原文<br>滚轮缩放 · 拖拽画布或节点 · 悬停高亮邻居</div></div></div>
+    </div>
+  </div>
   <div class="section" id="s-runs">
     <h2 style="margin-top:0">运行历史 <span class="r">来自 history/index.json,违规自动回滚</span><span class="seg" style="margin-left:12px"><span class="on" data-v="table">表格</span><span data-v="cards">卡片</span></span></h2>
     <div id="runsTable"><table><thead><tr><th>run_id</th><th>状态</th><th class="num">+增</th><th class="num">~改</th><th class="num">−删</th><th class="num">违规</th><th class="num">打捞</th></tr></thead><tbody id="runs"></tbody></table></div>
@@ -561,6 +723,7 @@ const switchTab = name => {
   if (navEl) navEl.classList.add('on');
   const secEl = $('s-'+name);
   if (secEl) secEl.classList.add('on');
+  if (typeof onTabSwitch === 'function') onTabSwitch(name);
 };
 $('sub').textContent = '生成于 ' + fmt(D.generated_at) + ' · 下次 03:30 还有 ' + D.scheduler.next_run_in_min + ' 分钟';
 $('refresh').onclick = () => location.reload();
@@ -883,6 +1046,228 @@ $('saveCfg').onclick = async () => {
 };
 $('resetCfg').onclick = () => location.reload();
 function toast(msg){ const t=document.createElement('div'); t.className='toast on'; t.textContent=msg; document.body.appendChild(t); setTimeout(()=>{t.classList.remove('on'); setTimeout(()=>t.remove(),300)},1800); }
+
+// --- 2D Force-Directed Brain Graph (zero-dependency Canvas) ---
+const G_COLORS = ['#5bb8a0','#7c9cf5','#e0a72e','#e5635a','#b084f5','#58b8e8','#e68a5c','#6fd08c'];
+const G = {loaded:false, active:false, raf:0, nodes:[], edges:[], byId:{}, adj:{}, branchColor:{}, kinds:new Set(['wikilink','hebbian']), onlyFlag:false, query:'', branch:'', cam:{x:0,y:0,k:1}, hover:null, selected:null, dragNode:null, panning:false, pan0:null, energy:1, noteCache:{}};
+function onTabSwitch(name) {
+  G.active = (name === 'graph');
+  if (!G.active) { if (G.raf) { cancelAnimationFrame(G.raf); G.raf = 0; } return; }
+  if (!G.loaded) { initBrainGraph(); } else { resizeGraphCanvas(); wakeGraph(0.25); }
+}
+function resizeGraphCanvas() {
+  const cv = $('gCanvas'); if (!cv) return;
+  const r = cv.parentElement.getBoundingClientRect(), dpr = Math.min(2, window.devicePixelRatio || 1);
+  cv.width = Math.max(300, Math.round(r.width * dpr));
+  cv.height = Math.max(300, Math.round(r.height * dpr));
+}
+function wakeGraph(e) {
+  G.energy = Math.max(G.energy, e || 0.6);
+  if (G.active && !G.raf) G.raf = requestAnimationFrame(stepGraph);
+}
+function graphVisibleSet() {
+  const q = G.query.trim().toLowerCase(), vis = new Set();
+  for (const n of G.nodes) {
+    if (G.branch && n.branch !== G.branch) continue;
+    if (G.onlyFlag && !(n.drift || n.type === 'military-rule')) continue;
+    if (q && !(n.id.toLowerCase().includes(q) || n.desc.toLowerCase().includes(q) || n.branch.toLowerCase().includes(q))) continue;
+    vis.add(n.id);
+  }
+  return vis;
+}
+async function openGraphNode(node) {
+  G.selected = node; wakeGraph(0.05);
+  $('gTitle').textContent = node.id;
+  $('gMeta').textContent = node.rel;
+  const nbrs = Array.from(G.adj[node.id] || []).slice(0, 18);
+  const pills = [
+    `<span class="pill blue">${escHtml(node.branch)}</span>`,
+    `<span class="pill ${node.type==='military-rule'?'green':''}">${escHtml(node.type)}</span>`,
+    node.hebbian ? `<span class="pill green">赫布 ×${Number(node.hebbian)}</span>` : '',
+    node.drift ? '<span class="pill yellow">综合漂移</span>' : '',
+    node.superseded ? '<span class="pill red">superseded</span>' : '',
+  ].filter(Boolean).join(' ');
+  const nbrHtml = nbrs.length ? `<div class="g-nbrs">${nbrs.map(id=>`<span class="g-nbr" data-gid="${escHtml(id)}">[[${escHtml(id)}]]</span>`).join('')}</div>` : '';
+  $('gBody').innerHTML = `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">${pills}</div><div style="color:var(--muted);font-size:12px;margin-bottom:8px">${escHtml(node.desc||'')}</div>${nbrHtml}<div id="gNotePre" class="g-pre">加载原文中…</div>`;
+  $('gBody').querySelectorAll('[data-gid]').forEach(el => el.onclick = () => { const t = G.byId[el.dataset.gid]; if (t) { G.cam.x = -t.x * G.cam.k; G.cam.y = -t.y * G.cam.k; openGraphNode(t); } });
+  let txt = G.noteCache[node.id];
+  if (txt == null) {
+    try {
+      const r = await (await fetch('/api/note?slug=' + encodeURIComponent(node.rel || node.id))).json();
+      txt = r.error ? ('读取失败: ' + r.error) : (r.content || '(空)');
+      G.noteCache[node.id] = txt;
+    } catch (e) { txt = '加载失败: ' + e; }
+  }
+  if (G.selected && G.selected.id === node.id && $('gNotePre')) $('gNotePre').textContent = txt;
+}
+async function initBrainGraph() {
+  G.loaded = true; resizeGraphCanvas();
+  $('gStat').textContent = '加载脑图中…';
+  let data;
+  try { data = await (await fetch('/api/graph')).json(); } catch (e) { $('gStat').textContent = '加载失败'; return; }
+  const brs = data.branches || [];
+  brs.forEach((b, i) => { G.branchColor[b] = G_COLORS[i % G_COLORS.length]; });
+  $('gBranch').innerHTML = '<option value="">全部分支 (' + brs.length + ')</option>' + brs.map(b=>`<option value="${escHtml(b)}">${escHtml(b.replace(/^projects\\//,''))}</option>`).join('');
+  const brAngle = {}; brs.forEach((b, i) => { brAngle[b] = (i / Math.max(1, brs.length)) * Math.PI * 2; });
+  G.nodes = (data.nodes || []).map((n, i) => {
+    const a = (brAngle[n.branch] || 0) + ((i * 1.61803) % 1 - 0.5) * 0.9;
+    const rad = 70 + ((i * 37) % 110);
+    return { ...n, x: Math.cos(a) * rad, y: Math.sin(a) * rad, vx: 0, vy: 0, r: 4.5 + Math.min(8.5, Math.sqrt(n.deg || 0) * 1.55 + Math.sqrt(n.hebbian || 0) * 1.15) };
+  });
+  G.byId = {}; G.adj = {};
+  for (const n of G.nodes) { G.byId[n.id] = n; G.adj[n.id] = new Set(); }
+  G.edges = (data.edges || []).filter(e => G.byId[e.src] && G.byId[e.dst]);
+  for (const e of G.edges) { if (e.kind !== 'co_source') { G.adj[e.src].add(e.dst); G.adj[e.dst].add(e.src); } }
+  const st = data.stats || {};
+  $('gStat').textContent = `${Number(st.living)||0} 节点 · ${Number(st.edges)||0} 边 · 赫布活跃 ${Number(st.hebbian_nodes)||0} · 漂移 ${Number(st.drift_nodes)||0}`;
+  $('gLegend').innerHTML = brs.slice(0, 6).map(b=>`<span class="g-leg"><i style="background:${G.branchColor[b]}"></i>${escHtml(b.replace(/^projects\\//,''))}</span>`).join('')
+    + '<span class="g-leg"><i style="border:1.5px solid #fff;background:transparent"></i>军规</span>'
+    + '<span class="g-leg"><i style="border:1.5px dashed var(--yellow);background:transparent"></i>漂移</span>';
+  bindGraphEvents();
+  wakeGraph(1.0);
+}
+function screenToWorld(cv, sx, sy) {
+  const dpr = cv.width / Math.max(1, cv.clientWidth);
+  return { x: (sx * dpr - cv.width / 2 - G.cam.x * dpr) / (G.cam.k * dpr), y: (sy * dpr - cv.height / 2 - G.cam.y * dpr) / (G.cam.k * dpr) };
+}
+function pickGraphNode(wx, wy, vis) {
+  let best = null, bestD = 1e9;
+  for (const n of G.nodes) {
+    if (vis && !vis.has(n.id)) continue;
+    const dx = n.x - wx, dy = n.y - wy, d = Math.hypot(dx, dy);
+    if (d <= n.r + 6 / Math.max(0.4, G.cam.k) && d < bestD) { best = n; bestD = d; }
+  }
+  return best;
+}
+function bindGraphEvents() {
+  const cv = $('gCanvas');
+  $('gSearch').oninput = e => { G.query = e.target.value; wakeGraph(0.08); };
+  $('gBranch').onchange = e => { G.branch = e.target.value; wakeGraph(0.15); };
+  document.querySelectorAll('[data-gk]').forEach(ch => ch.onclick = () => {
+    const k = ch.dataset.gk;
+    if (G.kinds.has(k)) { G.kinds.delete(k); ch.classList.remove('on'); } else { G.kinds.add(k); ch.classList.add('on'); }
+    wakeGraph(0.2);
+  });
+  $('gOnlyFlag').onclick = () => { G.onlyFlag = !G.onlyFlag; $('gOnlyFlag').classList.toggle('on', G.onlyFlag); wakeGraph(0.12); };
+  $('gReset').onclick = () => { G.cam = {x:0,y:0,k:1}; G.selected = null; G.query = ''; G.branch = ''; G.onlyFlag = false; $('gSearch').value=''; $('gBranch').value=''; $('gOnlyFlag').classList.remove('on'); wakeGraph(0.5); };
+  window.addEventListener('resize', () => { if (G.active) { resizeGraphCanvas(); wakeGraph(0.05); } });
+  let moved = false;
+  cv.onmousedown = e => {
+    const r = cv.getBoundingClientRect(), w = screenToWorld(cv, e.clientX - r.left, e.clientY - r.top);
+    const hit = pickGraphNode(w.x, w.y, graphVisibleSet());
+    moved = false;
+    if (hit) { G.dragNode = hit; cv.classList.add('drag'); }
+    else { G.panning = true; G.pan0 = {x: e.clientX - G.cam.x, y: e.clientY - G.cam.y}; cv.classList.add('drag'); }
+  };
+  window.addEventListener('mousemove', e => {
+    if (!G.active) return;
+    const r = cv.getBoundingClientRect(), sx = e.clientX - r.left, sy = e.clientY - r.top;
+    if (G.dragNode) {
+      const w = screenToWorld(cv, sx, sy); G.dragNode.x = w.x; G.dragNode.y = w.y; G.dragNode.vx = 0; G.dragNode.vy = 0; moved = true; wakeGraph(0.25); return;
+    }
+    if (G.panning && G.pan0) { G.cam.x = e.clientX - G.pan0.x; G.cam.y = e.clientY - G.pan0.y; moved = true; wakeGraph(0.05); return; }
+    if (sx >= 0 && sy >= 0 && sx <= r.width && sy <= r.height) {
+      const w = screenToWorld(cv, sx, sy), h = pickGraphNode(w.x, w.y, graphVisibleSet());
+      if (h !== G.hover) { G.hover = h; cv.style.cursor = h ? 'pointer' : 'grab'; wakeGraph(0.03); }
+    }
+  });
+  window.addEventListener('mouseup', e => {
+    if (G.dragNode && !moved) openGraphNode(G.dragNode);
+    G.dragNode = null; G.panning = false; cv.classList.remove('drag');
+  });
+  cv.addEventListener('wheel', e => {
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.12 : 0.89;
+    G.cam.k = Math.max(0.25, Math.min(4.0, G.cam.k * factor));
+    wakeGraph(0.04);
+  }, {passive: false});
+}
+function stepGraph() {
+  G.raf = 0;
+  if (!G.active) return;
+  const cv = $('gCanvas'), ctx = cv.getContext('2d'), vis = graphVisibleSet();
+  const nodes = G.nodes, nLen = nodes.length;
+  if (G.energy > 0.015 && nLen > 0) {
+    const rep = 1250;
+    for (let i = 0; i < nLen; i++) {
+      const a = nodes[i];
+      a.vx += -a.x * 0.0022; a.vy += -a.y * 0.0022;
+      for (let j = i + 1; j < nLen; j++) {
+        const b = nodes[j];
+        const dx = a.x - b.x, dy = a.y - b.y, d2 = dx * dx + dy * dy + 25;
+        if (d2 > 64000) continue;
+        const f = rep / d2, d = Math.sqrt(d2), fx = (dx / d) * f, fy = (dy / d) * f;
+        a.vx += fx; a.vy += fy; b.vx -= fx; b.vy -= fy;
+      }
+    }
+    for (const e of G.edges) {
+      if (!G.kinds.has(e.kind) && e.kind !== 'supersedes') continue;
+      const a = G.byId[e.src], b = G.byId[e.dst];
+      const dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy) || 1;
+      const ideal = e.kind === 'wikilink' ? 58 : (e.kind === 'hebbian' ? 72 : 110);
+      const k = e.kind === 'wikilink' ? 0.014 : (e.kind === 'hebbian' ? 0.009 : 0.0025);
+      const f = (d - ideal) * k, fx = (dx / d) * f, fy = (dy / d) * f;
+      a.vx += fx; a.vy += fy; b.vx -= fx; b.vy -= fy;
+    }
+    for (const n of nodes) {
+      if (n === G.dragNode) continue;
+      n.vx *= 0.84; n.vy *= 0.84;
+      n.x += Math.max(-14, Math.min(14, n.vx)) * G.energy;
+      n.y += Math.max(-14, Math.min(14, n.vy)) * G.energy;
+    }
+    G.energy *= 0.985;
+  } else {
+    G.energy = 0;
+  }
+  const dpr = cv.width / Math.max(1, cv.clientWidth);
+  ctx.save(); ctx.setTransform(1,0,0,1,0,0); ctx.clearRect(0,0,cv.width,cv.height);
+  ctx.translate(cv.width / 2 + G.cam.x * dpr, cv.height / 2 + G.cam.y * dpr);
+  ctx.scale(G.cam.k * dpr, G.cam.k * dpr);
+  const focus = G.hover || G.selected;
+  const focusSet = focus ? new Set([focus.id, ...(G.adj[focus.id] || [])]) : null;
+  for (const e of G.edges) {
+    if (!G.kinds.has(e.kind) && e.kind !== 'supersedes') continue;
+    if (!vis.has(e.src) || !vis.has(e.dst)) continue;
+    const a = G.byId[e.src], b = G.byId[e.dst];
+    const lit = !focusSet || (focusSet.has(e.src) && focusSet.has(e.dst));
+    ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y);
+    ctx.lineWidth = (e.kind === 'hebbian' ? 1.4 : 0.9) / Math.max(0.5, G.cam.k);
+    if (e.kind === 'hebbian') ctx.strokeStyle = lit ? 'rgba(91,184,160,0.52)' : 'rgba(91,184,160,0.06)';
+    else if (e.kind === 'supersedes') ctx.strokeStyle = lit ? 'rgba(229,99,90,0.55)' : 'rgba(229,99,90,0.06)';
+    else if (e.kind === 'co_source') ctx.strokeStyle = lit ? 'rgba(138,138,146,0.22)' : 'rgba(138,138,146,0.04)';
+    else ctx.strokeStyle = lit ? 'rgba(195,200,215,0.28)' : 'rgba(195,200,215,0.05)';
+    ctx.stroke();
+  }
+  for (const n of nodes) {
+    if (!vis.has(n.id)) continue;
+    const lit = !focusSet || focusSet.has(n.id);
+    ctx.globalAlpha = lit ? (n.superseded ? 0.45 : 1) : 0.14;
+    if (n.hebbian >= 2 && lit) {
+      ctx.beginPath(); ctx.arc(n.x, n.y, n.r + 4.5, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(91,184,160,0.16)'; ctx.fill();
+    }
+    ctx.beginPath(); ctx.arc(n.x, n.y, n.r, 0, Math.PI * 2);
+    ctx.fillStyle = G.branchColor[n.branch] || '#8a8a92'; ctx.fill();
+    if (n.type === 'military-rule') {
+      ctx.lineWidth = 1.6 / Math.max(0.5, G.cam.k); ctx.strokeStyle = '#f2f2f4'; ctx.stroke();
+    }
+    if (n.drift) {
+      ctx.save(); ctx.setLineDash([3, 2]); ctx.lineWidth = 1.5 / Math.max(0.5, G.cam.k);
+      ctx.strokeStyle = '#e0a72e'; ctx.beginPath(); ctx.arc(n.x, n.y, n.r + 3, 0, Math.PI * 2); ctx.stroke(); ctx.restore();
+    }
+    if (n === G.selected || n === G.hover) {
+      ctx.lineWidth = 2.2 / Math.max(0.5, G.cam.k); ctx.strokeStyle = '#5bb8a0';
+      ctx.beginPath(); ctx.arc(n.x, n.y, n.r + 2.5, 0, Math.PI * 2); ctx.stroke();
+    }
+    if ((lit && (n === focus || n.deg >= 8 || G.cam.k >= 1.35)) || (focusSet && focusSet.has(n.id) && G.cam.k >= 0.85)) {
+      ctx.font = `${Math.max(9, Math.round(11 / Math.max(0.8, Math.sqrt(G.cam.k))))}px -apple-system,sans-serif`;
+      ctx.fillStyle = n === focus ? '#ffffff' : 'rgba(235,235,240,0.86)';
+      ctx.fillText(n.id, n.x + n.r + 4, n.y + 3.5);
+    }
+  }
+  ctx.restore();
+  if (G.energy > 0.015) G.raf = requestAnimationFrame(stepGraph);
+}
 </script></body></html>"""
 
 
@@ -943,6 +1328,15 @@ def _serve(kb: Optional[Path], port: int, open_browser: bool) -> int:
                 self._json(200, gateway_models(cfg.get("raw_http_url") or cfg.get("http_url") or "http://127.0.0.1:3425/v1/chat/completions"))
             elif path == "/api/notes":
                 self._json(200, notes_of(kb_path, (parse_qs(urlparse(self.path).query).get("project") or [""])[0]))
+            elif path == "/api/graph":
+                self._json(200, graph_data(kb_path))
+            elif path == "/api/note":
+                slug_q = (parse_qs(urlparse(self.path).query).get("slug") or [""])[0]
+                item = note_content(kb_path, slug_q)
+                if item is None:
+                    self._json(404, {"error": "note not found"})
+                else:
+                    self._json(200, item)
             else:
                 self._send(404, b"not found", "text/plain")
 
