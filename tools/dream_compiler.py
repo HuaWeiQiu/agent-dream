@@ -644,6 +644,7 @@ REASON_LABELS: Dict[str, str] = {
     "credential": "疑似凭证拦截",
     "sandbox": "路径越界/沙箱拦截",
     "governance": "治理/防缩水拦截",
+    "broken_link": "正文/引用断链拦截",
     "duplicate_negative_sim": "撞负知识/重复 SIM 提案",
     "schema": "结构/字段非法",
     "other": "其它原因",
@@ -655,6 +656,8 @@ def classify_reason(reason: str) -> str:
     low = (reason or "").lower()
     if "duplicate_negative_sim" in low or "negative knowledge" in low:
         return "duplicate_negative_sim"
+    if "broken_link" in low or "does not resolve" in low:
+        return "broken_link"
     if any(k in low for k in ("credential", "secret", "token", "api_key", "private key")):
         return "credential"
     if any(k in low for k in ("source_quote", "source_document", "transcript", "quote not found", "provenance")):
@@ -734,6 +737,31 @@ def _summarize_quarantine_item(rec: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _slug_keys_for_target(rel: str, target_path: Path, patch: Dict[str, Any]) -> Set[str]:
+    keys: Set[str] = {target_path.stem.lower()}
+    if rel.endswith(".md"):
+        keys.add(rel[:-3].lower())
+    nm = dream_yaml.normalize_slug(str(patch.get("name") or ""))
+    if nm:
+        keys.add(nm.lower())
+    return keys
+
+
+def _extract_candidate_refs(val_mod: Any, candidate_text: str, rel: str, target_path: Path) -> List[str]:
+    fm_text, body = dream_yaml.split_frontmatter(candidate_text)
+    fields, meta = dream_yaml.parse_frontmatter(fm_text)
+    note = val_mod.Note(
+        path=target_path, rel=rel, text=candidate_text, fm_text=fm_text,
+        body=body, fields=fields, meta=meta, is_stub=False, size=len(candidate_text.encode("utf-8")),
+    )
+    refs: List[str] = list(val_mod.iter_body_links(note))
+    for fn in ("supersedes", "superseded-by"):
+        raw = fields.get(fn, meta.get(fn))
+        if not dream_yaml.is_empty_value(raw):
+            refs.extend(dream_yaml.extract_refs(raw))
+    return list(dict.fromkeys(r for r in refs if r))
+
+
 def compile_patch_batch(
     kb_dir: Path, batch: Dict[str, Any], run_id: str, max_shrink_ratio: float = 0.25,
     dry_run: bool = False, *, include_diff: bool = False, write_quarantine: bool = True,
@@ -753,6 +781,18 @@ def compile_patch_batch(
     applied_files, quarantined_records, index_entries, staged, orig_texts, diffs = [], [], [], {}, {}, []
 
     with dream_io.file_lock(kb_root / ".dream" / ".compiler.lock"):
+        lib = val_mod.LibraryIndex(val_mod.collect_markdown(kb_root), kb_root)
+        planned_slugs: Set[str] = set()
+        for patch in valid_batch["patches"]:
+            if not isinstance(patch, dict):
+                continue
+            op, raw_target = str(patch.get("op") or "").strip(), patch.get("target")
+            if op in VALID_OPS:
+                p_rel, p_path, p_err = _validate_target(kb_root, op, raw_target)
+                if not p_err and p_rel is not None and p_path is not None:
+                    planned_slugs.update(_slug_keys_for_target(p_rel, p_path, patch))
+
+        ready: List[Dict[str, Any]] = []
         for idx, patch in enumerate(valid_batch["patches"]):
             if not isinstance(patch, dict):
                 quarantined_records.append({"index": idx, "target": "", "op": "", "reasons": ["patch item must be a JSON object"], "patch": patch})
@@ -794,15 +834,68 @@ def compile_patch_batch(
             reasons.extend(_check_credentials(patch, candidate_text, rel, target_path))
             if candidate_text is not None and existing_text is not None:
                 reasons.extend(_check_governance(existing_text, candidate_text, rel, max_shrink_ratio))
+
+            batch_deps: Set[str] = set()
+            own_keys = _slug_keys_for_target(rel, target_path, patch)
+            if candidate_text is not None:
+                for ref in _extract_candidate_refs(val_mod, candidate_text, rel, target_path):
+                    if lib.resolve(ref, target_path) is not None:
+                        continue
+                    ref_low = ref.lower()
+                    ref_tail = ref_low.rsplit("/", 1)[-1]
+                    if ref_low in own_keys or ref_tail in own_keys:
+                        continue
+                    if ref_low in planned_slugs or ref_tail in planned_slugs:
+                        batch_deps.add(ref_low if ref_low in planned_slugs else ref_tail)
+                    else:
+                        reasons.append(f"broken_link: [[{ref}]] does not resolve to any existing or batch note")
+
             if reasons or candidate_text is None:
                 quarantined_records.append({"index": idx, "target": rel, "op": op, "reasons": reasons or ["failed to render candidate note"], "patch": patch})
                 continue
             staged[rel] = candidate_text
+            ready.append({
+                "index": idx, "rel": rel, "target_path": target_path, "op": op, "patch": patch,
+                "candidate_text": candidate_text, "idx_entry": idx_entry,
+                "own_keys": own_keys, "batch_deps": batch_deps,
+            })
+
+        # Fixed-point convergence: quarantine any ready patch whose cross-patch link target was quarantined
+        dropped_rels: Set[str] = set()
+        while True:
+            live_keys: Set[str] = set()
+            for item in ready:
+                live_keys.update(item["own_keys"])
+            next_ready: List[Dict[str, Any]] = []
+            changed = False
+            for item in ready:
+                missing_deps = sorted(d for d in item["batch_deps"] if d not in live_keys)
+                if missing_deps or item["rel"] in dropped_rels:
+                    changed = True
+                    dropped_rels.add(item["rel"])
+                    extra_reasons = [f"broken_link: [[{d}]] depended on a quarantined batch note" for d in missing_deps]
+                    if not extra_reasons:
+                        extra_reasons = [f"broken_link: earlier patch on {item['rel']} was quarantined"]
+                    quarantined_records.append({
+                        "index": item["index"], "target": item["rel"], "op": item["op"],
+                        "reasons": extra_reasons, "patch": item["patch"],
+                    })
+                else:
+                    next_ready.append(item)
+            ready = next_ready
+            if not changed:
+                break
+
+        staged = {}
+        for item in ready:
+            staged[item["rel"]] = item["candidate_text"]
             if not dry_run:
-                dream_io.atomic_write_text(target_path, candidate_text)
-            applied_files.append(rel)
-            if idx_entry is not None:
-                index_entries.append(idx_entry)
+                dream_io.atomic_write_text(item["target_path"], item["candidate_text"])
+            applied_files.append(item["rel"])
+            if item["idx_entry"] is not None:
+                index_entries.append(item["idx_entry"])
+
+        quarantined_records.sort(key=lambda r: int(r.get("index", 0)))
 
         if include_diff:
             for rel, new_text in staged.items():

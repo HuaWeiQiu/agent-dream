@@ -647,7 +647,7 @@ document.querySelectorAll('#s-runs .seg span').forEach(sp => sp.onclick = () => 
   $('runsTable').style.display = sp.dataset.v==='table' ? '' : 'none';
   $('runsCards').style.display = sp.dataset.v==='cards' ? 'grid' : 'none';
 });
-const catTone = c => ({credential:'red',sandbox:'red',provenance:'yellow',governance:'yellow',schema:'blue'}[c]||'');
+const catTone = c => ({credential:'red',sandbox:'red',provenance:'yellow',governance:'yellow',broken_link:'yellow',duplicate_negative_sim:'yellow',schema:'blue'}[c]||'');
 const fmtDiffHtml = txt => String(txt||'').split('\\n').map(ln => {
   const cls = (ln.startsWith('+') && !ln.startsWith('+++')) ? 'add' : ((ln.startsWith('-') && !ln.startsWith('---')) ? 'del' : (ln.startsWith('@@') ? 'hunk' : ''));
   return cls ? `<span class="${cls}">${escHtml(ln)}</span>` : escHtml(ln);

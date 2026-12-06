@@ -749,6 +749,72 @@ class DreamCompilerTestCase(unittest.TestCase):
             self.assertLess(sim_txt.index("### SIM-2026-12-04-02"), sim_txt.index(dream_sim.NEGATIVE_LEDGER_HEADING))
             self.assertIn("绝不可关闭队列门禁", sim_txt)
 
+    def test_broken_link_precheck_isolates_bad_patch_and_resolves_cross_batch_links(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = _init_kb(Path(tmp))
+            quote = "决定把超时统一改为 30 秒，避免冷启动偶发失败。"
+            batch = {
+                "version": 1,
+                "patches": [
+                    {
+                        "op": "upsert_note",
+                        "target": "projects/demo/note-bad-link.md",
+                        "name": "note-bad-link",
+                        "description": "含裸断链的补丁",
+                        "type": "decision",
+                        "confidence": "high",
+                        "valid_from": "2026-12-06",
+                        "source_document": "s1.txt",
+                        "source_quote": quote,
+                        "body": "这里误写了未加反引号的 [[wikilink]] 示例。\n",
+                    },
+                    {
+                        "op": "upsert_note",
+                        "target": "projects/demo/note-good-a.md",
+                        "name": "note-good-a",
+                        "description": "正常补丁 A（跨批次链 B，且代码内 wikilink 不误报）",
+                        "type": "decision",
+                        "confidence": "high",
+                        "valid_from": "2026-12-06",
+                        "source_document": "s1.txt",
+                        "source_quote": quote,
+                        "body": "关联同批笔记 [[note-good-b]]；行内示例 `[[wikilink]]` 不误报。\n```\n[[not-a-link]]\n```\n",
+                    },
+                    {
+                        "op": "upsert_note",
+                        "target": "projects/demo/note-good-b.md",
+                        "name": "note-good-b",
+                        "description": "正常补丁 B",
+                        "type": "baseline",
+                        "confidence": "high",
+                        "valid_from": "2026-12-06",
+                        "source_document": "s1.txt",
+                        "source_quote": quote,
+                        "body": "互链 [[note-good-a]]。\n",
+                    },
+                    {
+                        "op": "upsert_note",
+                        "target": "projects/demo/note-dep-on-bad.md",
+                        "name": "note-dep-on-bad",
+                        "description": "依赖同批被隔离笔记",
+                        "type": "decision",
+                        "confidence": "high",
+                        "valid_from": "2026-12-06",
+                        "source_document": "s1.txt",
+                        "source_quote": quote,
+                        "body": "引用了同批失败项 [[note-bad-link]]。\n",
+                    },
+                ],
+            }
+            rep = dream_compiler.compile_patch_batch(kb, batch, run_id="bl-check-1")
+            self.assertEqual(rep["applied"], 2, rep)
+            self.assertEqual(rep["quarantined"], 2, rep)
+            self.assertEqual(rep["reason_counts"].get("broken_link"), 2)
+            self.assertTrue((kb / "projects/demo/note-good-a.md").is_file())
+            self.assertTrue((kb / "projects/demo/note-good-b.md").is_file())
+            self.assertFalse((kb / "projects/demo/note-bad-link.md").exists())
+            self.assertFalse((kb / "projects/demo/note-dep-on-bad.md").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
