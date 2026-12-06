@@ -24,14 +24,16 @@ $KB_DIR/                                # Default: ~/knowledge (override via KB_
 ├── meta/                               # Meta-memory & self-improvement proposal ledger (Google SIM record schema)
 │   └── sim-proposals.md                #   Rule/Skill evolution proposals (propose-only, human-approved)
 └── .dream/                             # Runtime state (excluded from knowledge search)
-    ├── state.json                      #   Global window + per-session cursors (turn_count + sha256)
+    ├── runtime.db                      #   Unified SQLite WAL runtime store (11 tables for cursors/pending/runs/Hebbian/salvage/snapshots)
+    ├── state.json                      #   Compat/mirror: global window + per-session cursors (turn_count + sha256)
     ├── pending.json                    #   Pending transcript queue (partial failures retry only remaining items)
-    ├── always-on.env                   #   Optional: Always-On thresholds, tiered models, optional Embedding config
+    ├── always-on.env                   #   Optional: Always-On thresholds, tiered models, compiler mode & Embedding config
     ├── last-auto-run.json              #   Last wakeup status, persistent last_success & circuit-breaker state
     ├── runs.jsonl                      #   Structured run ledger (rolling 200 runs: stage timings, usage/cost, rollback)
+    ├── quarantine/                     #   Per-patch compiler quarantine JSONs (inspect/replay/dismiss via dream_compiler)
     ├── projects.json                   #   Optional: local path -> canonical project name mapping
     ├── synonyms.json                   #   Optional: Layer A concept synonym groups (zero-dep, seeded by bootstrap)
-    ├── brain.db                        #   SQLite inverted & adjacency index (O(1) term lookup + SAG 2.0 JOINs)
+    ├── brain.db                        #   SQLite native FTS5 Schema v3 inverted & adjacency index (O(1) term lookup + 2-stage tokenizer)
     ├── brain_activity.json             #   Hebbian reinforcement counts, co-activation edges & mined transcript cursors
     ├── brain_vectors.json              #   Optional: Layer B incremental embedding cache (only when enabled)
     ├── ignore                          #   Optional: exclude directories or session IDs (.gitignore-style)
@@ -95,14 +97,14 @@ prompts/
 
 1. **Hybrid Seed Ignition + SAG 2.0 Dynamic Entity Hyperedges**
    * **Layer A (always on, zero dependencies, `<1ms`)**: indexes frontmatter `aliases` / `symptoms` with boosted BM25F weights and expands queries via `$KB_DIR/.dream/synonyms.json`.
-   * **SAG 2.0 Query-Time Dynamic Entity Hyperedges (SQL JOIN)**: after strong seeds ignite, extracts rare high-IDF entities (`2 <= df <= 8%`) from `brain.db` and runs a single SQL `JOIN postings` query to bridge unlinked notes sharing those entities (`hyperedge:<entity>`) on an independent normalization channel (zero dilution of explicit `wikilink` / `hebbian` edges).
+   * **SAG 2.0 Query-Time Dynamic Entity Hyperedges (SQLite FTS5)**: after strong seeds ignite, extracts rare high-IDF entities (`2 <= df <= 8%`) from `brain.db` (`notes_fts_vocab` / `notes_fts_inst`) to dynamically bridge unlinked notes sharing those entities (`hyperedge:<entity>`), supports optional `since`/`until` `valid_from` date filtering, and emits `next_clues` under `explain=True` for 2nd-hop agent chaining.
    * **Layer B (optional, default `DREAM_EMBED_PROVIDER=off`)**: pure stdlib `urllib.request` connector for local Ollama (`bge-m3`, etc.) or OpenAI-compatible embeddings, incrementally cached in `.dream/brain_vectors.json` with a strict `150ms` timeout and silent fail-open fallback to Layer A.
 2. **Three-Path Automatic Hebbian Learning**
    * **Claude Code `PostToolUse(Read)`**: `dream_brain.py hook-read` (`<10ms`, fail-open) reinforces read notes and co-activation edges automatically.
    * **MCP `brain_read`**: every MCP client reading notes automatically reinforces nodes and in-session co-activation pairs.
    * **Nightly `build --prune`**: offline mining across all exported transcripts (8 agent runtimes, 0 extra tokens) plus Ebbinghaus decay pruning of stale weak edges.
 3. **Zero-Dependency Stdio MCP (`tools/dream_brain_mcp.py`)**
-   * Pure Python stdlib JSON-RPC 2.0 over stdio exposing `brain_recall`, `brain_read` (path-traversal hardened + graduated framing + Hebbian tracking), `brain_stats` (topology + Always-On breaker health), `brain_brief` (one-shot project kickoff: pass `cwd`, infers the project from path mapping, returns must-read notes / files changed in the last 7 days / open SIM proposals / the `_index.md` pointer), and `brain_dashboard` (read-only status snapshot, same data as the status panel — see "Status Panel" below).
+   * Pure Python stdlib JSON-RPC 2.0 over stdio exposing **7 lightweight tools**: `brain_recall` (returns pointer cards, spreading paths & `next_clues`, with optional `since`/`until` date window), `brain_read` (path-traversal hardened + escape-safe `<untrusted-snippet>` framing + Hebbian tracking), `brain_evidence` (scoped lexical drill-down into `.dream/transcripts/` linked by a note's `source_document` & optional 1-hop neighbors, fenced as `raw-transcript-evidence` & redacted), `brain_stats` (topology, graph lint health & Always-On breaker status), `brain_brief` (one-shot project kickoff from `cwd`: must-read notes, 7-day changes, open SIM proposals & `_index.md` pointer), `brain_recent` (fast 0–14d cross-agent hot context index across 8 local tools, `<500ms`), and `brain_dashboard` (read-only status snapshot, same `collect()` as the status panel).
    * `tools/bootstrap.sh` automatically wires detected installations of **Claude Code, Antigravity, Codex, Cursor, Kimi Code, and DeepSeek Harness**.
 
 ## Anti-Rot Governance & Security Boundaries
@@ -116,7 +118,7 @@ prompts/
 * **Stale Snapshot Auto-Recovery**: if a run is killed externally (editing the script while it runs crashes the bash interpreter; reboot; `kill -9`), the `EXIT` trap is unreliable and the snapshot stays `active` forever with the KB half-finished. On the next start (including before an idle exit), `dream_governance.py stale-active` finds un-rolled-back snapshots created after the last status write and automatically runs `undo`, logging to `.dream/logs/stale-cleanup.log`; skipped while the lock is held so a running process handles its own.
 * **Trust-Boundary Headers & Graduated Anti-Injection Framing**: `tools/export_sessions.py` splits embedded `tool_result` blocks out of `role="user"` into explicit `tool_result [trust=tool]` turns and tags every turn header `[trust=owner|owner+quoted|assistant|tool]` without altering body text; `dream_brain.py` and `dream_brain_mcp.py` apply graduated framing (`[硬约束]` / `[BINDING]` for `military-rule`, historical-reference framing for regular notes) and surface open breaker alerts while keeping chitchat `[SILENT]`.
 * **Transient Status Noise & Anti-Zombie Re-Add Guard (`tools/validate.py`)**: flags transient progress noise (PR #, commit SHA, CI status, pending/waiting) as WARN, and in `--mode deep` catches deprecated conclusions re-added from `status: superseded` notes or recent 30-day salvage unless explicitly re-typed by the owner (`--strict-readd` upgrades to FAIL).
-* **Expanded Secret Redaction**: export-time `REDACT_PATTERNS` grew from 4 shapes to 14 — adding JWTs (`eyJ` three-segment, including truncated two-segment forms), Bearer tokens, the full GitHub family (`gho_` / `ghu_` / `ghs_` / `ghr_` / `github_pat_`), GitLab `glpat-`, Slack (`xox*` tokens and webhook URLs), Google `AIza`, Stripe `sk_live_` / `rk_live_`, and newer `sk-ant-`-style prefixes; existing transcripts can be re-scanned once with `tools/redact_existing.py` (`--dry-run` preview).
+* **Expanded Secret Redaction**: export-time `REDACT_PATTERNS` covers **17 credential patterns** — private key blocks, JWTs (`eyJ` three-segment and truncated two-segment forms), Bearer tokens, the full GitHub family (`ghp_` / `gho_` / `ghu_` / `ghs_` / `ghr_` / `github_pat_`), GitLab `glpat-`, Slack (`xox*` tokens and webhook URLs), Google `AIza`, Stripe `sk_live_` / `rk_live_`, `sk-ant-`/`sk-` keys, AWS `AKIA`/`ASIA` keys, URI credentials, Basic Auth headers, and `x-api-key`; existing transcripts can be re-scanned once with `tools/redact_existing.py` (`--dry-run` preview).
 * **Open SIM Proposal Reminder**: after the organizer finishes, the run scans `meta/sim-proposals.md` and lists entries that are `accepted` / `proposed` while `actual_outcome` is empty or still a placeholder; the count lands in the status report's `sim_open` field (reminder only — never blocks, never changes the exit code). `brain_brief` uses the same rule, so the two counters can never disagree.
 * **`_index.md` Pointer-Card Discipline**: the index is the pointer card a new agent reads first — entries carry "what it is + when to read", nothing more; `validate.py` fails entries over **200 UTF-8 bytes** in strict-layout mode (one CJK character ≈ 3 bytes, the stricter of the two limits), the organizer prompt carries the same hard constraint, and overlong entries get compressed in-line during distillation.
 
@@ -128,7 +130,7 @@ prompts/
 * `--serve [port]` (default `8765`): a local HTTP page in the browser (zero dependencies, stdlib `http.server`) — dark theme, collapsible project cards, expandable run rows, table/card view toggle;
 * the `brain_dashboard` MCP tool: any MCP-connected agent gets the same data in one call (read-only).
 
-The snapshot covers the last run's status and age, the pending queue, the circuit breaker, launchd scheduling, KB size per project, `_index.md` pointer-card discipline, open SIM proposals, and the last 10 runs with rollback flags. The panel also ships an **editable distill-config page**: change runners / models / budget thresholds and it writes straight back to `$KB_DIR/.dream/always-on.env` (whitelist keys only, rejects newlines/quotes/`$`/`}`/control chars to prevent shell injection, atomic write with 5 rolling backups; `POST /api/config` enforces same-origin `Origin` and `Content-Type: application/json` against CSRF).
+The snapshot covers the last run's status and age, the pending queue, the circuit breaker, launchd scheduling, KB size per project, `_index.md` pointer-card discipline, KB graph-lint health card (broken links / unlinked mentions / synthesis drift), open SIM proposals & immutable negative-knowledge ledger, Compiler & Quarantine inspector (preview diff / replay / dismiss), a zero-dependency 2D Canvas Brain Graph explorer (with slide-out note reader drawer), and the last 10 runs with rollback flags. The panel also ships an **editable distill-config page**: change runners / models / budget thresholds and it writes straight back to `$KB_DIR/.dream/always-on.env` (whitelist keys only, rejects newlines/quotes/`$`/`}`/control chars to prevent shell injection, atomic write with 5 rolling backups; `POST /api/config` enforces same-origin `Origin` and `Content-Type: application/json` against CSRF).
 
 macOS users can run `tools/dream-panel/build.sh` to compile the native WKWebView shell into a standalone `/Applications/dream.app` — it launches `--serve` on a random free port at startup and kills the child process on window close, with zero third-party dependencies (Xcode Command Line Tools only).
 
@@ -152,11 +154,17 @@ git clone https://github.com/HuaWeiQiu/agent-dream.git ~/Projects/agent-dream
 python3 tools/export_sessions.py --dry-run --verbose
 ./tools/dream_gate.sh export
 
-# Hard validation gate (deep + strict layout + strict anti-zombie re-add)
-python3 tools/validate.py --check --mode deep --strict-layout --strict-readd --root "$KB_DIR"
+# Hard validation gate (deep + strict layout + strict anti-zombie re-add + unlinked mentions)
+python3 tools/validate.py --check --mode deep --strict-layout --strict-readd --mentions --root "$KB_DIR"
 
-# Always-On status, dry-run, launchd schedule & breaker reset
+# Quarantine, SIM ledger & tri-state fact correction
+./tools/dream_gate.sh quarantine list
+./tools/dream_gate.sh sim list
+./tools/dream_gate.sh correct --slug <auth-slug> --old "<old claim>" --new "<new claim>"   # dry-run by default; pass --apply
+
+# Always-On status, dry-run, compiler preview, launchd schedule & breaker reset
 ./tools/dream_always_on.sh --dry-run
+./tools/dream_always_on.sh --force --preview-compiler
 ./tools/install_launchd.sh install 3 30
 ./tools/dream_always_on.sh --status          # last run, breaker state, and model-probe result
 ./tools/dream_always_on.sh --reset-breaker
@@ -166,9 +174,11 @@ python3 tools/validate.py --check --mode deep --strict-layout --strict-readd --r
 ./tools/dream_gate.sh undo [--run-id ID] [--force]
 ./tools/dream_gate.sh salvage list
 
-# Brain graph build, associative recall & stdio MCP
+# Brain graph build, date-filtered associative recall, scoped evidence drill-down & stdio MCP
 python3 tools/dream_brain.py build --prune
-python3 tools/dream_brain.py recall "socket timeout on reconnect" --explain
+python3 tools/dream_brain.py recall "socket timeout on reconnect" --since 2026-12-01 --explain
+python3 tools/dream_brain.py evidence <slug> --query "apply_defaults" --include-neighbors
+python3 tools/dream_brain.py eval
 python3 tools/dream_brain_mcp.py
 ```
 
@@ -180,7 +190,7 @@ python3 -m unittest discover -s tools -p 'test_*.py' -v
 
 ## Design Credits
 
-Prompts and distillation discipline are adapted from Anthropic's [CMA dreaming cookbook](https://github.com/anthropics/claude-cookbooks) (MIT) and Always-On zero-idle agent blueprint; provenance fields draw from [Cognee](https://github.com/topoteretes/cognee) and [Graphiti](https://github.com/getzep/graphiti); cross-model provenance and the rule-evolution proposal ledger's record schema follow Google's (Cloud AI-led, DeepMind contributing) *Self-Improvement Memory Enables Continual Recursive Self-Improvement* (arXiv:2611.18856) — schema borrowed, automated loop not; query-time SQL dynamic entity hyperedges are inspired by Zleap SAG 2.0; long-running anti-rot governance (anti-zombie re-add, salvage, circuit breaker, trust boundaries) draws inspiration from [Orca](https://github.com/stablyai/orca)'s bot memory engineering.
+Prompts and distillation discipline are adapted from Anthropic's [CMA dreaming cookbook](https://github.com/anthropics/claude-cookbooks) (MIT) and Always-On zero-idle agent blueprint; provenance fields draw from [Cognee](https://github.com/topoteretes/cognee) and [Graphiti](https://github.com/getzep/graphiti); cross-model provenance and the rule-evolution proposal ledger (with immutable negative knowledge) follow Google's (Cloud AI-led, DeepMind contributing) *Self-Improvement Memory Enables Continual Recursive Self-Improvement* (arXiv:2611.18856) — schema borrowed, automated loop not; tri-state fact correction and drift checks draw from [Google Knowledge Compiler](https://github.com/GoogleCloudPlatform/knowledge-compiler) (OKF v0.3); embedding-free dynamic hyperedges, `next_clues` chaining, and scoped raw-transcript evidence drill-down are inspired by Zleap **SAG2 / SAG-Mem** (`arXiv:2610.22588`) and **PRO-LONG** (`arXiv:2607.20064`); long-running anti-rot governance (anti-zombie re-add, salvage, circuit breaker, trust boundaries) draws inspiration from [Orca](https://github.com/stablyai/orca)'s bot memory engineering.
 
 ## License
 
