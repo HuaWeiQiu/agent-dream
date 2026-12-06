@@ -56,7 +56,7 @@ tools/
   dream_correct.py             Tri-state fact correction engine (Write-Correctness Laws: authoritative update, restatement -> `[[wikilink]]`, locked/military-rule review guard, historical freeze, SHA-256 CAS, deep validate auto-rollback, undoable ledger)
   dream_governance.py          Anti-rot governance engine: CAS-deduped snapshot / check-diff / undo / history / salvage (rule locks, 25% shrink cap, anti-zombie guard)
   dream_brain.py               Brain-like graph & spreading-activation recall engine (SQLite native FTS5 Schema v3 + 2-stage identifier-aware tokenizer + `<untrusted-snippet>` fencing + Hybrid Seed + 2-hop PPR + SAG 2.0 + 3-path Hebbian + `eval` benchmark)
-  dream_brain_mcp.py           Zero-dependency stdio MCP server (brain_recall / brain_read with escape-safe `<untrusted-snippet>` fencing / brain_stats with breaker & graph lint health / brain_brief / brain_dashboard)
+  dream_brain_mcp.py           Zero-dependency stdio MCP server (brain_recall / brain_read with escape-safe `<untrusted-snippet>` fencing / brain_stats with breaker & graph lint health / brain_brief / brain_recent 48h cross-agent hot context / brain_dashboard)
   dream_dashboard.py           Status panel: one collect(), three outputs (--json snapshot / --serve local HTTP / MCP brain_dashboard), with KB graph-lint health card, Compiler & Quarantine inspector, SIM decision/negative-knowledge ledger & editable distill-config page
   dream-panel/                 Native macOS WKWebView shell (main.swift + build.sh -> /Applications/dream.app)
   dream_http_chat.py           OpenAI-compatible sandboxed tool-calling client for the http runner (pure stdlib, 5 file tools, sha256 optimistic lock, read folding & usage tracking)

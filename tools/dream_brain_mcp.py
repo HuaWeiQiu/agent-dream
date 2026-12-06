@@ -77,6 +77,16 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         },
         ("cwd",),
     ),
+    _mcp_tool(
+        "brain_recent",
+        "Fast read-only hot-context index of recent local sessions across coding agents (0-14d, redacted, snippets fenced).",
+        {
+            "days": {"type": "integer", "description": "Lookback days (default 2, max 14).", "default": 2, "minimum": 1, "maximum": 14},
+            "limit": {"type": "integer", "description": "Max sessions to return (default 10, max 25).", "default": 10, "minimum": 1, "maximum": 25},
+            "project": {"type": "string", "description": "Optional project name or cwd substring filter."},
+            "source": {"type": "string", "description": "Optional agent source filter (e.g. antigravity, dsh, claude, codex, cursor, zcode, alma)."},
+        },
+    ),
 ]
 
 
@@ -480,6 +490,48 @@ class DreamBrainMCPServer:
             "note": "must_read sorted by file freshness; entries typed military-rule are binding rules. Use brain_read(slug) to load a note; _index.md lists the full project section.",
         }, ensure_ascii=False, indent=2))
 
+    def _tool_brain_recent(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        raw_days = 2 if args.get("days") is None else args.get("days")
+        raw_limit = 10 if args.get("limit") is None else args.get("limit")
+        project = "" if args.get("project") is None else args.get("project")
+        source = "" if args.get("source") is None else args.get("source")
+        if isinstance(raw_days, bool) or not isinstance(raw_days, int) or raw_days < 1:
+            return _tool_result("Invalid argument 'days': must be a positive integer.", is_error=True)
+        if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 1:
+            return _tool_result("Invalid argument 'limit': must be a positive integer.", is_error=True)
+        if not isinstance(project, str):
+            return _tool_result("Invalid argument 'project': must be a string.", is_error=True)
+        if not isinstance(source, str):
+            return _tool_result("Invalid argument 'source': must be a string.", is_error=True)
+        try:
+            es = importlib.import_module("export_sessions")
+            res = es.collect_recent_sessions(
+                self.kb_dir,
+                days=min(14, raw_days),
+                limit=min(25, raw_limit),
+                project=project.strip(),
+                source=source.strip(),
+            )
+        except Exception as exc:  # pragma: no cover
+            return _tool_result(f"brain_recent failed: {exc}", is_error=True)
+        items = res.get("items") or []
+        if not items:
+            return _tool_result(f"[EMPTY] No recent local sessions found in the last {res['days']} day(s) [{res['elapsed_ms']}ms].")
+        body_lines = []
+        for idx, it in enumerate(items, 1):
+            sid_short = str(it["session_id"])[:28]
+            tail = f" -> last: {it['last_user']}" if it.get("last_user") else ""
+            body_lines.append(
+                f"{idx}. [{it['updated_at']}] [{it['source']}] ({it['project']}) {sid_short} ({it['user_turns']}u/{it['turns']}t)\n"
+                f"   {it['first_user']}{tail}"
+            )
+        fenced = wrap_untrusted_snippet("\n".join(body_lines), source="recent-local-sessions", trust="ephemeral-recent-logs")
+        header = (
+            f"Recent local sessions across coding agents (last {res['days']}d, {len(items)} item(s)) [{res['elapsed_ms']}ms]:\n"
+            "Note: ephemeral un-distilled hot context (redacted); verify live code/git for current repo state, and use brain_recall for long-term rules/decisions."
+        )
+        return _tool_result(f"{header}\n{fenced}")
+
     def handle_message(self, msg: Any) -> Optional[Dict[str, Any]]:
         if not isinstance(msg, dict):
             return _rpc(None, err=(-32600, "Invalid Request: message must be a JSON object."))
@@ -504,7 +556,14 @@ class DreamBrainMCPServer:
             tool_args = {} if params.get("arguments") is None else params.get("arguments")
             if not isinstance(tool_args, dict):
                 return _rpc(req_id, err=(-32602, "Invalid params: 'arguments' must be an object."))
-            dispatch = {"brain_recall": self._tool_brain_recall, "brain_read": self._tool_brain_read, "brain_stats": self._tool_brain_stats, "brain_dashboard": self._tool_brain_dashboard, "brain_brief": self._tool_brain_brief}
+            dispatch = {
+                "brain_recall": self._tool_brain_recall,
+                "brain_read": self._tool_brain_read,
+                "brain_stats": self._tool_brain_stats,
+                "brain_dashboard": self._tool_brain_dashboard,
+                "brain_brief": self._tool_brain_brief,
+                "brain_recent": self._tool_brain_recent,
+            }
             with contextlib.redirect_stdout(sys.stderr):
                 try:
                     fn = dispatch.get(tool_name)

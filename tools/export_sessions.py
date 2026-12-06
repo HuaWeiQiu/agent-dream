@@ -1231,6 +1231,208 @@ def gc_transcripts(
     }
 
 
+_RECENT_SYS_PREFIXES = (
+    "<system-reminder>", "<environment_context>", "<skills_instructions>",
+    "<permissions instructions>", "# AGENTS.md instructions",
+    "The user changed the approval policy", "Time sampled while preparing",
+    "<SYSTEM_MESSAGE>", "<CONTEXT_SUMMARY>",
+)
+_USER_REQ_TAG_RE = re.compile(r"</?USER_REQUEST>", re.IGNORECASE)
+_ADD_META_RE = re.compile(r"<ADDITIONAL_METADATA>[\s\S]*?(?:</ADDITIONAL_METADATA>|$)", re.IGNORECASE)
+_WS_COLLAPSE_RE = re.compile(r"\s+")
+
+
+def _clean_recent_snippet(raw: str, max_len: int = 110) -> str:
+    txt = _ADD_META_RE.sub(" ", raw or "")
+    txt = _USER_REQ_TAG_RE.sub(" ", txt)
+    txt = _WS_COLLAPSE_RE.sub(" ", txt).strip()
+    if not txt:
+        return ""
+    safe = redact_secrets(txt)
+    return (safe[: max_len - 1].rstrip() + "…") if len(safe) > max_len else safe
+
+
+def _is_meaningful_recent_user_turn(text: str) -> bool:
+    s = (text or "").strip()
+    if not s or len(s) < 2:
+        return False
+    return not any(s.startswith(p) for p in _RECENT_SYS_PREFIXES)
+
+
+def _summarize_alma_transcript(path: Path, cutoff_ts: float) -> Optional[Tuple[float, Dict[str, Any]]]:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    if st.st_mtime < cutoff_ts:
+        return None
+    try:
+        if path.suffix == ".gz":
+            import gzip
+            with gzip.open(path, "rt", encoding="utf-8", errors="replace") as fh:
+                raw = fh.read(131072)
+        else:
+            raw = path.read_text(encoding="utf-8", errors="replace")[:131072]
+    except OSError:
+        return None
+    proj = "通用"
+    sid = path.stem
+    u_msgs: List[str] = []
+    cur_role = ""
+    cur_buf: List[str] = []
+    for ln in raw.splitlines():
+        if ln.startswith("PROJECT_HINT:"):
+            proj = ln.split(":", 1)[1].strip() or proj
+        elif ln.startswith("SESSION_ID:"):
+            sid = ln.split(":", 1)[1].strip() or sid
+        elif ln.startswith("[") and "] user" in ln[:48]:
+            if cur_role == "user" and cur_buf:
+                u_msgs.append("\n".join(cur_buf))
+            cur_role, cur_buf = "user", []
+        elif ln.startswith("[") and ("] assistant" in ln[:56] or "] tool" in ln[:56]):
+            if cur_role == "user" and cur_buf:
+                u_msgs.append("\n".join(cur_buf))
+            cur_role, cur_buf = "other", []
+        elif cur_role == "user":
+            cur_buf.append(ln)
+    if cur_role == "user" and cur_buf:
+        u_msgs.append("\n".join(cur_buf))
+    clean_u = [_clean_recent_snippet(m) for m in u_msgs if _is_meaningful_recent_user_turn(m)]
+    clean_u = [m for m in clean_u if m]
+    if not clean_u:
+        return None
+    dt = datetime.datetime.fromtimestamp(st.st_mtime).astimezone()
+    return st.st_mtime, {
+        "source": "alma",
+        "session_id": sid,
+        "updated_at": dt.strftime("%Y-%m-%d %H:%M"),
+        "project": proj,
+        "turns": len(u_msgs),
+        "user_turns": len(clean_u),
+        "first_user": clean_u[0],
+        "last_user": clean_u[-1] if len(clean_u) > 1 and clean_u[-1] != clean_u[0] else "",
+    }
+
+
+def collect_recent_sessions(
+    kb_dir: Path,
+    *,
+    days: int = 2,
+    limit: int = 10,
+    project: str = "",
+    source: str = "",
+    roots: Optional[Dict[str, Path]] = None,
+    now: Optional[datetime.datetime] = None,
+) -> Dict[str, Any]:
+    """Fast read-only hot-context index across local agent sessions (mtime-pruned, redacted)."""
+    import time
+
+    t0 = time.perf_counter()
+    kb_root = Path(kb_dir).expanduser().resolve()
+    eff_days = max(1, min(14, int(days)))
+    eff_limit = max(1, min(25, int(limit)))
+    now_dt = now or datetime.datetime.now().astimezone()
+    cutoff_ts = now_dt.timestamp() - eff_days * 86400.0
+    want_src = (source or "").strip().lower()
+    want_proj = (project or "").strip().lower()
+    src_roots = roots if roots is not None else default_source_roots()
+    proj_map = load_project_map(kb_root)
+    ignore_pats = load_ignore_patterns(kb_root)
+
+    # 1) Cheap stat-only mtime pruning across local file sources
+    candidates: List[Tuple[float, str, Optional[Path], str, str]] = []
+    file_sources = [s for s in _FILE_PARSERS if not want_src or s == want_src]
+    for src in file_sources:
+        for p in discover_source_files(src, src_roots, include_sidechain=False):
+            try:
+                mt = p.stat().st_mtime
+            except OSError:
+                continue
+            if mt >= cutoff_ts:
+                candidates.append((mt, src, p, "", ""))
+
+    # 2) ZCode SQLite (read-only metadata query filtered by mtime)
+    zconn = None
+    zdb = src_roots.get("zcode")
+    if (not want_src or want_src == "zcode") and zdb:
+        zconn, zrows = _open_zcode_meta(zdb, include_sidechain=False)
+        for zdt, zsid, zcwd in zrows:
+            mt = zdt.timestamp()
+            if mt >= cutoff_ts:
+                candidates.append((mt, "zcode", zdb, zsid, zcwd))
+
+    # 3) Recently exported Alma transcripts (zero subprocess latency)
+    alma_items: List[Tuple[float, Dict[str, Any]]] = []
+    if not want_src or want_src == "alma":
+        tdir = kb_root / ".dream" / "transcripts"
+        if tdir.is_dir():
+            for tp in tdir.glob("*-alma-*.txt*"):
+                res = _summarize_alma_transcript(tp, cutoff_ts)
+                if res is not None:
+                    alma_items.append(res)
+
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    max_parse = max(eff_limit * 3, 24)
+    collected: List[Tuple[float, Dict[str, Any]]] = []
+    try:
+        for mt, src, path, zsid, zcwd in candidates[:max_parse]:
+            rec: Optional[SessionRecord] = None
+            if src == "zcode" and zconn is not None and path is not None:
+                rec = _load_zcode_session(zconn, path, zsid, zcwd, datetime.datetime.fromtimestamp(mt).astimezone(), max_tool_chars=160)
+            elif path is not None:
+                rec = parse_session(src, path, max_tool_chars=160, include_sidechain=False)
+            if rec is None or not rec.turns or is_self_distillation(rec.turns) or is_ignored(rec, ignore_pats):
+                continue
+            proj, _ = infer_project_and_target(rec.cwd, kb_root, proj_map)
+            if want_proj and want_proj not in proj.lower() and want_proj not in (rec.cwd or "").lower():
+                continue
+            u_turns = [_clean_recent_snippet(t.text) for t in rec.turns if t.role == "user" and _is_meaningful_recent_user_turn(t.text)]
+            u_turns = [u for u in u_turns if u]
+            if not u_turns:
+                continue
+            dt_str = datetime.datetime.fromtimestamp(mt).astimezone().strftime("%Y-%m-%d %H:%M")
+            collected.append((mt, {
+                "source": src,
+                "session_id": rec.session_id,
+                "updated_at": dt_str,
+                "project": proj,
+                "turns": len(rec.turns),
+                "user_turns": len(u_turns),
+                "first_user": u_turns[0],
+                "last_user": u_turns[-1] if len(u_turns) > 1 and u_turns[-1] != u_turns[0] else "",
+            }))
+    finally:
+        if zconn is not None:
+            try:
+                zconn.close()
+            except Exception:
+                pass
+
+    for mt, it in alma_items:
+        if want_proj and want_proj not in it["project"].lower():
+            continue
+        collected.append((mt, it))
+
+    collected.sort(key=lambda x: x[0], reverse=True)
+    seen_ids: set = set()
+    items: List[Dict[str, Any]] = []
+    for _, it in collected:
+        key = (it["source"], it["session_id"])
+        if key in seen_ids:
+            continue
+        seen_ids.add(key)
+        items.append(it)
+        if len(items) >= eff_limit:
+            break
+
+    return {
+        "days": eff_days,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+        "count": len(items),
+        "items": items,
+    }
+
+
 # --- CLI ---
 
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:

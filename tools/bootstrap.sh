@@ -122,7 +122,7 @@ description: >
 2. **某项目近 7 天动态 / 开工热身**：
    - 调用 `agent-dream` MCP 的 `brain_brief(cwd="<项目目录>")` 获取最新必读笔记、7 天变更和待闭环 SIM。
 3. **跨项目泛问「最近在忙什么 / 这两天改了什么 / 近期进展」**：
-   - 先调用 `agent-dream` MCP 的 `brain_dashboard`（查看最近蒸馏运行与新增/更新的笔记列表），再按需 `brain_read`；由于 dream 刻意过滤瞬态 commit/PR 进度，实时近 24–48h 代码改动仍须结合 `git log` / 文件系统补充。
+   - 先调用 `agent-dream` MCP 的 `brain_recent(days=2)`（快速只读热上下文，看近 48h 跨 8 工具未蒸馏/未提交对话动态）与 `brain_dashboard`（看最近蒸馏入库笔记），再按需结合 `git log` 补全代码提交细节。
 4. **赫布自动强化**：MCP `brain_read` 或 Claude Code `PostToolUse(Read)` 自动强化；离线回退 `dream_brain.py reinforce <slug1> <slug2>`。
 5. **不要把过期细节当现状**：实机/代码与旧笔记矛盾时以实机为准。
 
@@ -148,7 +148,7 @@ def upsert_rule(p: Path) -> None:
     block = (
         f"{start}\n# 全局项目记忆触发规则（agent-dream）\n\n"
         f"本机所有 AI Agent 共读同一份项目经验库：`{kb_dir}`（由 `{repo_dir}` 维护，Always-On 自动蒸馏）。\n\n"
-        f'- **动手前查记忆**：具体项目/报错/基线/军规优先调用 `agent-dream` MCP 的 `brain_recall` / `brain_read`（无 MCP 回退 `python3 "{repo_dir}/tools/dream_brain.py" recall "<现象>" --cwd "$PWD"` 或 `{kb_dir}/_index.md`）；查近期跨项目进展先用 `brain_dashboard` / `brain_brief(cwd)` 并结合 `git log`；仅展开 1–3 篇，实机优先。\n'
+        f'- **动手前查记忆**：具体项目/报错/基线/军规优先调用 `agent-dream` MCP 的 `brain_recall` / `brain_read`（无 MCP 回退 `python3 "{repo_dir}/tools/dream_brain.py" recall "<现象>" --cwd "$PWD"` 或 `{kb_dir}/_index.md`）；查近 48h 跨工具动态用 `brain_recent(days=2)` + `brain_dashboard` / `brain_brief(cwd)`；仅展开 1–3 篇，实机优先。\n'
         f"- **沉淀记忆（Dream）**：每日自动蒸馏，手动立即触发用 `{repo_dir}/tools/dream_always_on.sh --force`。\n"
         f"{end}\n"
     )
