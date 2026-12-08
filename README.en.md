@@ -134,7 +134,7 @@ macOS users can run `tools/dream-panel/build.sh` to compile the native WKWebView
 This repository contains **engine code only — zero personal or company knowledge data**:
 
 ```bash
-git clone https://github.com/HuaWeiQiu/agent-dream.git ~/Projects/agent-dream
+git clone https://github.com/AI-WT-NT/agent-dream.git ~/Projects/agent-dream
 ~/Projects/agent-dream/tools/bootstrap.sh --with-launchd
 ```
 

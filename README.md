@@ -151,7 +151,7 @@ macOS 用户可用 `tools/dream-panel/build.sh` 把 WKWebView 原生壳编成独
 本仓库**只含机制代码，不含任何个人或公司知识数据**。换新电脑/新公司时只需两行命令：
 
 ```bash
-git clone https://github.com/HuaWeiQiu/agent-dream.git ~/Projects/agent-dream
+git clone https://github.com/AI-WT-NT/agent-dream.git ~/Projects/agent-dream
 ~/Projects/agent-dream/tools/bootstrap.sh --with-launchd   # 自动初始化空白 ~/knowledge、挂接已装 Agent 与 Claude 联想 Hook，并开启每日 03:30 定时做梦
 ```
 
