@@ -103,6 +103,34 @@ prompts/
    * 纯 Python 标准库 JSON-RPC 2.0 over stdio，提供 **7 个轻量工具**：`brain_recall`（返回指针卡片、`next_clues`、L0 兜底命中与 `[meter: ...]` 遥测，支持 `since`/`until`）、`brain_read`（路径防穿越校验 + 分级 `<untrusted-snippet>` 防注入围栏 + 赫布强化与转化回填）、`brain_evidence`（传特定 `slug` 按 `source_document` 白名单钻取，或传 `slug="*"` 跨全部 L0 归档 transcript 检索并附日期过滤）、`brain_stats`（图谱、缓存向量数、L0 条数、7 天召回命中/转化遥测、图谱漂移摘要与熔断告警）、`brain_brief`、`brain_recent`、`brain_dashboard`。
    * `tools/bootstrap.sh` 自动为 **Claude Code、Antigravity、Codex、Cursor、Kimi Code、DeepSeek Harness** 幂等挂接 `agent-dream` MCP。
 
+### 可选：语义向量与条件精排配置（Layer B）
+
+不配置任何向量模型时，内置 `BM25F + 实体超边 + Z-Mem L0` 已可零成本独立工作。如需进一步补齐「同义改写、零字面重叠」场景下的稠密向量检索，可在 `$KB_DIR/.dream/always-on.env` 中二选一开启：
+
+```bash
+# 方式 A：自带任意 OpenAI 兼容 /v1/embeddings 接口（OpenAI / 硅基流动 / 智谱等）
+: "${DREAM_EMBED_PROVIDER:=openai}"
+: "${DREAM_EMBED_URL:=https://api.openai.com/v1/embeddings}"   # 传到 .../v1 也会自动补 /embeddings
+: "${DREAM_EMBED_API_KEY:=sk-your-key-here}"
+: "${DREAM_EMBED_MODEL:=text-embedding-3-small}"                # 如 BAAI/bge-m3、embedding-3
+: "${DREAM_EMBED_TIMEOUT_MS:=2000}"
+
+# 方式 B：本机 Ollama（零 API 费用，先执行 `ollama pull bge-m3`）
+# : "${DREAM_EMBED_PROVIDER:=ollama}"
+# : "${DREAM_EMBED_URL:=http://127.0.0.1:11434/api/embed}"
+# : "${DREAM_EMBED_MODEL:=bge-m3}"
+# : "${DREAM_EMBED_TIMEOUT_MS:=800}"
+
+# 可选条件二段精排（复用现有聊天网关；仅 MCP/CLI 遇到零词汇命中或高分胶着时触发）
+: "${DREAM_RERANK_PROVIDER:=llm}"
+: "${DREAM_RERANK_MODEL:=auto/glm-5.3-flash}"
+: "${DREAM_RERANK_TIMEOUT_MS:=8000}"
+```
+
+说明：
+* 修改后运行一次 `python3 tools/dream_brain.py build`（如有评测集再跑 `eval`）即可把归一化 `float32` 向量增量写入 `brain.db` 的 `node_vectors`；未修改的笔记在后续 rebuild 时复用缓存不重复扣费，切换 `DREAM_EMBED_MODEL` 会自动重算。
+* 仅提供 `/v1/chat/completions` 的纯聊天中转网关通常不提供 `/v1/embeddings`（需使用支持 Embeddings 的后端或本机 Ollama）。
+
 ## 防重复、控 Token 与多场景机制
 
 * **防重复与低信号预过滤**：`state.json` 记录 `turn_count + sha256` 增量切分；启用 `DREAM_SKIP_LOW_SIGNAL=1` 时零 Token 跳过无决策/无报错且 `<6 turns` 的纯寒暄短会话；自动跳过自蒸馏、Claude `isSidechain` 与 Codex `forked_from_id` 父前缀。

@@ -103,6 +103,34 @@ prompts/
    * Pure Python stdlib JSON-RPC 2.0 over stdio exposing **7 lightweight tools**: `brain_recall` (pointer cards, `next_clues`, L0 fallback hits & `[meter: ...]` telemetry), `brain_read` (path-traversal hardened + escape-safe `<untrusted-snippet>` framing + Hebbian/conversion tracking), `brain_evidence` (scoped drill-down by `source_document` or `slug="*"` cross-transcript L0 search with `since`/`until` filters), `brain_stats` (topology, cached vector count, L0 trace count, 7d telemetry, graph lint & breaker alerts), `brain_brief`, `brain_recent`, and `brain_dashboard`.
    * `tools/bootstrap.sh` automatically wires detected installations of **Claude Code, Antigravity, Codex, Cursor, Kimi Code, and DeepSeek Harness**.
 
+### Optional: Semantic Embedding & Conditional Rerank (Layer B)
+
+Out of the box, built-in `BM25F + entity hyperedges + Z-Mem L0` runs at zero external cost. To additionally handle zero-lexical-overlap semantic paraphrases via dense vector RRF, enable one of the two options in `$KB_DIR/.dream/always-on.env`:
+
+```bash
+# Option A: OpenAI-compatible /v1/embeddings endpoint
+: "${DREAM_EMBED_PROVIDER:=openai}"
+: "${DREAM_EMBED_URL:=https://api.openai.com/v1/embeddings}"   # .../v1 auto-resolves to /v1/embeddings
+: "${DREAM_EMBED_API_KEY:=sk-your-key-here}"
+: "${DREAM_EMBED_MODEL:=text-embedding-3-small}"                # e.g., BAAI/bge-m3
+: "${DREAM_EMBED_TIMEOUT_MS:=2000}"
+
+# Option B: Local Ollama (zero API cost; run `ollama pull bge-m3` first)
+# : "${DREAM_EMBED_PROVIDER:=ollama}"
+# : "${DREAM_EMBED_URL:=http://127.0.0.1:11434/api/embed}"
+# : "${DREAM_EMBED_MODEL:=bge-m3}"
+# : "${DREAM_EMBED_TIMEOUT_MS:=800}"
+
+# Optional conditional Stage-2 reranker (reuses your chat endpoint on MCP/CLI close ties)
+: "${DREAM_RERANK_PROVIDER:=llm}"
+: "${DREAM_RERANK_MODEL:=auto/glm-5.3-flash}"
+: "${DREAM_RERANK_TIMEOUT_MS:=8000}"
+```
+
+Notes:
+* Run `python3 tools/dream_brain.py build` (and `eval` if `$KB_DIR/.dream/eval/recall.jsonl` exists) after enabling to populate `node_vectors` incrementally; unchanged notes reuse cached vectors across rebuilds, and switching `DREAM_EMBED_MODEL` automatically re-embeds.
+* Chat-only proxy gateways that do not serve `/v1/embeddings` cannot be reused for embeddings—use an embedding-capable provider or local Ollama instead.
+
 ## Anti-Rot Governance & Security Boundaries
 
 * **Pre-distill Snapshots, Rule Locks & 25% Shrink Breaker (`tools/dream_governance.py`)**: tracks 90-day / 100-run snapshots in `.dream/history/`; locks `type: military-rule` and `locked: true` notes against silent deletion or >25% shrinkage; caps bulk shrinkage on living notes at `25%` (`MAX_SHRINK_RATIO=0.25`); captures removed decision/rule bullets into `.dream/salvage.json` for idempotent recovery.
