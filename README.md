@@ -12,6 +12,34 @@
 * ✅ **内容与成本纪律**：只记「为什么」不记「是什么」；冷静期防半成品；Token 预算 + 低价值过滤防烧钱
 * ❌ **不是重型总线或记忆引擎**：零外部依赖、默认不常驻后台服务（仅按需打开本地 `dream_dashboard` HTTP 状态面板）；主力检索基于内置 SQLite `brain.db` 与零依赖 stdio MCP，[basic-memory](https://github.com/basicmachines-co/basic-memory) 降级为可选外接索引（`DREAM_BASIC_MEMORY_REINDEX=0`）。
 
+## 系统架构
+
+```mermaid
+flowchart LR
+  subgraph S1["1. 多源增量采集 (Zero-Token L0)"]
+    A1["8 类本地 Agent 会话<br/>(Alma / Claude / Codex / Antigravity / Kimi / DSH / ZCode / Cursor)"] --> E1["export_sessions.py<br/>(游标增量 · 17 类脱敏 · trust 标签 · 15k 切片 · GC)"]
+  end
+
+  subgraph S2["2. 夜间蒸馏写链 (Write Path)"]
+    E1 --> R1["dream_run.py + dream_http_chat.py<br/>(低信号跳过 · 15ms 预召回 · 4 路只读 SSE 提取)"]
+    R1 -->|PatchBatch JSON| C1["dream_compiler.py<br/>(唯一写盘口 · .kb-write.lock · 引文自愈 · quarantine)"]
+  end
+
+  subgraph S3["3. 双库核心 ($KB_DIR)"]
+    C1 --> MD["Markdown 知识体<br/>(_index.md · projects/ · lessons/ · sim-proposals.md)"]
+    MD -->|build --prune| DB["brain.db (Schema v4)<br/>(BM25F + SAG 2.0 超边 + 可选 Dense RRF + Z-Mem L0)"]
+    E1 -.->|原文全量索引| DB
+    C1 & R1 --> RT["runtime.db (SQLite WAL 12 表)<br/>(游标 / 队列 / 账本 / 赫布 / 打捞 / 快照 / 召回遥测)"]
+  end
+
+  subgraph S4["4. 读链、治理与自进化 (Read / Gov / SIM)"]
+    DB --> MCP["dream_brain_mcp.py (7 工具) + Claude Hooks<br/>(防注入围栏 · 条件精排 · L0 兜底 · [meter] 转化回填)"]
+    MCP -->|brain_read 赫布强化| RT
+    MD --> GOV["validate.py + dream_governance.py<br/>(Deep 校验 · CAS 快照/undo · 25% 缩减熔断)"]
+    MD & E1 --> SIM["dream_sim.py (7d 审计 & 负知识账本) + dream_dashboard.py"]
+  end
+```
+
 ## 知识库目录结构（落在 `$KB_DIR`，不进代码仓）
 
 ```text
@@ -24,7 +52,7 @@ $KB_DIR/                                # 默认 ~/knowledge，可用 KB_DIR 覆
 ├── meta/                               # 元记忆与自进化提案账本（参照 Google SIM 记录格式）
 │   └── sim-proposals.md                #   规则/Skill 自进化提案（只提案，人工审核合并）
 └── .dream/                             # 机制运行态（不入知识检索）
-    ├── runtime.db                      #   统一 SQLite WAL 运行态持久库（状态/游标/队列/账本/赫布/打捞/快照 11 表）
+    ├── runtime.db                      #   统一 SQLite WAL 运行态持久库（状态/游标/队列/账本/赫布/打捞/快照/召回遥测 12 表）
     ├── state.json                      #   兼容态/镜像：全局窗口 + 每会话游标（turn_count + sha256）
     ├── pending.json                    #   待蒸馏队列（部分失败时只重试未完成项）
     ├── always-on.env                   #   可选：Always-On 唤醒阈值、分级模型、编译器开关与 Embedding 配置
@@ -33,7 +61,7 @@ $KB_DIR/                                # 默认 ~/knowledge，可用 KB_DIR 覆
     ├── quarantine/                     #   Compiler 模式逐条隔离区（失败 PatchBatch JSON 与原因，支持 list|show|replay|dismiss）
     ├── projects.json                   #   可选：本地路径 → 标准项目名映射（防串台）
     ├── synonyms.json                   #   可选：Layer A 概念同义词组（零依赖，bootstrap 自动生成起步模板）
-    ├── brain.db                        #   SQLite 原生 FTS5 Schema v3 倒排与邻接索引（O(1) 词元点查 + 2-stage 分词）
+    ├── brain.db                        #   SQLite 原生 FTS5 Schema v4 倒排/向量/L0 全文图谱库（notes_fts + node_vectors + raw_traces_fts）
     ├── brain_activity.json             #   赫布强化计数、共激活边与已挖掘 transcript 游标
     ├── ignore                          #   可选：排除目录或 session_id（类似 .gitignore）
     ├── history/                        #   蒸馏前快照与变更审计（90 天滚动，最多 100 次，支持 undo）
@@ -52,15 +80,15 @@ tools/
   dream_gate.sh            触发闸门：窗口检查 / 多源导出 / pending 队列 / mark-done 推进 / history / undo / salvage / quarantine / sim / correct
   dream_always_on.sh       Always-On 轻量 Bash 启动器（加载 PATH 与 always-on.env 后 exec 转交 dream_run.py，兼容 launchd；支持 `--preview-compiler` 无损试跑）
   dream_run.py             Always-On Python 阶段状态机（熔断/预检/锁/并发 Analyzer 或 Patch IR 编译器模式/影子预览/负知识注入/校验/治理回滚/召回评测/GC）
-  dream_store.py           统一 SQLite WAL 运行态持久库（.dream/runtime.db，收口 11 张状态/游标/队列/账本/赫布/打捞/快照表，平滑迁移并支持纯 SQLite 模式）
-  dream_compiler.py        Patch/Claim IR 确定性蒸馏编译器（逐条溯源/脱敏/军规/负知识查重预检、彩色 Diff 预览、`quarantine list|show|replay|dismiss` 闭环、规范 Markdown 渲染与确定性 _index.md 维护）
+  dream_store.py           统一 SQLite WAL 运行态持久库（.dream/runtime.db，收口 12 张状态/游标/队列/账本/赫布/打捞/快照/召回遥测表，平滑迁移并支持纯 SQLite 模式）
+  dream_compiler.py        Patch/Claim IR 确定性蒸馏编译器（逐条溯源/3-gram 引文自愈/脱敏/军规/负知识查重预检、彩色 Diff 预览、`quarantine list|show|replay|dismiss`、规范 Markdown 与 _index.md 维护）
   dream_correct.py         三态事实纠错引擎（Write-Correctness Laws：唯一权威页更新 / 活笔记复述转 `[[wikilink]]` / 军规锁人工复核 / 历史冻结 + SHA-256 CAS + 自动校验回滚 + 接入 `undo` 账本）
   dream_governance.py      防退化治理引擎：snapshot(CAS 去重) / check-diff / undo / history / salvage（锁定军规防删、25% 缩减上限、90 天回滚）
-  dream_brain.py           类人脑记忆图谱与激活扩散召回引擎（SQLite 原生 FTS5 Schema v3 + 两级标识符感知分词 + `<untrusted-snippet>` 防注入围栏 + `since/until` 日期窗口 + `next_clues` 线索导引 + 相对峰值动态剪枝 + Hybrid Seed + 2 跳 PPR + SAG 2.0 + 受控原文钻取 `evidence` + 三路赫布 + `eval` 召回基准评测）
-  dream_brain_mcp.py       跨 Agent 零依赖 stdio MCP 服务（暴露 brain_recall / brain_read 含 `<untrusted-snippet>` 分级防注入围栏 / brain_evidence 关联归档原文按需钻取 / brain_stats 含熔断与图谱质检 / brain_brief 开工简报 / brain_recent 近 48h 跨工具热上下文 / brain_dashboard 状态快照）
-  dream_dashboard.py       状态面板：一份 collect() 三种出口（--json 快照 / --serve 本地 HTTP / MCP brain_dashboard），含知识库图谱质检卡、「编译器 & 隔离区」试放行 Diff / 重放 / 忽略、SIM 审批与负知识账本、可编辑蒸馏配置页
+  dream_brain.py           类人脑记忆图谱与激活扩散召回引擎（SQLite FTS5 Schema v4 + 增量 `node_vectors` 混合 RRF + 条件精排 + Z-Mem L0 全文索引/兜底 + `<untrusted-snippet>` 围栏 + `next_clues` + 动态剪枝 + SAG 2.0 + 三路赫布 + `eval`）
+  dream_brain_mcp.py       跨 Agent 零依赖 stdio MCP 服务（暴露 brain_recall 含遥测 meter 与 L0 兜底 / brain_read 含防注入围栏与转化回填 / brain_evidence 支持 slug="*" L0 跨会话检索 / brain_stats / brain_brief / brain_recent / brain_dashboard）
+  dream_dashboard.py       状态面板：一份 collect() 三种出口（--json / --serve / MCP brain_dashboard），含图谱质检/遥测/卫生卡片、Compiler 隔离区、SIM 审批与 7 天审计、可编辑蒸馏配置页
   dream-panel/             macOS WKWebView 原生壳（main.swift + build.sh → /Applications/dream.app）
-  dream_http_chat.py       http runner 的 OpenAI 兼容沙箱只读工具循环客户端（纯标准库，3 只读工具 `glob` / `grep` / `read_file`，历史读折叠 + token 统计）
+  dream_http_chat.py       http runner 的 OpenAI 兼容沙箱只读 SSE 工具循环客户端（纯标准库，流式传输 + 429/5xx/524 退避重试，3 只读工具 `glob` / `grep` / `read_file`，豁免 transcripts 折叠）
   install_launchd.sh       macOS launchd 定时唤醒一键安装/卸载/状态查询
   export_sessions.py       多源增量导出器（Alma / Claude / Codex / Antigravity / Kimi / DSH / ZCode / Cursor，turn 头标自动注入 [trust=...] 信任层级，支持 `--gc-transcripts` 分级保留）
   dream.sh                 手动按 thread-id 导出单条 Alma 对话的辅助脚本（日常增量/脱敏导出由 export_sessions.py 统一承接）
@@ -69,7 +97,7 @@ tools/
   dream_config.py          导出/唤醒默认值、KB_DIR 回退顺序与 always-on.env 解析的唯一来源（Python import，Bash 用 --kb-dir / --shell）
   dream_env.sh             共享环境加载器：命令行变量 > always-on.env > 默认值（env 文件写成普通赋值也不会覆盖显式传入值）
   dream_ledger.py          Always-On 状态与结构化账本工具（原子写 last-auto-run.json 保留 last_success、追加 runs.jsonl、聚合 usage）
-  dream_sim.py             SIM 提案账本与非对称回滚负知识引擎（`open-count` / `list` / `decide` / `negative-context`，负知识永久保留并反哺编译器去重）
+  dream_sim.py             SIM 提案账本与非对称回滚负知识引擎（`open-count` / `list` / `decide` / `audit` 7 天复发审计 / `negative-context`）
   redact_existing.py       一次性重脱敏脚本（用新版 REDACT_PATTERNS 全量清洗存量 transcripts，--dry-run 预览）
   validate.py              硬闸门：溯源字段 / 跨源原文回查 / 凭证 / 断链 / 目录规范 / 瞬态噪声 / 反僵尸复生 / 陈旧度 / 综合笔记漂移（`--strict-drift`）/ 未链接提及（`--mentions`）/ `verified_at` & `stale_after` fail-closed / `--json`
   test_dream_brain.py      图谱构建/SQLite FTS5 v3/标识符分词/防注入围栏/混合点火/激活扩散/抑制/赫布强化/`eval` 评测单测

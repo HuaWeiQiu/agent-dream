@@ -12,6 +12,34 @@ The goal is simple: **every new agent session starts knowing your project decisi
 * **Cost & signal discipline**: records *why*, never *what*; 30-minute cooldown prevents half-baked exports; token budgets & low-value session filtering prevent burn.
 * **Not a heavy server or external vector stack**: pure Python 3 standard library + POSIX/Bash 3.2, zero external dependencies, no background daemon or open ports; pairs natively with [basic-memory](https://github.com/basicmachines-co/basic-memory) and includes its own zero-dependency stdio MCP server.
 
+## System Architecture
+
+```mermaid
+flowchart LR
+  subgraph S1["1. Multi-Source Delta Ingestion (Zero-Token L0)"]
+    A1["8 Local Agent Runtimes<br/>(Alma / Claude / Codex / Antigravity / Kimi / DSH / ZCode / Cursor)"] --> E1["export_sessions.py<br/>(Delta cursors · 17 secret patterns · trust headers · 15k slices · GC)"]
+  end
+
+  subgraph S2["2. Nightly Distillation Write Path"]
+    E1 --> R1["dream_run.py + dream_http_chat.py<br/>(Low-signal skip · 15ms pre-recall · 4x concurrent read-only SSE)"]
+    R1 -->|PatchBatch JSON| C1["dream_compiler.py<br/>(Sole disk writer · .kb-write.lock · fuzzy quote repair · quarantine)"]
+  end
+
+  subgraph S3["3. Dual Store Core ($KB_DIR)"]
+    C1 --> MD["Markdown Knowledge Base<br/>(_index.md · projects/ · lessons/ · sim-proposals.md)"]
+    MD -->|build --prune| DB["brain.db (Schema v4)<br/>(BM25F + SAG 2.0 hyperedges + optional Dense RRF + Z-Mem L0)"]
+    E1 -.->|Raw turn index| DB
+    C1 & R1 --> RT["runtime.db (SQLite WAL, 12 tables)<br/>(cursors / pending / runs / Hebbian / salvage / snapshots / recall telemetry)"]
+  end
+
+  subgraph S4["4. Read Path, Governance & Self-Evolution"]
+    DB --> MCP["dream_brain_mcp.py (7 tools) + Claude Hooks<br/>(Snippet fencing · conditional rerank · L0 fallback · [meter] attribution)"]
+    MCP -->|brain_read Hebbian| RT
+    MD --> GOV["validate.py + dream_governance.py<br/>(Deep gate · CAS snapshots/undo · 25% shrink breaker)"]
+    MD & E1 --> SIM["dream_sim.py (7d audit & negative ledger) + dream_dashboard.py"]
+  end
+```
+
 ## Knowledge Base Layout (`$KB_DIR`, physically separated from code)
 
 ```text
@@ -24,7 +52,7 @@ $KB_DIR/                                # Default: ~/knowledge (override via KB_
 ├── meta/                               # Meta-memory & self-improvement proposal ledger (Google SIM record schema)
 │   └── sim-proposals.md                #   Rule/Skill evolution proposals (propose-only, human-approved)
 └── .dream/                             # Runtime state (excluded from knowledge search)
-    ├── runtime.db                      #   Unified SQLite WAL runtime store (11 tables for cursors/pending/runs/Hebbian/salvage/snapshots)
+    ├── runtime.db                      #   Unified SQLite WAL runtime store (12 tables for cursors/pending/runs/Hebbian/salvage/snapshots/recall_events)
     ├── state.json                      #   Compat/mirror: global window + per-session cursors (turn_count + sha256)
     ├── pending.json                    #   Pending transcript queue (partial failures retry only remaining items)
     ├── always-on.env                   #   Optional: Always-On thresholds, tiered models, compiler mode & Embedding config
@@ -33,7 +61,7 @@ $KB_DIR/                                # Default: ~/knowledge (override via KB_
     ├── quarantine/                     #   Per-patch compiler quarantine JSONs (inspect/replay/dismiss via dream_compiler)
     ├── projects.json                   #   Optional: local path -> canonical project name mapping
     ├── synonyms.json                   #   Optional: Layer A concept synonym groups (zero-dep, seeded by bootstrap)
-    ├── brain.db                        #   SQLite native FTS5 Schema v3 inverted & adjacency index (O(1) term lookup + 2-stage tokenizer)
+    ├── brain.db                        #   SQLite native FTS5 Schema v4 graph, vector cache & Z-Mem L0 raw trace index (notes_fts + node_vectors + raw_traces_fts)
     ├── brain_activity.json             #   Hebbian reinforcement counts, co-activation edges & mined transcript cursors
     ├── ignore                          #   Optional: exclude directories or session IDs (.gitignore-style)
     ├── history/                        #   Pre-distill snapshots & diff ledger (90-day / 100-run rolling, undoable)
@@ -52,15 +80,15 @@ tools/
   dream_gate.sh                Gate CLI: check / pending / export / mark-done / history / undo / salvage / quarantine / sim / correct
   dream_always_on.sh           Thin Bash launcher for launchd (sets PATH, loads always-on.env, execs dream_run.py; supports `--preview-compiler` shadow preview)
   dream_run.py                 Always-On Python stage state machine (preflight, locking, read-only Extractor + deterministic Patch IR compiler, negative-knowledge injection, shadow preview, validation, rollback, recall eval, GC)
-  dream_store.py               Unified SQLite WAL runtime store (.dream/runtime.db — 11 tables for cursors/pending/runs/Hebbian/salvage/snapshots with seamless legacy migration)
-  dream_compiler.py            Deterministic Patch/Claim IR compiler (per-patch provenance/secret/lock/negative-SIM pre-check, color unified diff preview, `quarantine list|show|replay|dismiss` lifecycle, canonical Markdown & _index.md upsert)
+  dream_store.py               Unified SQLite WAL runtime store (.dream/runtime.db — 12 tables incl. recall_events telemetry with seamless legacy migration)
+  dream_compiler.py            Deterministic Patch/Claim IR compiler (per-patch provenance, 3-gram fuzzy quote repair, secret/lock/negative-SIM pre-check, color diff, `quarantine list|show|replay|dismiss`, Markdown & _index.md upsert)
   dream_correct.py             Tri-state fact correction engine (Write-Correctness Laws: authoritative update, restatement -> `[[wikilink]]`, locked/military-rule review guard, historical freeze, SHA-256 CAS, deep validate auto-rollback, undoable ledger)
   dream_governance.py          Anti-rot governance engine: CAS-deduped snapshot / check-diff / undo / history / salvage (rule locks, 25% shrink cap, anti-zombie guard)
-  dream_brain.py               Brain-like graph & spreading-activation recall engine (SQLite native FTS5 Schema v3 + 2-stage identifier-aware tokenizer + `<untrusted-snippet>` fencing + `since/until` date window + `next_clues` + relative top-gap pruning + Hybrid Seed + 2-hop PPR + SAG 2.0 + scoped `evidence` drill-down + 3-path Hebbian + `eval` benchmark)
-  dream_brain_mcp.py           Zero-dependency stdio MCP server (brain_recall / brain_read with escape-safe `<untrusted-snippet>` fencing / brain_evidence scoped transcript drill-down / brain_stats with breaker & graph lint health / brain_brief / brain_recent 48h cross-agent hot context / brain_dashboard)
-  dream_dashboard.py           Status panel: one collect(), three outputs (--json snapshot / --serve local HTTP / MCP brain_dashboard), with KB graph-lint health card, Compiler & Quarantine inspector, SIM decision/negative-knowledge ledger & editable distill-config page
+  dream_brain.py               Brain-like graph & spreading-activation recall engine (SQLite FTS5 Schema v4 + incremental `node_vectors` dense RRF + conditional rerank + Z-Mem L0 `raw_traces_fts` + `<untrusted-snippet>` fencing + `next_clues` + SAG 2.0 + 3-path Hebbian + `eval`)
+  dream_brain_mcp.py           Zero-dependency stdio MCP server (brain_recall with meter & L0 fallback / brain_read with fencing & conversion tracking / brain_evidence with slug="*" L0 search / brain_stats / brain_brief / brain_recent / brain_dashboard)
+  dream_dashboard.py           Status panel: one collect(), three outputs (--json / --serve / MCP brain_dashboard), with KB graph-lint, recall telemetry & hygiene cards, Compiler quarantine, SIM 7d audit & negative ledger, editable distill-config
   dream-panel/                 Native macOS WKWebView shell (main.swift + build.sh -> /Applications/dream.app)
-  dream_http_chat.py           OpenAI-compatible sandboxed read-only HTTP extractor client (pure stdlib, 3 read-only tools `glob`/`grep`/`read_file`, read folding & usage tracking)
+  dream_http_chat.py           OpenAI-compatible sandboxed read-only SSE HTTP extractor client (pure stdlib, streaming + 429/5xx/524 backoff retries, 3 read-only tools `glob`/`grep`/`read_file`, non-transcript read folding)
   install_launchd.sh           macOS launchd daily wakeup installer/uninstaller/status helper
   export_sessions.py           Multi-source delta exporter (Alma / Claude / Codex / Antigravity / Kimi / DSH / ZCode / Cursor) with [trust=...] headers & `--gc-transcripts` retention
   dream.sh                     Manual single-thread Alma export helper (automated incremental/redacted export runs via export_sessions.py)
@@ -69,7 +97,7 @@ tools/
   dream_config.py              Single source for export/wakeup defaults, KB_DIR fallback order & always-on.env parsing (Python import; Bash via --kb-dir / --shell)
   dream_env.sh                 Shared env loader: command-line vars > always-on.env > defaults (plain assignments in the env file cannot clobber explicit values)
   dream_ledger.py              Always-On status & structured run ledger (atomic last-auto-run.json with persistent last_success, runs.jsonl append, usage aggregation)
-  dream_sim.py                 SIM proposal ledger & asymmetric-rollback negative-knowledge engine (`open-count` / `list` / `decide` / `negative-context`, immutable negative lessons fed back to prompts & compiler)
+  dream_sim.py                 SIM proposal ledger & asymmetric-rollback negative-knowledge engine (`open-count` / `list` / `decide` / `audit` 7-day recurrence audit / `negative-context`)
   redact_existing.py           One-shot re-redaction script (re-scans existing transcripts with the expanded REDACT_PATTERNS, --dry-run preview)
   validate.py                  Hard validation gate: provenance / verbatim quote grep / secrets / broken links / layout / transient noise / anti-zombie / synthesis drift (`--strict-drift`) / unlinked mentions (`--mentions`) / `verified_at` & `stale_after` fail-closed / `--json`
   test_dream_brain.py          Unit tests for brain graph, SQLite FTS5 v3, identifier tokenizer, snippet fencing, spreading activation, SAG 2.0, Hebbian & `eval` benchmark
