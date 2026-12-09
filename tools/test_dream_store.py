@@ -354,6 +354,35 @@ class DreamStoreTestCase(unittest.TestCase):
             runs = dream_store.read_runs(self.kb, limit=5, readonly=ro)
             self.assertEqual([r["run_id"] for r in runs], ["r-keep"], f"ro={ro}")
 
+    def test_p1_recall_telemetry_events_and_read_attribution(self) -> None:
+        # Empty DB summary stays strictly read-only
+        s0 = dream_store.summarize_recall_telemetry(self.kb, days=7, readonly=True)
+        self.assertEqual(s0["total_recalls"], 0)
+        self.assertFalse(dream_store.db_path(self.kb).exists())
+
+        dream_store.record_recall_event(
+            self.kb, source="mcp", query_preview="hit query", cwd_branch="proj-a",
+            hybrid_mode="hybrid", recalled_slugs=["note-a", "note-b"], top1_score=0.82, elapsed_ms=12.4,
+        )
+        dream_store.record_recall_event(
+            self.kb, source="mcp", query_preview="miss query", cwd_branch="",
+            hybrid_mode="bm25", recalled_slugs=[], top1_score=0.0, elapsed_ms=4.6,
+        )
+        self.assertTrue(dream_store.mark_recall_read(self.kb, "note-b"))
+        self.assertFalse(dream_store.mark_recall_read(self.kb, "note-not-recalled"))
+
+        s1 = dream_store.summarize_recall_telemetry(self.kb, days=7, readonly=True)
+        self.assertEqual(s1["total_recalls"], 2)
+        self.assertEqual(s1["hit_recalls"], 1)
+        self.assertEqual(s1["zero_hit_count"], 1)
+        self.assertEqual(s1["zero_hit_rate"], 0.5)
+        self.assertEqual(s1["read_count"], 1)
+        self.assertEqual(s1["conversion_rate"], 1.0)
+        self.assertEqual(s1["zero_hit_queries"], [{"query": "miss query", "count": 1}])
+        st = dream_store.store_stats(self.kb, readonly=True)
+        self.assertEqual(st["schema_version"], "1")
+        self.assertEqual(st["counts"]["recall_events"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

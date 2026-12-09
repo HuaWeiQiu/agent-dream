@@ -605,6 +605,61 @@ class ShellScriptsSecurityAndEdgeCaseTestCase(unittest.TestCase):
             )
             self.assertEqual(dd.notes_of(kb, "demo"), [{"slug": "real-note", "one_liner": "真实摘要"}])
 
+    def test_p2_dashboard_collect_telemetry_sim_audit_and_hygiene(self) -> None:
+        from array import array
+        import sqlite3
+        import time
+        import dream_brain
+        import dream_store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = Path(tmp) / "kb"
+            (kb / "projects" / "demo").mkdir(parents=True)
+            (kb / "meta").mkdir(parents=True)
+            (kb / "projects" / "demo" / "old-orphan.md").write_text(
+                "---\nname: old-orphan\ndescription: Old orphan\nmetadata:\n  type: note\n  valid_from: 2026-01-01\n  confidence: low\n---\nOld.\n",
+                encoding="utf-8",
+            )
+            (kb / "projects" / "demo" / "sim-a.md").write_text(
+                "---\nname: sim-a\ndescription: A\nmetadata:\n  type: decision\n  valid_from: 2026-12-08\n  confidence: high\n---\nA.\n",
+                encoding="utf-8",
+            )
+            (kb / "projects" / "demo" / "sim-b.md").write_text(
+                "---\nname: sim-b\ndescription: B\nmetadata:\n  type: decision\n  valid_from: 2026-12-08\n  confidence: high\n---\nB.\n",
+                encoding="utf-8",
+            )
+            old_ts = time.time() - (45 * 86400)
+            os.utime(kb / "projects" / "demo" / "old-orphan.md", (old_ts, old_ts))
+            (kb / "meta" / "sim-proposals.md").write_text(
+                "---\nname: sim-proposals\ndescription: s\n---\n\n"
+                "### SIM-2026-12-01-01: Dash Audit\n- **status**: `accepted` (2026-12-01)\n- **problem_pattern**: test\n- **actual_outcome**: (待回填)\n",
+                encoding="utf-8",
+            )
+            dream_brain.build_brain_graph(kb)
+            # Inject mock normalized vectors into brain.db
+            vec_bytes = array("f", [1.0, 0.0, 0.0]).tobytes()
+            conn = sqlite3.connect(str(kb / ".dream" / "brain.db"))
+            try:
+                rows = dict(conn.execute("SELECT slug, id FROM nodes").fetchall())
+                for slug in ("sim-a", "sim-b"):
+                    conn.execute(
+                        "INSERT OR REPLACE INTO node_vectors(node_id, model, embed_hash, dim, vec) VALUES (?, 'm', 'h', 3, ?)",
+                        (rows[slug], sqlite3.Binary(vec_bytes)),
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+            dream_store.record_recall_event(kb, source="mcp", query_preview="q1", recalled_slugs=["sim-a"], top1_score=0.9, elapsed_ms=10.0)
+
+            snap = dd.collect(kb)
+            self.assertEqual(snap["recall_telemetry"]["total_recalls"], 1)
+            self.assertEqual(snap["sim"]["audit"]["open_count"], 1)
+            hyg = snap["kb"]["hygiene"]
+            self.assertEqual(hyg["cold_orphans_count"], 1)
+            self.assertEqual(hyg["cold_orphans"][0]["slug"], "old-orphan")
+            self.assertEqual(hyg["similar_pairs_count"], 1)
+            self.assertEqual({hyg["similar_pairs"][0]["slug_a"], hyg["similar_pairs"][0]["slug_b"]}, {"sim-a", "sim-b"})
+
 
 if __name__ == "__main__":
     unittest.main()

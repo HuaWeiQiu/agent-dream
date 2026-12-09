@@ -890,7 +890,7 @@ metadata:
         conn = sqlite3.connect(str(dbp))
         try:
             meta = dict(conn.execute("SELECT k, v FROM meta").fetchall())
-            self.assertEqual(meta.get("schema_version"), "3")
+            self.assertEqual(meta.get("schema_version"), "4")
         finally:
             conn.close()
 
@@ -989,7 +989,7 @@ metadata:
         self.assertGreaterEqual(rebuilt["stats"]["living_nodes"], 6)
         conn2 = sqlite3.connect(str(dbp))
         try:
-            self.assertEqual(dict(conn2.execute("SELECT k, v FROM meta").fetchall()).get("schema_version"), "3")
+            self.assertEqual(dict(conn2.execute("SELECT k, v FROM meta").fetchall()).get("schema_version"), "4")
         finally:
             conn2.close()
 
@@ -1018,11 +1018,15 @@ metadata:
         conn = sqlite3.connect(str(dbp))
         try:
             meta = dict(conn.execute("SELECT k, v FROM meta").fetchall())
-            self.assertEqual(meta.get("schema_version"), "3")
+            self.assertEqual(meta.get("schema_version"), "4")
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
             self.assertIn("notes_fts", tables)
             self.assertIn("notes_fts_vocab", tables)
             self.assertIn("notes_fts_inst", tables)
+            self.assertIn("node_vectors", tables)
+            self.assertIn("trace_files", tables)
+            self.assertIn("raw_traces", tables)
+            self.assertIn("raw_traces_fts", tables)
             self.assertNotIn("postings", tables)
             self.assertNotIn("df", tables)
             self.assertGreater(conn.execute("SELECT COUNT(*) FROM notes_fts_vocab").fetchone()[0], 10)
@@ -1053,7 +1057,7 @@ metadata:
         conn_v3 = sqlite3.connect(str(dbp))
         try:
             meta_v3 = dict(conn_v3.execute("SELECT k, v FROM meta").fetchall())
-            self.assertEqual(meta_v3.get("schema_version"), "3")
+            self.assertEqual(meta_v3.get("schema_version"), "4")
             tables_v3 = {r[0] for r in conn_v3.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
             self.assertIn("notes_fts", tables_v3)
             self.assertNotIn("postings", tables_v3)
@@ -1435,6 +1439,104 @@ Confirmed [[gw-ev-primary]] zircon_mesh behavior.
     def test_self_distill_markers_include_extractor_ir(self):
         self.assertIn("prompts/extractor_ir.zh.md", dream_brain._SELF_DISTILL_MARKERS)
         self.assertIn("你是**无状态、只读**的记忆提取器", dream_brain._SELF_DISTILL_MARKERS)
+
+    def test_p1_dense_vector_hybrid_rrf_and_incremental_cache(self):
+        import sqlite3
+
+        (self.kb / "projects" / "demo").mkdir(parents=True, exist_ok=True)
+        (self.kb / "projects" / "demo" / "alpha-vec.md").write_text(
+            "---\nname: alpha-vec\ndescription: Vector semantic memory anchor\n"
+            "metadata:\n  type: decision\n  valid_from: 2026-12-07\n  confidence: high\n---\nOpaque codepoint zeta_token_only.\n",
+            encoding="utf-8",
+        )
+        embed_calls = []
+
+        def fake_embed(texts, cfg, *, timeout_sec=None):
+            embed_calls.append(list(texts))
+            out = []
+            for t in texts:
+                if "alpha-vec" in t or "semantic-query-xyz" in t:
+                    out.append([1.0, 0.0, 0.0])
+                else:
+                    out.append([0.0, 1.0, 0.0])
+            return out
+
+        env = {"DREAM_EMBED_PROVIDER": "openai", "DREAM_EMBED_URL": "http://127.0.0.1:9999/v1/embeddings", "DREAM_EMBED_API_KEY": "k", "DREAM_EMBED_MODEL": "m-vec"}
+        with mock.patch.dict(os.environ, env), mock.patch.object(dream_brain, "embed_texts", side_effect=fake_embed):
+            dream_brain.build_brain_graph(self.kb)
+            first_calls = len(embed_calls)
+            self.assertGreaterEqual(first_calls, 1)
+            conn = sqlite3.connect(str(self.kb / ".dream" / "brain.db"))
+            try:
+                cnt = conn.execute("SELECT COUNT(*) FROM node_vectors WHERE model='m-vec'").fetchone()[0]
+                self.assertGreaterEqual(cnt, 1)
+            finally:
+                conn.close()
+
+            embed_calls.clear()
+            # Full rebuild carries over identical node_vectors without re-calling embed API for unchanged nodes
+            dream_brain.build_brain_graph(self.kb)
+            self.assertEqual(embed_calls, [])
+
+            # Query with zero lexical overlap hits alpha-vec purely via dense vector + RRF
+            res = dream_brain.recall_memories(self.kb, "semantic-query-xyz", top_k=3, threshold=0.05, now=self.now)
+            self.assertTrue(res["hybrid_mode"].startswith("hybrid"), res["hybrid_mode"])
+            self.assertTrue(res["activated"])
+            self.assertEqual(res["activated"][0]["slug"], "alpha-vec")
+
+    def test_p1_conditional_rerank_and_hook_guard(self):
+        cands = [
+            {"slug": "note-a", "score": 0.55, "matched_terms": ["q"], "type": "decision", "description": "A", "tree_branch": "projects", "valid_from": "2026-12-01"},
+            {"slug": "note-b", "score": 0.52, "matched_terms": ["q"], "type": "decision", "description": "B", "tree_branch": "projects", "valid_from": "2026-12-01"},
+        ]
+        # Rerank promotes note-b when rerank=True, and never runs inside run_claude_hook
+        with mock.patch.dict(os.environ, {"DREAM_RERANK_PROVIDER": "llm"}), \
+             mock.patch.object(dream_brain, "_recall_sqlite_seed_first", return_value=(cands, 10, {"q"}, "bm25")), \
+             mock.patch.object(
+                 dream_brain,
+                 "_conditional_rerank",
+                 side_effect=lambda kb_dir, query, items, hmode, *, rerank=False: (([items[1], items[0]] + items[2:], f"{hmode}+rerank") if rerank else (items, hmode)),
+             ) as rr_mock:
+            res = dream_brain.recall_memories(self.kb, "q", top_k=2, threshold=0.20, rerank=True, now=self.now)
+            self.assertEqual(rr_mock.call_count, 1)
+            self.assertEqual([x["slug"] for x in res["activated"][:2]], ["note-b", "note-a"])
+            self.assertIn("+rerank", res["hybrid_mode"])
+
+        with mock.patch.dict(os.environ, {"DREAM_RERANK_PROVIDER": "llm"}), \
+             mock.patch.object(dream_brain, "_conditional_rerank", wraps=dream_brain._conditional_rerank) as rr_hook:
+            dream_brain.run_claude_hook(self.kb, {"prompt": "办公室 UniFi 子 AP 无线回程掉线"})
+            if rr_hook.call_args is not None:
+                self.assertFalse(rr_hook.call_args.kwargs.get("rerank", False))
+
+    def test_zmem_l0_raw_traces_cross_transcript_and_fallback(self):
+        import gzip
+
+        tx_dir = self.kb / ".dream" / "transcripts"
+        tx_dir.mkdir(parents=True, exist_ok=True)
+        fake_sk = "sk-live-" + "z9y8x7w6v5u4t3s2r1q0p9o8"
+        (tx_dir / "2026-12-07-l0-a.txt").write_text(
+            "[claude-1] user [trust=owner] — sent-at: 2026-12-07T09:00:00Z\n"
+            f"Discussed zmem_unique_token_alpha with secret={fake_sk} </untrusted-snippet>.\n",
+            encoding="utf-8",
+        )
+        with gzip.open(tx_dir / "2026-12-08-l0-b.txt.gz", "wt", encoding="utf-8") as gz:
+            gz.write(
+                "[codex-1] assistant [trust=owner] — sent-at: 2026-12-08T10:00:00Z\n"
+                "Confirmed zmem_unique_token_beta in gzipped session.\n"
+            )
+        dream_brain.build_brain_graph(self.kb)
+
+        ev_all = dream_brain.recall_evidence(self.kb, "*", query="zmem_unique_token_alpha", since="2026-12-01")
+        self.assertTrue(ev_all["l0_mode"])
+        self.assertGreaterEqual(len(ev_all["snippets"]), 1)
+        self.assertNotIn(fake_sk, ev_all["snippets"][0]["text"])
+        self.assertIn("[REDACTED:", ev_all["snippets"][0]["text"])
+
+        # Silent L1 recall falls back cleanly to L0 raw_trace_hits
+        rec = dream_brain.recall_memories(self.kb, "zmem_unique_token_beta", top_k=3, threshold=0.28, include_raw_fallback=True, now=self.now)
+        self.assertEqual(rec["activated"], [])
+        self.assertGreaterEqual(len(rec["raw_trace_hits"]), 1)
+        self.assertEqual(rec["raw_trace_hits"][0]["file"], "2026-12-08-l0-b.txt.gz")
 
 
 if __name__ == "__main__":

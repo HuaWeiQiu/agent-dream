@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import datetime
 import json
 from pathlib import Path
@@ -212,6 +213,107 @@ def _check_credentials(patch: Dict[str, Any], rendered_text: Optional[str], rel:
             if msg not in reasons:
                 reasons.append(msg)
     return reasons
+
+
+_HEADER_LINE_RE = re.compile(r"^(?:\[src-\d+\]|={3,}|-{3,}|#\s)")
+
+
+def _char_trigrams(text: str) -> Counter:
+    if not text:
+        return Counter()
+    if len(text) < 3:
+        return Counter({text: 1})
+    return Counter(text[i : i + 3] for i in range(len(text) - 2))
+
+
+def _dice_trigram(a_grams: Counter, a_total: int, b_grams: Counter, b_total: int) -> float:
+    denom = a_total + b_total
+    if denom <= 0 or not a_grams or not b_grams:
+        return 0.0
+    if len(a_grams) > len(b_grams):
+        a_grams, b_grams = b_grams, a_grams
+    overlap = sum(min(cnt, b_grams[g]) for g, cnt in a_grams.items() if g in b_grams)
+    return (2.0 * overlap) / float(denom)
+
+
+def _try_repair_source_quote(
+    patch: Dict[str, Any],
+    transcript_dir: Path,
+    t_index: Any,
+    transcript_cache: Dict[str, str],
+) -> Optional[Tuple[str, float]]:
+    """Attempt deterministic 3-gram Dice fuzzy repair for slightly drifted source_quote."""
+    val_mod = _validate_mod()
+    quote = str(patch.get("source_quote") or "").strip()
+    src_doc = str(patch.get("source_document") or "").strip()
+    conf = str(patch.get("confidence") or "low").strip().lower() or "low"
+    vf = str(patch.get("valid_from") or "").strip()
+    if (
+        not quote
+        or dream_yaml.is_empty_value(quote)
+        or val_mod.normalize_quote(quote) == val_mod._NORM_NO_QUOTE_MARKER
+        or any(m in quote for m in val_mod.REDACTION_MARKERS)
+    ):
+        return None
+    q_norm = val_mod.normalize_for_quote_match(quote)
+    if len(q_norm) < 6:
+        return None
+    matched_docs, bad_docs = dream_yaml.resolve_source_documents(src_doc, t_index.names)
+    if bad_docs or not matched_docs:
+        return None
+
+    q_grams = _char_trigrams(q_norm)
+    q_total = sum(q_grams.values())
+    candidates: List[Tuple[float, str, int, int, str]] = []
+    for doc in matched_docs:
+        raw = val_mod._read_transcript_text(transcript_dir / doc)
+        if not raw:
+            continue
+        lines = [
+            ln.strip() for ln in raw.splitlines()
+            if ln.strip() and not _HEADER_LINE_RE.match(ln.strip())
+        ]
+        n_lines = len(lines)
+        for s_idx in range(n_lines):
+            for w_len in (1, 2, 3):
+                e_idx = s_idx + w_len - 1
+                if e_idx >= n_lines:
+                    break
+                win = " ".join(lines[s_idx : e_idx + 1])
+                if w_len > 1 and len(win) > 240:
+                    continue
+                if w_len == 1 and len(win) > 360:
+                    continue
+                w_norm = val_mod.normalize_for_quote_match(win)
+                if len(w_norm) < 8:
+                    continue
+                w_grams = _char_trigrams(w_norm)
+                score = _dice_trigram(q_grams, q_total, w_grams, sum(w_grams.values()))
+                if score >= 0.40:
+                    candidates.append((score, doc, s_idx, e_idx, win))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    best_score, best_doc, best_s, best_e, best_win = candidates[0]
+    if best_score < 0.72:
+        return None
+    second_score = 0.0
+    for sc, doc, s_i, e_i, _ in candidates[1:]:
+        if doc == best_doc and not (e_i < best_s or s_i > best_e):
+            continue
+        second_score = sc
+        break
+    if (best_score - second_score) < 0.10:
+        return None
+
+    probe = val_mod.Note(
+        transcript_dir, "probe.md", "", None, "", {},
+        {"source-document": src_doc, "source-quote": best_win, "confidence": conf, "valid-from": vf},
+    )
+    if val_mod.check_quote_in_transcripts(probe, transcript_dir, t_index.names, transcript_cache, transcript_index=t_index):
+        return None
+    return best_win, round(best_score, 4)
 
 
 def _check_provenance(patch: Dict[str, Any], transcript_dir: Path, t_index: Any, transcript_cache: Dict[str, str]) -> List[str]:
@@ -785,6 +887,7 @@ def compile_patch_batch(
                     planned_slugs.update(_slug_keys_for_target(p_rel, p_path, patch))
 
         ready: List[Dict[str, Any]] = []
+        repaired_quotes = 0
         for idx, patch in enumerate(valid_batch["patches"]):
             if not isinstance(patch, dict):
                 quarantined_records.append({"index": idx, "target": "", "op": "", "reasons": ["patch item must be a JSON object"], "patch": patch})
@@ -798,6 +901,12 @@ def compile_patch_batch(
                 quarantined_records.append({"index": idx, "target": str(raw_target or ""), "op": op, "reasons": [target_err or "invalid target"], "patch": patch})
                 continue
             reasons = _check_provenance(patch, transcript_dir, t_index, transcript_cache)
+            if len(reasons) == 1 and "source_quote 未在源 transcript" in reasons[0]:
+                repaired = _try_repair_source_quote(patch, transcript_dir, t_index, transcript_cache)
+                if repaired is not None:
+                    patch = {**patch, "source_quote": repaired[0]}
+                    reasons = []
+                    repaired_quotes += 1
             existing_text: Optional[str] = staged.get(rel)
             if existing_text is None and target_path.is_file():
                 try:
@@ -919,6 +1028,7 @@ def compile_patch_batch(
     res: Dict[str, Any] = {
         "applied": len(applied_files),
         "quarantined": len(safe_records),
+        "repaired_quotes": repaired_quotes,
         "index_updated": index_updated,
         "quarantine_file": quarantine_file,
         "applied_files": applied_files,
@@ -1045,6 +1155,7 @@ def replay_quarantine(
         "selected": len(selected),
         "applied": rep["applied"],
         "still_quarantined": rep["quarantined"],
+        "repaired_quotes": rep.get("repaired_quotes", 0),
         "remaining_in_run": remaining_count,
         "applied_files": rep["applied_files"],
         "index_updated": rep["index_updated"],
@@ -1112,6 +1223,9 @@ def format_compile_report(report: Dict[str, Any], *, color: bool = False, show_d
         _ansi(f"QUARANTINED={quarantined}", "1;33" if quarantined else "32", color),
         f"INDEX_UPDATED={idx_upd}",
     ]
+    repaired_q = int(report.get("repaired_quotes", 0))
+    if repaired_q > 0:
+        header_parts.append(_ansi(f"REPAIRED_QUOTES={repaired_q}", "36", color))
     if report.get("dry_run"):
         header_parts.insert(0, _ansi("[DRY-RUN]", "1;36", color))
     lines = ["=== Compiler Report: " + " | ".join(header_parts) + " ==="]

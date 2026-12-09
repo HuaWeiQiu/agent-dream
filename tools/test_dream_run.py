@@ -238,7 +238,7 @@ class DreamRunHelpersTestCase(unittest.TestCase):
             self.assertEqual(rc, 124)
             self.assertIn("timed out", err_s)
 
-    def test_h4_same_project_hint_analyzers_are_serialized(self) -> None:
+    def test_h4_readonly_slice_analyzers_run_concurrently(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             kb = root / "kb"
@@ -250,8 +250,9 @@ class DreamRunHelpersTestCase(unittest.TestCase):
 
             events: list[tuple[str, str]] = []
             active_alpha = {"n": 0, "max": 0}
-            import threading, time
+            import threading
 
+            both_alpha = threading.Barrier(2, timeout=2.0)
             lock = threading.Lock()
             cfg = self._make_cfg(kb, {"ANALYZER_CONCURRENCY": "3"})
             orch = dream_run.DreamOrchestrator(cfg=cfg)
@@ -263,8 +264,7 @@ class DreamRunHelpersTestCase(unittest.TestCase):
                         active_alpha["n"] += 1
                         active_alpha["max"] = max(active_alpha["max"], active_alpha["n"])
                         events.append(("start", "alpha"))
-                time.sleep(0.08)
-                if is_alpha:
+                    both_alpha.wait()
                     with lock:
                         active_alpha["n"] -= 1
                         events.append(("end", "alpha"))
@@ -273,9 +273,9 @@ class DreamRunHelpersTestCase(unittest.TestCase):
             orch.run_llm_prompt = fake_run_llm  # type: ignore[assignment]
             with contextlib.redirect_stdout(io.StringIO()):
                 ok, fail = orch._stage_analyze(["a1.txt", "a2.txt", "b1.txt"])
-            self.assertEqual(ok, ["a1.txt", "a2.txt", "b1.txt"])
+            self.assertEqual(sorted(ok), ["a1.txt", "a2.txt", "b1.txt"])
             self.assertEqual(fail, [])
-            self.assertEqual(active_alpha["max"], 1, f"same PROJECT_HINT overlapped: {events}")
+            self.assertEqual(active_alpha["max"], 2, f"read-only slices should run concurrently: {events}")
 
     def test_h9_sanitize_pending_rejects_traversal_and_prunes_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -685,6 +685,25 @@ class DreamRunHelpersTestCase(unittest.TestCase):
             fake_proc = type("P", (), {"poll": lambda self: 0, "pid": -1})()
             orch._active_procs.add(fake_proc)  # type: ignore[arg-type]
             self.assertEqual(len(list(orch._active_procs)), 1)
+
+    def test_p0_low_signal_filter_and_pre_recall_injection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = Path(tmp)
+            tx = kb / ".dream" / "transcripts"
+            tx.mkdir(parents=True)
+            trivial = tx / "trivial.txt"
+            trivial.write_text("[src-1] user\nhi\n[src-2] assistant\nhello there\n", encoding="utf-8")
+            keep_t, reason_t = dream_run._assess_transcript_signal(trivial)
+            self.assertFalse(keep_t, reason_t)
+
+            real = tx / "real.txt"
+            real.write_text("[src-1] user\nHit Traceback on HTTP 524, decision: use SSE streaming.\n[src-2] assistant\nok\n", encoding="utf-8")
+            keep_r, reason_r = dream_run._assess_transcript_signal(real)
+            self.assertTrue(keep_r, reason_r)
+
+            # Pre-recall safely returns empty string when brain.db has no hits yet
+            ctx = dream_run._build_pre_recalled_context(kb, real)
+            self.assertEqual(ctx, "")
 
 
 if __name__ == "__main__":

@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
+import random
 import re
 import sys
 import time
@@ -28,6 +30,8 @@ MAX_GREP_SINGLE_FILE_BYTES, MAX_GREP_SCAN_FILE_BYTES = 10 * 1024 * 1024, 2 * 102
 MAX_FILE_READ_BYTES = 10 * 1024 * 1024
 MAX_TOOL_CALLS_PER_TURN, MAX_CONTEXT_CHARS = 16, 600000
 FOLD_READ_AFTER_TURNS, FOLD_READ_MIN_CHARS = 2, 800
+DEFAULT_USER_AGENT = "agent-dream/1.0"
+RETRYABLE_HTTP_CODES = frozenset({429, 500, 502, 503, 504, 524})
 
 _BRACE_QUANT_RE = re.compile(r"\{(\d+)(?:,(\d*))?\}")
 _GLOB_TOK_RE = re.compile(r"\*\*|\*|\?|\[[!^]?\]?[^\]]*\]|.")
@@ -320,22 +324,76 @@ def _extract_text(content: Any) -> str:
     return ""
 
 
-def _post_and_parse(
-    url: str, key: str, payload: Dict[str, Any], timeout: float
-) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], Optional[str]]:
-    pu = urllib.parse.urlparse(url)
-    if pu.scheme not in ("http", "https") or not pu.netloc:
-        return None, None, f"http error: unsupported URL scheme (require http:// or https://): {url}"
-    req = urllib.request.Request(url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), method="POST")
-    req.add_header("Content-Type", "application/json")
-    if key: req.add_header("Authorization", "Bearer " + key)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-    except urllib.error.HTTPError as exc:
-        return None, None, f"HTTP {exc.code}: {exc.read(300)!r}"
-    except Exception as exc:  # noqa: BLE001
-        return None, None, f"http error: {exc}"
+def _parse_sse_lines(raw_lines: Iterable[bytes]) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], Optional[str]]:
+    content_parts: List[str] = []
+    tool_calls_by_idx: Dict[int, Dict[str, Any]] = {}
+    last_usage: Optional[Dict[str, Any]] = None
+    saw_chunk = False
+    for raw in raw_lines:
+        line = raw.decode("utf-8", errors="replace").strip()
+        if not line or line.startswith(":") or not line.startswith("data:"):
+            continue
+        body = line[5:].strip()
+        if body == "[DONE]":
+            break
+        try:
+            chunk = json.loads(body)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(chunk, dict):
+            continue
+        saw_chunk = True
+        if isinstance(chunk.get("usage"), dict):
+            last_usage = chunk["usage"]
+        choices = chunk.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            continue
+        c0 = choices[0]
+        delta = c0.get("delta") if isinstance(c0.get("delta"), dict) else c0.get("message")
+        if not isinstance(delta, dict):
+            continue
+        txt = _extract_text(delta.get("content"))
+        if txt:
+            content_parts.append(txt)
+        raw_tcs = delta.get("tool_calls")
+        if isinstance(raw_tcs, list):
+            for pos, tc in enumerate(raw_tcs):
+                if not isinstance(tc, dict):
+                    continue
+                idx = int(tc.get("index", pos)) if isinstance(tc.get("index"), int) else pos
+                entry = tool_calls_by_idx.setdefault(
+                    idx, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
+                )
+                if tc.get("id"):
+                    entry["id"] = str(tc["id"])
+                if tc.get("type"):
+                    entry["type"] = str(tc["type"])
+                fn = tc.get("function")
+                if isinstance(fn, dict):
+                    if fn.get("name"):
+                        entry["function"]["name"] += str(fn["name"])
+                    if fn.get("arguments"):
+                        entry["function"]["arguments"] += str(fn["arguments"])
+    if not saw_chunk:
+        return None, None, "http runner: empty SSE stream response"
+    msg: Dict[str, Any] = {"role": "assistant", "content": "".join(content_parts)}
+    if tool_calls_by_idx:
+        msg["tool_calls"] = [tool_calls_by_idx[k] for k in sorted(tool_calls_by_idx)]
+    data_out: Dict[str, Any] = {"choices": [{"message": msg}]}
+    if isinstance(last_usage, dict):
+        data_out["usage"] = last_usage
+    return data_out, msg, None
+
+
+def _parse_http_response(resp: Any) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], Optional[str]]:
+    ct = str(getattr(resp, "headers", {}).get("Content-Type") or "").lower()
+    if "text/event-stream" in ct:
+        return _parse_sse_lines(resp)
+    raw_bytes = resp.read()
+    text = raw_bytes.decode("utf-8", errors="replace")
+    if text.lstrip().startswith("data:"):
+        return _parse_sse_lines(raw_bytes.splitlines())
+    data = json.loads(text)
     if not isinstance(data, dict):
         return None, None, f"http error: expected JSON object response, got {type(data).__name__}"
     choices = data.get("choices")
@@ -343,6 +401,54 @@ def _post_and_parse(
         return data, None, "http runner: missing or malformed choices in response"
     msg = choices[0].get("message")
     return (data, msg, None) if isinstance(msg, dict) else (data, None, "http runner: missing or malformed message in response")
+
+
+def _post_and_parse(
+    url: str, key: str, payload: Dict[str, Any], timeout: float,
+    *, deadline: Optional[float] = None, max_retries: Optional[int] = None,
+    retry_sleep: Callable[[float], Any] = time.sleep,
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], Optional[str]]:
+    pu = urllib.parse.urlparse(url)
+    if pu.scheme not in ("http", "https") or not pu.netloc:
+        return None, None, f"http error: unsupported URL scheme (require http:// or https://): {url}"
+    retries = max(0, 3 if max_retries is None else int(max_retries))
+    body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    last_err = "http error: unknown failure"
+    for attempt in range(retries + 1):
+        rem = (deadline - time.monotonic()) if deadline is not None else timeout
+        req_timeout = min(timeout, rem)
+        if req_timeout <= 0.5:
+            return None, None, last_err if attempt > 0 else f"http agent exceeded total timeout ({timeout}s)"
+        req = urllib.request.Request(url, data=body_bytes, method="POST")
+        req.add_header("Content-Type", "application/json")
+        req.add_header("User-Agent", DEFAULT_USER_AGENT)
+        if payload.get("stream"):
+            req.add_header("Accept", "text/event-stream, application/json")
+        if key:
+            req.add_header("Authorization", "Bearer " + key)
+        retryable = False
+        try:
+            with urllib.request.urlopen(req, timeout=req_timeout) as resp:
+                return _parse_http_response(resp)
+        except urllib.error.HTTPError as exc:
+            try:
+                last_err = f"HTTP {exc.code}: {exc.read(300)!r}"
+                retryable = exc.code in RETRYABLE_HTTP_CODES
+            finally:
+                exc.close()
+        except (TimeoutError, http.client.IncompleteRead, http.client.HTTPException, urllib.error.URLError, OSError) as exc:
+            last_err = f"http error: {exc}"
+            retryable = True
+        except Exception as exc:  # noqa: BLE001
+            return None, None, f"http error: {exc}"
+        if not retryable or attempt >= retries:
+            return None, None, last_err
+        rem_after = (deadline - time.monotonic()) if deadline is not None else timeout
+        if rem_after <= 2.5:
+            return None, None, last_err
+        delay = min(rem_after * 0.4, (2.0 * (2.5 ** attempt)) * (0.85 + 0.3 * random.random()))
+        retry_sleep(delay)
+    return None, None, last_err
 
 
 def _accumulate_usage(acc: Dict[str, Any], data: Dict[str, Any]) -> None:
@@ -374,6 +480,7 @@ def _fold_old_reads(
         if (
             meta and m.get("role") == "tool" and meta[1] == "read_file" and isinstance(content, str)
             and (turn - meta[0]) >= FOLD_READ_AFTER_TURNS and len(content) > FOLD_READ_MIN_CHARS and content.startswith("[file: ")
+            and not content.startswith("[file: .dream/transcripts/")
         ):
             out.append({**m, "content": f"[folded earlier read_file {content.splitlines()[0]} ({len(content)} chars); call read_file again if exact lines are needed]"})
             folded += 1
@@ -384,7 +491,9 @@ def _fold_old_reads(
 
 def run_agent_loop(
     *, url: str, key: str, model: str, prompt: str, kb_dir: Path, timeout: float,
-    max_turns: int, fold_reads: bool = True, read_only: bool = True, usage_out: Optional[Dict[str, Any]] = None,
+    max_turns: int, fold_reads: bool = True, read_only: bool = True,
+    stream: bool = True, max_retries: Optional[int] = None,
+    usage_out: Optional[Dict[str, Any]] = None,
 ) -> Tuple[int, str, str]:
     _ = read_only
     kb_root = kb_dir.expanduser().resolve()
@@ -407,9 +516,15 @@ def run_agent_loop(
             return _finish(1, "", f"http agent exceeded total timeout ({timeout}s) at turn {turn}")
         req_msgs, folded_now = _fold_old_reads(messages, tool_meta, turn, fold_reads)
         usage["folded_reads"] = max(usage["folded_reads"], folded_now)
+        if max_turns >= 6 and turn >= max_turns - 2:
+            req_msgs = [*req_msgs, {"role": "user", "content": f"[Turn {turn}/{max_turns}] Stop reading more files and output the final JSON response now."}]
         if sum((len(m["content"]) if isinstance(m.get("content"), str) else 0) + (len(json.dumps(m["tool_calls"], ensure_ascii=False)) if isinstance(m.get("tool_calls"), list) else 0) for m in req_msgs) > MAX_CONTEXT_CHARS:
             return _finish(1, "", f"http agent exceeded context size cap ({MAX_CONTEXT_CHARS} chars) at turn {turn}")
-        data, msg, err = _post_and_parse(url, key, {"model": model, "messages": req_msgs, "tools": TOOL_SCHEMAS, "tool_choice": "auto", "stream": False}, timeout=min(per_req_cap, rem))
+        data, msg, err = _post_and_parse(
+            url, key,
+            {"model": model, "messages": req_msgs, "tools": TOOL_SCHEMAS, "tool_choice": "auto", "stream": bool(stream)},
+            timeout=min(per_req_cap, rem), deadline=deadline, max_retries=max_retries,
+        )
         if data is not None:
             _accumulate_usage(usage, data)
         if err or msg is None:
@@ -448,8 +563,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         ("--url", {"required": True}), ("--key", {"default": ""}), ("--model", {"required": True}),
         ("--timeout", {"type": float, "default": 600.0}), ("--kb-dir", {"default": ""}),
         ("--max-turns", {"type": int, "default": 32}), ("--probe-tools", {"action": "store_true"}),
-        ("--no-fold-reads", {"action": "store_true"}), ("--read-only", {"action": "store_true"}),
-        ("--usage-file", {"default": ""}),
+        ("--no-fold-reads", {"action": "store_true"}), ("--no-stream", {"action": "store_true"}),
+        ("--read-only", {"action": "store_true"}), ("--usage-file", {"default": ""}),
     ):
         ap.add_argument(flag, **kw)
     a = ap.parse_args(argv)
@@ -466,7 +581,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         rc, out, err = run_agent_loop(
             url=a.url, key=api_key, model=a.model, prompt=prompt, kb_dir=Path(a.kb_dir),
             timeout=a.timeout, max_turns=max(1, a.max_turns), fold_reads=not a.no_fold_reads,
-            read_only=a.read_only, usage_out=usage_stats,
+            read_only=a.read_only, stream=not a.no_stream, usage_out=usage_stats,
         )
         if a.usage_file:
             try:
@@ -479,7 +594,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     payload: Dict[str, Any] = {"model": a.model, "messages": [{"role": "user", "content": prompt}], "stream": False}
     if a.probe_tools:
         payload.update({"tools": PROBE_TOOL_SCHEMAS, "tool_choice": "auto"})
-    _, msg, err = _post_and_parse(a.url, api_key, payload, timeout=a.timeout)
+    _, msg, err = _post_and_parse(a.url, api_key, payload, timeout=a.timeout, max_retries=1)
     if err or msg is None:
         print(err or "http error", file=sys.stderr)
         return 1

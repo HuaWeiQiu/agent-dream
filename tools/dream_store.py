@@ -43,10 +43,24 @@ _SCHEMA_DDL = (
     "CREATE TABLE IF NOT EXISTS session_reads (session_id TEXT, slug TEXT, seen_at TEXT, PRIMARY KEY(session_id, slug));",
     "CREATE TABLE IF NOT EXISTS salvage (id TEXT PRIMARY KEY, data_json TEXT);",
     "CREATE TABLE IF NOT EXISTS snapshots (run_id TEXT PRIMARY KEY, created_at TEXT, state TEXT, data_json TEXT);",
+    """CREATE TABLE IF NOT EXISTS recall_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts TEXT NOT NULL,
+        source TEXT NOT NULL,
+        query_preview TEXT NOT NULL,
+        cwd_branch TEXT NOT NULL,
+        hybrid_mode TEXT NOT NULL,
+        recalled_slugs_json TEXT NOT NULL,
+        read_slug TEXT NOT NULL DEFAULT '',
+        top1_score REAL NOT NULL DEFAULT 0.0,
+        elapsed_ms REAL NOT NULL DEFAULT 0.0
+    );""",
+    "CREATE INDEX IF NOT EXISTS idx_recall_events_ts ON recall_events(ts);",
 )
 _TABLES = (
     "meta", "kv", "sessions", "pending", "runs", "activity_nodes",
     "activity_coacts", "mined_transcripts", "session_reads", "salvage", "snapshots",
+    "recall_events",
 )
 _LEGACY_RELS: Dict[str, Tuple[str, ...]] = {
     "state": ("state.json",),
@@ -740,6 +754,185 @@ def migrate_all(kb_dir: Path) -> Dict[str, Any]:
     return info
 
 
+_RECALL_EVENTS_DDL = (
+    """CREATE TABLE IF NOT EXISTS recall_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts TEXT NOT NULL,
+        source TEXT NOT NULL,
+        query_preview TEXT NOT NULL,
+        cwd_branch TEXT NOT NULL,
+        hybrid_mode TEXT NOT NULL,
+        recalled_slugs_json TEXT NOT NULL,
+        read_slug TEXT NOT NULL DEFAULT '',
+        top1_score REAL NOT NULL DEFAULT 0.0,
+        elapsed_ms REAL NOT NULL DEFAULT 0.0
+    );""",
+    "CREATE INDEX IF NOT EXISTS idx_recall_events_ts ON recall_events(ts);",
+)
+
+
+def _ensure_recall_events_table(conn: sqlite3.Connection) -> None:
+    for stmt in _RECALL_EVENTS_DDL:
+        conn.execute(stmt)
+
+
+def record_recall_event(
+    kb_dir: Path,
+    *,
+    source: str,
+    query_preview: str,
+    cwd_branch: str = "",
+    hybrid_mode: str = "bm25",
+    recalled_slugs: Optional[Sequence[str]] = None,
+    top1_score: float = 0.0,
+    elapsed_ms: float = 0.0,
+) -> Optional[int]:
+    """Record an online brain recall invocation into runtime.db for hit/conversion telemetry."""
+    kb = Path(kb_dir)
+    slugs = [str(s).strip() for s in (recalled_slugs or []) if str(s).strip()]
+    conn = _connect_rw(kb)
+    try:
+        def _write() -> int:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                _ensure_recall_events_table(conn)
+                cur = conn.execute(
+                    "INSERT INTO recall_events(ts, source, query_preview, cwd_branch, hybrid_mode, recalled_slugs_json, read_slug, top1_score, elapsed_ms) VALUES (?, ?, ?, ?, ?, ?, '', ?, ?)",
+                    (
+                        now_iso(utc=True),
+                        str(source or "mcp")[:32],
+                        str(query_preview or "")[:200],
+                        str(cwd_branch or "")[:120],
+                        str(hybrid_mode or "bm25")[:32],
+                        _dumps_compact(slugs),
+                        float(top1_score or 0.0),
+                        float(elapsed_ms or 0.0),
+                    ),
+                )
+                rowid = int(cur.lastrowid or 0)
+                conn.execute("COMMIT")
+                return rowid
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+        return _retry_locked(_write)
+    finally:
+        conn.close()
+
+
+def mark_recall_read(kb_dir: Path, slug: str) -> bool:
+    """Attribute a brain_read(slug) call back to the most recent matching recall event."""
+    kb, s = Path(kb_dir), str(slug or "").strip()
+    if not s or not db_path(kb).is_file():
+        return False
+    conn = _connect_rw(kb)
+    try:
+        def _write() -> bool:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                _ensure_recall_events_table(conn)
+                rows = conn.execute(
+                    "SELECT id, recalled_slugs_json FROM recall_events WHERE read_slug = '' ORDER BY id DESC LIMIT 25"
+                ).fetchall()
+                target_id: Optional[int] = None
+                for rid, rjson in rows:
+                    try:
+                        slugs = json.loads(rjson)
+                    except (ValueError, TypeError):
+                        slugs = []
+                    if isinstance(slugs, list) and s in slugs:
+                        target_id = int(rid)
+                        break
+                if target_id is not None:
+                    conn.execute("UPDATE recall_events SET read_slug = ? WHERE id = ?", (s, target_id))
+                conn.execute("COMMIT")
+                return target_id is not None
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+        return bool(_retry_locked(_write))
+    finally:
+        conn.close()
+
+
+def summarize_recall_telemetry(
+    kb_dir: Path, *, days: int = 7, readonly: bool = True
+) -> Dict[str, Any]:
+    """Summarize recent recall telemetry (hit rate, read conversion, latency, top zero-hit queries)."""
+    from collections import Counter
+
+    win_days = max(1, int(days))
+    empty: Dict[str, Any] = {
+        "days": win_days,
+        "total_recalls": 0,
+        "hit_recalls": 0,
+        "zero_hit_count": 0,
+        "zero_hit_rate": 0.0,
+        "read_count": 0,
+        "conversion_rate": 0.0,
+        "avg_elapsed_ms": 0.0,
+        "by_mode": {},
+        "zero_hit_queries": [],
+    }
+    kb = Path(kb_dir)
+    if not db_path(kb).is_file():
+        return empty
+    conn = _connect_ro(kb) if readonly else _connect_rw(kb)
+    if conn is None:
+        return empty
+    try:
+        cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=win_days)
+        rows = conn.execute(
+            "SELECT ts, query_preview, hybrid_mode, recalled_slugs_json, read_slug, elapsed_ms "
+            "FROM recall_events ORDER BY id DESC LIMIT 5000"
+        ).fetchall()
+    except sqlite3.Error:
+        return empty
+    finally:
+        conn.close()
+
+    total = hits = zero_hits = reads = 0
+    sum_ms = 0.0
+    by_mode: Dict[str, int] = {}
+    q_counts: "Counter[str]" = Counter()
+    for ts, qprev, hmode, rjson, rslug, ems in rows:
+        dt = parse_iso_dt(str(ts or ""), utc=True)
+        if dt is not None and dt < cutoff:
+            continue
+        total += 1
+        sum_ms += float(ems or 0.0)
+        mode_k = str(hmode or "bm25")
+        by_mode[mode_k] = by_mode.get(mode_k, 0) + 1
+        try:
+            slugs = json.loads(rjson) if rjson else []
+        except (ValueError, TypeError):
+            slugs = []
+        if isinstance(slugs, list) and slugs:
+            hits += 1
+            if str(rslug or "").strip():
+                reads += 1
+        else:
+            zero_hits += 1
+            qtxt = str(qprev or "").strip()
+            if qtxt:
+                q_counts[qtxt] += 1
+
+    return {
+        "days": win_days,
+        "total_recalls": total,
+        "hit_recalls": hits,
+        "zero_hit_count": zero_hits,
+        "zero_hit_rate": round(zero_hits / total, 4) if total else 0.0,
+        "read_count": reads,
+        "conversion_rate": round(reads / hits, 4) if hits else 0.0,
+        "avg_elapsed_ms": round(sum_ms / total, 1) if total else 0.0,
+        "by_mode": by_mode,
+        "zero_hit_queries": [{"query": q, "count": c} for q, c in q_counts.most_common(5)],
+    }
+
+
 def store_stats(kb_dir: Path, *, readonly: bool = True) -> Dict[str, Any]:
     kb, p = Path(kb_dir), db_path(kb_dir)
     legacy_present = [sec for sec in _LEGACY_RELS if _legacy_path(kb, sec).is_file()]
@@ -760,8 +953,11 @@ def store_stats(kb_dir: Path, *, readonly: bool = True) -> Dict[str, Any]:
             if journal_mode is None and (jm := conn.execute("PRAGMA journal_mode").fetchone()):
                 journal_mode = str(jm[0])
             for tbl in _TABLES:
-                row = conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()
-                counts[tbl] = int(row[0]) if row else 0
+                try:
+                    row = conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()
+                    counts[tbl] = int(row[0]) if row else 0
+                except sqlite3.Error:
+                    counts[tbl] = 0
         except sqlite3.Error:
             pass
         finally:

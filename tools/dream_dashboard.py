@@ -4,15 +4,19 @@
 from __future__ import annotations
 
 import argparse
+from array import array
 import datetime as _dt
 import json
 import os
 from pathlib import Path
 import re
+import sqlite3
+import struct
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
+import urllib.parse
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -93,13 +97,21 @@ def _scan_kb_notes(root: Path) -> Tuple[int, List[Dict[str, Any]]]:
 
 def _sim_open(root: Path) -> Dict[str, Any]:
     if not (root / "meta" / "sim-proposals.md").is_file():
-        return {"exists": False, "open_count": 0, "titles": [], "all_proposals": [], "negative_entries": []}
+        return {
+            "exists": False, "open_count": 0, "titles": [],
+            "all_proposals": [], "negative_entries": [],
+            "audit": {"items": [], "summary": {}},
+        }
     try:
-        from dream_sim import open_sim_proposals, parse_negative_ledger, parse_sim_proposals
+        from dream_sim import audit_open_proposals, open_sim_proposals, parse_negative_ledger, parse_sim_proposals
 
         open_p = open_sim_proposals(root)
         all_p = parse_sim_proposals(root)
         neg_p = parse_negative_ledger(root)
+        try:
+            audit_res = audit_open_proposals(root)
+        except Exception:
+            audit_res = {"items": [], "summary": {}}
         return {
             "exists": True,
             "open_count": len(open_p),
@@ -125,9 +137,14 @@ def _sim_open(root: Path) -> Dict[str, Any]:
                 }
                 for n in neg_p[:20]
             ],
+            "audit": audit_res,
         }
     except Exception as e:
-        return {"exists": True, "open_count": None, "titles": [], "all_proposals": [], "negative_entries": [], "error": str(e)[:80]}
+        return {
+            "exists": True, "open_count": None, "titles": [],
+            "all_proposals": [], "negative_entries": [],
+            "audit": {"items": [], "summary": {}}, "error": str(e)[:80],
+        }
 
 
 def _run_history(kb: Path, limit: int = 10) -> List[Dict[str, Any]]:
@@ -212,6 +229,133 @@ def _graph_health(root: Path, *, use_cache: bool = False) -> Dict[str, Any]:
         res = empty
     _GRAPH_HEALTH_CACHE[key] = (now_m, res)
     return res
+
+
+def _unpack_norm_vec(blob: bytes, dim: int) -> Optional[Tuple[float, ...]]:
+    if not blob or dim <= 0 or len(blob) != dim * 4:
+        return None
+    if sys.byteorder == "little":
+        arr = array("f")
+        arr.frombytes(blob)
+        return tuple(arr)
+    return struct.unpack(f"<{dim}f", blob)
+
+
+def _hygiene_summary(root: Path, *, max_age_days: int = 30, sim_threshold: float = 0.88) -> Dict[str, Any]:
+    """Read-only scan for cold orphan notes and high-similarity vector pairs."""
+    empty: Dict[str, Any] = {
+        "cold_orphans": [], "cold_orphans_count": 0,
+        "similar_pairs": [], "similar_pairs_count": 0,
+    }
+    db_file = root / ".dream" / "brain.db"
+    if not db_file.is_file():
+        return empty
+
+    act = dream_store.load_activity(root, readonly=True) or {}
+    act_nodes = act.get("nodes") if isinstance(act, dict) and isinstance(act.get("nodes"), dict) else {}
+
+    uri = f"file:{urllib.parse.quote(str(db_file.resolve()))}?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+    except sqlite3.Error:
+        return empty
+
+    cold_orphans: List[Dict[str, Any]] = []
+    similar_pairs: List[Dict[str, Any]] = []
+    try:
+        in_deg: Dict[int, int] = {
+            int(dst_id): int(cnt)
+            for dst_id, cnt in conn.execute(
+                "SELECT dst_id, COUNT(*) FROM edges WHERE kind NOT IN ('backlink', 'moved_to') GROUP BY dst_id"
+            ).fetchall()
+        }
+        now_ns = time.time_ns()
+        cutoff_ns = max_age_days * 86400 * 1_000_000_000
+        node_rows = conn.execute(
+            "SELECT id, slug, rel, mtime_ns FROM nodes WHERE is_stub = 0 AND tree_branch != 'meta' ORDER BY mtime_ns ASC"
+        ).fetchall()
+        for nid, slug, rel, mtime_ns in node_rows:
+            mns = int(mtime_ns or 0)
+            if mns <= 0 or (now_ns - mns) < cutoff_ns:
+                continue
+            if in_deg.get(int(nid), 0) > 0:
+                continue
+            act_entry = act_nodes.get(str(slug))
+            if isinstance(act_entry, dict) and float(act_entry.get("score") or act_entry.get("count") or 0) > 0:
+                continue
+            if act_entry and not isinstance(act_entry, dict):
+                continue
+            cold_orphans.append({
+                "slug": str(slug),
+                "rel": str(rel),
+                "age_days": int((now_ns - mns) // (86400 * 1_000_000_000)),
+            })
+
+        sup_pairs: Set[Tuple[int, int]] = set()
+        for src_id, dst_id in conn.execute(
+            "SELECT src_id, dst_id FROM edges WHERE kind IN ('supersedes', 'superseded_by')"
+        ).fetchall():
+            sup_pairs.add((int(src_id), int(dst_id)))
+            sup_pairs.add((int(dst_id), int(src_id)))
+
+        try:
+            vec_rows = conn.execute(
+                "SELECT n.id, n.slug, v.dim, v.vec FROM node_vectors v "
+                "JOIN nodes n ON n.id = v.node_id WHERE n.is_stub = 0 ORDER BY n.id LIMIT 401"
+            ).fetchall()
+        except sqlite3.Error:
+            vec_rows = []
+
+        if 2 <= len(vec_rows) <= 400:
+            items_v: List[Tuple[int, str, Any]] = []
+            dim0: Optional[int] = None
+            for nid, slug, dim, blob in vec_rows:
+                d_i = int(dim or 0)
+                if dim0 is None and d_i > 0:
+                    dim0 = d_i
+                if d_i <= 0 or d_i != dim0:
+                    continue
+                vec = _unpack_norm_vec(bytes(blob), d_i)
+                if vec is not None:
+                    items_v.append((int(nid), str(slug), vec))
+            n_v = len(items_v)
+            if n_v >= 2:
+                try:
+                    import numpy as np  # type: ignore
+
+                    mat = np.asarray([it[2] for it in items_v], dtype=np.float32)
+                    sim_m = mat @ mat.T
+                    for i in range(n_v):
+                        nid_i, slug_i, _ = items_v[i]
+                        for j in range(i + 1, n_v):
+                            nid_j, slug_j, _ = items_v[j]
+                            if (nid_i, nid_j) in sup_pairs:
+                                continue
+                            cos = float(sim_m[i, j])
+                            if cos >= sim_threshold:
+                                similar_pairs.append({"slug_a": slug_i, "slug_b": slug_j, "similarity": round(cos, 4)})
+                except ImportError:
+                    for i in range(n_v):
+                        nid_i, slug_i, vi = items_v[i]
+                        for j in range(i + 1, n_v):
+                            nid_j, slug_j, vj = items_v[j]
+                            if (nid_i, nid_j) in sup_pairs:
+                                continue
+                            cos = sum(a * b for a, b in zip(vi, vj))
+                            if cos >= sim_threshold:
+                                similar_pairs.append({"slug_a": slug_i, "slug_b": slug_j, "similarity": round(cos, 4)})
+                similar_pairs.sort(key=lambda x: -x["similarity"])
+    except sqlite3.Error:
+        pass
+    finally:
+        conn.close()
+
+    return {
+        "cold_orphans": cold_orphans[:20],
+        "cold_orphans_count": len(cold_orphans),
+        "similar_pairs": similar_pairs[:15],
+        "similar_pairs_count": len(similar_pairs),
+    }
 
 
 def _parse_launchd_output(out: str) -> Dict[str, Any]:
@@ -606,7 +750,9 @@ def collect(kb_dir: Optional[Path] = None, *, _cache_launchd: bool = False) -> D
             "notes_total": notes_total, "projects": projects, "index": _index_entry_lengths(kb),
             "sessions_tracked": len(state.get("sessions", {})) if isinstance(state, dict) else None,
             "graph_health": _graph_health(kb, use_cache=_cache_launchd),
+            "hygiene": _hygiene_summary(kb),
         },
+        "recall_telemetry": dream_store.summarize_recall_telemetry(kb, days=7, readonly=True),
         "sim": _sim_open(kb),
         "compiler": _compiler_summary(kb, cfg, last, all_runs),
         "config": cfg,
@@ -659,7 +805,7 @@ table{width:100%;border-collapse:separate;border-spacing:0;background:var(--pane
 </header>
 <main>
   <div class="section on" id="s-overview"><div class="kpis" id="kpis"></div><h2>最近一次运行 <span class="r" id="runAge"></span></h2><div class="card run"><div class="bd" id="lastRun"></div></div><h2>知识库 <span class="r" id="kbTotal"></span></h2><div class="grid3" id="projects"></div></div>
-  <div class="section" id="s-kb"><div class="kpis" id="kbCards"></div><h2>图谱质检健康度 <span class="r" id="kbLintSub"></span></h2><div class="card"><div class="bd" id="kbLintCard"></div><div class="ft"><span>深度扫描 <kbd>validate.py --audit --mode deep --mentions</kbd></span><span>严格漂移门禁 <kbd>--strict-drift</kbd></span></div></div><h2>项目</h2><div class="grid3" id="kbProjects"></div></div>
+  <div class="section" id="s-kb"><div class="kpis" id="kbCards"></div><h2>图谱质检健康度 <span class="r" id="kbLintSub"></span></h2><div class="card"><div class="bd" id="kbLintCard"></div><div class="ft"><span>深度扫描 <kbd>validate.py --audit --mode deep --mentions</kbd></span><span>严格漂移门禁 <kbd>--strict-drift</kbd></span></div></div><h2>在线召回遥测 (7d) <span class="r" id="kbTelSub"></span></h2><div class="card"><div class="bd" id="kbTelCard"></div></div><h2>知识库卫生（冷门孤立 &amp; 相似合并候选） <span class="r" id="kbHygSub"></span></h2><div class="card"><div class="bd" id="kbHygCard"></div></div><h2>项目</h2><div class="grid3" id="kbProjects"></div></div>
   <div class="section" id="s-graph">
     <div class="g-bar">
       <input class="ctrl-in" id="gSearch" placeholder="搜索节点 slug / 摘要…">
@@ -780,6 +926,16 @@ const ghRows = [];
 (GH.stale_after_hits||[]).slice(0,3).forEach(x => ghRows.push(`<div class="note"><b style="color:var(--red)">[过期]</b><span>${escHtml(x.rel)} (${escHtml(x.stale_after)}: ${escHtml(x.reason)})</span></div>`));
 (GH.unlinked_mentions||[]).slice(0,4).forEach(x => ghRows.push(`<div class="note"><b style="color:var(--blue)">[未链提及]</b><span>${escHtml(x.rel)}:${Number(x.line)||0} "${escHtml(x.term)}" → [[${escHtml(x.target_slug)}]]</span></div>`));
 $('kbLintCard').innerHTML = ghRows.length ? ghRows.join('') : `<div class="empty">${ghIssues===0 ? '图谱无漂移、无过期核验、无待补链接提及' : '无明细'}</div>`;
+const TEL = D.recall_telemetry || {total_recalls:0,zero_hit_rate:0,conversion_rate:0,avg_elapsed_ms:0,zero_hit_queries:[]};
+$('kbTelSub').textContent = `召回 ${Number(TEL.total_recalls)||0} 次 · 零命中 ${(Number(TEL.zero_hit_rate||0)*100).toFixed(1)}% · 阅读转化 ${(Number(TEL.conversion_rate||0)*100).toFixed(1)}% · 均耗时 ${Number(TEL.avg_elapsed_ms||0).toFixed(1)}ms`;
+const telRows = (TEL.zero_hit_queries||[]).slice(0,5).map(q => `<div class="note"><b style="color:var(--yellow)">[零命中]</b><span>${escHtml(q.query)}</span><b>${Number(q.count)||0}次</b></div>`);
+$('kbTelCard').innerHTML = telRows.length ? telRows.join('') : `<div class="empty">${Number(TEL.total_recalls)>0 ? '近 7 天暂无零命中查询' : '暂无在线 MCP 召回遥测记录'}</div>`;
+const HYG = K.hygiene || {cold_orphans_count:0,similar_pairs_count:0,cold_orphans:[],similar_pairs:[]};
+$('kbHygSub').textContent = `冷门孤立 ${Number(HYG.cold_orphans_count)||0} · 相似候选 ${Number(HYG.similar_pairs_count)||0}`;
+const hygRows = [];
+(HYG.similar_pairs||[]).slice(0,5).forEach(p => hygRows.push(`<div class="note"><b style="color:var(--yellow)">[高相似 ${Number(p.similarity||0).toFixed(2)}]</b><span>[[${escHtml(p.slug_a)}]] ↔ [[${escHtml(p.slug_b)}]]</span></div>`));
+(HYG.cold_orphans||[]).slice(0,5).forEach(o => hygRows.push(`<div class="note"><b style="color:var(--muted)">[冷门 ${Number(o.age_days)||0}d]</b><span>${escHtml(o.rel||o.slug)}</span></div>`));
+$('kbHygCard').innerHTML = hygRows.length ? hygRows.join('') : '<div class="empty">无冷门孤立笔记或高相似合并候选</div>';
 renderProjects('kbProjects', false);
 const FAIL_RUN_ST = new Set(['analyzer_failed','organizer_failed','validation_failed','governance_failed','model_unavailable','error_no_runner']);
 const runStatus = r => r.undone ? '<span class="pill red">已回滚</span>' : (FAIL_RUN_ST.has(r.status) ? `<span class="pill red">${escHtml(r.status)}</span>` : (r.status==='partial_success' ? '<span class="pill yellow">部分成功</span>' : '<span class="pill green">生效</span>'));
@@ -910,12 +1066,16 @@ function renderSim() {
     const s = String(t), i = s.indexOf(': ');
     return {id: i>=0?s.slice(0,i):s, title: i>=0?s.slice(i+2):'', status:'accepted', actual_outcome:''};
   });
+  const auditMap = {};
+  ((SIM.audit && SIM.audit.items) || []).forEach(it => { if (it && it.id) auditMap[it.id] = it; });
   $('simCard').innerHTML = rows.length ? `<div class="rowlist">${rows.map(p => {
     const sid = String(p.id||'');
     const st = String(p.status||'pending_review');
+    const au = auditMap[sid];
+    const auBadge = au ? (au.audit_status==='recurrence_detected' ? `<span class="pill red" title="${escHtml(au.observe_days)}d · 命中 ${Number(au.recurrence_hits)}">复发(${Number(au.recurrence_hits)})</span>` : (au.audit_status==='recommend_verify' ? `<span class="pill green" title="${escHtml(au.observe_days)}d · 扫 ${Number(au.scanned_transcripts)} 篇无复发">建议验证(${Number(au.observe_days)}d)</span>` : `<span class="pill" title="已扫 ${Number(au.scanned_transcripts)} 篇">观察中(${Number(au.observe_days)}d)</span>`)) : '';
     const canDecide = !['rejected','rolled_back','verified'].includes(st);
     const btns = canDecide ? `<button class="btn sm" data-sact="verified" data-sid="${escHtml(sid)}">标记验证</button><button class="btn sm danger" data-sact="rejected" data-sid="${escHtml(sid)}">否决</button><button class="btn sm danger" data-sact="rolled_back" data-sid="${escHtml(sid)}">回滚</button>` : '';
-    return `<div class="card rowitem"><div class="ic">◈</div><div><div class="t">${escHtml(sid)} <span style="font-weight:400;color:var(--fg-2)">${escHtml(p.title||'')}</span></div><div class="s">${p.target_harness?'target: '+escHtml(p.target_harness)+' · ':''}${escHtml(p.actual_outcome||'(待回填 actual_outcome)')}</div></div><div class="r"><span class="pill ${simTone(st)}">${escHtml(st)}</span>${btns}</div></div>`;
+    return `<div class="card rowitem"><div class="ic">◈</div><div><div class="t">${escHtml(sid)} <span style="font-weight:400;color:var(--fg-2)">${escHtml(p.title||'')}</span></div><div class="s">${p.target_harness?'target: '+escHtml(p.target_harness)+' · ':''}${escHtml(p.actual_outcome||'(待回填 actual_outcome)')}</div></div><div class="r">${auBadge}<span class="pill ${simTone(st)}">${escHtml(st)}</span>${btns}</div></div>`;
   }).join('')}</div>` : '<div class="empty">暂无 SIM 提案</div>';
   $('simNegCard').innerHTML = negs.length ? `<div class="rowlist">${negs.map(n => `<div class="card rowitem"><div class="ic" style="color:var(--red)">✕</div><div><div class="t">${escHtml(n.id)} <span class="pill red">${escHtml(n.status)}</span> <span style="color:var(--muted);font-weight:400;font-size:11px">${escHtml(n.date)} · ${escHtml(n.target_harness||'-')}</span></div><div class="s">${escHtml(n.reason)}</div></div><div class="r"><span class="pill">不可回滚</span></div></div>`).join('')}</div>` : '<div class="empty">当前没有已否决或已回滚的负知识记录</div>';
   $('simCard').querySelectorAll('[data-sact]').forEach(btn => btn.onclick = async () => {

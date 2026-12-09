@@ -674,6 +674,49 @@ class DreamWave0FoundationTestCase(unittest.TestCase):
             hit = dream_sim.find_negative_sim_conflict(kb, "SIM-2026-12-06-99", "other", "unrelated", "unrelated")
             self.assertIsNotNone(hit)
 
+    def test_p2_sim_audit_open_proposals(self) -> None:
+        import datetime
+        import gzip
+        import dream_sim
+
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = Path(tmp)
+            (kb / "meta").mkdir(parents=True)
+            tx = kb / ".dream" / "transcripts"
+            tx.mkdir(parents=True)
+            (kb / "meta" / "sim-proposals.md").write_text(
+                "---\nname: sim-proposals\ndescription: sim\n---\n\n"
+                "### SIM-2026-12-01-01: Recommend Verify Proposal\n"
+                "- **status**: `accepted` (2026-12-01)\n"
+                "- **problem_pattern**: unique_alpha_pattern missing_guardrail_check\n"
+                "- **actual_outcome**: (待回填)\n\n"
+                "### SIM-2026-12-01-02: Recurring Proposal\n"
+                "- **status**: `accepted` (2026-12-01)\n"
+                "- **problem_pattern**: recurring_beta_crash retry_timeout_loop\n"
+                "- **actual_outcome**: (待回填)\n\n"
+                "### SIM-2026-12-08-03: Observing Proposal\n"
+                "- **status**: `accepted` (2026-12-08)\n"
+                "- **problem_pattern**: recent_gamma_issue\n"
+                "- **actual_outcome**: (待回填)\n",
+                encoding="utf-8",
+            )
+            # Same-day originating transcript mentioning SIM-01 must NOT trigger recurrence
+            (tx / "2026-12-01-origin.txt").write_text("Origin saw unique_alpha_pattern missing_guardrail_check.", encoding="utf-8")
+            # Three post-adoption transcripts (.txt & .txt.gz); only SIM-02 recurs in one of them
+            (tx / "2026-12-03-a.txt").write_text("Clean run on deployment scripts.", encoding="utf-8")
+            with gzip.open(tx / "2026-12-05-b.txt.gz", "wt", encoding="utf-8") as gz:
+                gz.write("Hit recurring_beta_crash retry_timeout_loop again in production.")
+            (tx / "2026-12-07-c.txt").write_text("Normal build and unit test pass.", encoding="utf-8")
+
+            aud = dream_sim.audit_open_proposals(kb, min_observe_days=7, min_scanned=3, today=datetime.date(2026, 12, 9))
+            self.assertEqual(aud["summary"]["recommend_verify"], 1)
+            self.assertEqual(aud["summary"]["recurrence_detected"], 1)
+            self.assertEqual(aud["summary"]["observing"], 1)
+            by_id = {it["id"]: it for it in aud["items"]}
+            self.assertEqual(by_id["SIM-2026-12-01-01"]["audit_status"], "recommend_verify")
+            self.assertEqual(by_id["SIM-2026-12-01-02"]["audit_status"], "recurrence_detected")
+            self.assertEqual(by_id["SIM-2026-12-08-03"]["audit_status"], "observing")
+
 
 if __name__ == "__main__":
     unittest.main()

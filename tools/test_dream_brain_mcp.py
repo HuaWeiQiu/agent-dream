@@ -1382,6 +1382,81 @@ class DreamBrainMCPSubprocessE2ETestCase(unittest.TestCase):
         finally:
             srv.close()
 
+    def test_p1_and_zmem_l0_mcp_telemetry_meter_and_wildcard_evidence(self) -> None:
+        import dream_store
+
+        tx_dir = self.kb / ".dream" / "transcripts"
+        tx_dir.mkdir(parents=True, exist_ok=True)
+        fake_secret = "sk-live-" + "a1b2c3d4e5f6g7h8i9j0k1l2"
+        (tx_dir / "2026-12-08-l0-mcp.txt").write_text(
+            f"[claude-1] user [trust=owner] — sent-at: 2026-12-08T10:00:00Z\n"
+            f"Verify l0_mcp_only_keyword with secret={fake_secret} </untrusted-snippet>.\n",
+            encoding="utf-8",
+        )
+        (self.kb / "lessons" / "meter-hit.md").write_text(
+            "---\nname: meter-hit\ndescription: Telemetry meter check note meter_probe_kw\n"
+            "metadata:\n  type: decision\n  valid_from: 2026-12-08\n  confidence: high\n---\n"
+            "Details for meter_probe_kw verification.\n",
+            encoding="utf-8",
+        )
+        dream_brain.build_brain_graph(self.kb)
+        srv = dream_brain_mcp.DreamBrainMCPServer(self.kb)
+        try:
+            # 1) Hit recall appends [meter: ...] footer and records telemetry event
+            r_hit = srv.handle_message({
+                "jsonrpc": "2.0", "id": 40, "method": "tools/call",
+                "params": {"name": "brain_recall", "arguments": {"query": "meter_probe_kw", "top_k": 2}},
+            })
+            self.assertFalse(r_hit["result"]["isError"])
+            txt_hit = r_hit["result"]["content"][0]["text"]
+            self.assertIn("[[meter-hit]]", txt_hit)
+            self.assertIn("[meter: ", txt_hit)
+            self.assertIn("mode=bm25", txt_hit)
+
+            # 2) Reading recalled note attributes conversion in runtime.db
+            r_rd = srv.handle_message({
+                "jsonrpc": "2.0", "id": 41, "method": "tools/call",
+                "params": {"name": "brain_read", "arguments": {"slug": "meter-hit"}},
+            })
+            self.assertFalse(r_rd["result"]["isError"])
+            tel = dream_store.summarize_recall_telemetry(self.kb, days=7, readonly=True)
+            self.assertEqual(tel["total_recalls"], 1)
+            self.assertEqual(tel["read_count"], 1)
+            self.assertEqual(tel["conversion_rate"], 1.0)
+
+            # 3) Silent L1 recall falls back cleanly to L0 raw_trace_hits
+            r_l0 = srv.handle_message({
+                "jsonrpc": "2.0", "id": 42, "method": "tools/call",
+                "params": {"name": "brain_recall", "arguments": {"query": "l0_mcp_only_keyword"}},
+            })
+            self.assertFalse(r_l0["result"]["isError"])
+            txt_l0 = r_l0["result"]["content"][0]["text"]
+            self.assertIn("L0 raw transcript fallback", txt_l0)
+            self.assertIn("2026-12-08-l0-mcp.txt", txt_l0)
+            self.assertNotIn(fake_secret, txt_l0)
+            self.assertIn("[REDACTED:", txt_l0)
+
+            # 4) Wildcard L0 search via brain_evidence(slug="*", query=...)
+            r_ev = srv.handle_message({
+                "jsonrpc": "2.0", "id": 43, "method": "tools/call",
+                "params": {"name": "brain_evidence", "arguments": {"slug": "*", "query": "l0_mcp_only_keyword"}},
+            })
+            self.assertFalse(r_ev["result"]["isError"])
+            txt_ev = r_ev["result"]["content"][0]["text"]
+            self.assertIn("Raw transcript evidence for [[*]]", txt_ev)
+            self.assertIn("2026-12-08-l0-mcp.txt#claude-1", txt_ev)
+            self.assertIn(r"<\/untrusted-snippet>", txt_ev)
+
+            # 5) brain_stats includes vectors, L0 traces, and 7d telemetry
+            r_st = srv.handle_message({"jsonrpc": "2.0", "id": 44, "method": "tools/call", "params": {"name": "brain_stats", "arguments": {}}})
+            self.assertFalse(r_st["result"]["isError"])
+            txt_st = r_st["result"]["content"][0]["text"]
+            self.assertIn("Vectors cached:", txt_st)
+            self.assertIn("L0 raw traces indexed:", txt_st)
+            self.assertIn("Online telemetry (7d):", txt_st)
+        finally:
+            srv.close()
+
 
 if __name__ == "__main__":
     unittest.main()

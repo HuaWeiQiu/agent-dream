@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
+from array import array
 from collections import Counter, defaultdict
 import datetime
+import gzip
 import hashlib
 import json
 import math
@@ -16,12 +18,19 @@ import sqlite3
 import sys
 import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+import urllib.error
+import urllib.request
+
+try:
+    import numpy as _np  # optional fast vector cosine dot-product
+except ImportError:
+    _np = None  # type: ignore[assignment]
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from dream_config import resolve_kb_dir  # noqa: E402
+from dream_config import parse_env_file, resolve_kb_dir  # noqa: E402
 from dream_io import (  # noqa: E402
     collect_md_files, file_lock, infer_project_and_target, is_within, iter_non_fence_lines,
     load_json, load_project_map, now_iso, parse_iso_dt, redact_secrets, safe_float, safe_int,
@@ -33,7 +42,7 @@ from dream_yaml import (  # noqa: E402
     parse_frontmatter, resolve_source_documents, split_frontmatter, value_items,
 )
 
-INDEX_NAME, SCHEMA_VERSION, TOKENIZER_VERSION, SQL_CHUNK = "_index.md", "3", "2", 400
+INDEX_NAME, SCHEMA_VERSION, TOKENIZER_VERSION, SQL_CHUNK = "_index.md", "4", "2", 400
 _FTS5_CANDIDATE_LIMIT, _FTS5_MATCH_CHUNK, _BRIDGE_DF_CAP = 128, 64, 24
 _EMPTY_SET: Set[str] = set()
 _FTS5_CAP: Optional[Tuple[bool, bool]] = None
@@ -101,7 +110,7 @@ KB_REL_MD_RE = re.compile(r"(?<![A-Za-z0-9_\-])((?:projects|lessons|meta)/[A-Za-
 ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _NODE_COLS = "id, slug, rel, tree_branch, description, type, confidence, valid_from, is_stub, moved_to, len_title, len_desc, len_body"
 
-_SCHEMA_V3_BASE_DDL = (
+_SCHEMA_V4_BASE_DDL = (
     "CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);"
     "CREATE TABLE nodes (id INTEGER PRIMARY KEY, slug TEXT NOT NULL UNIQUE, rel TEXT NOT NULL,"
     " tree_branch TEXT NOT NULL, description TEXT NOT NULL, type TEXT NOT NULL, confidence TEXT NOT NULL,"
@@ -110,9 +119,16 @@ _SCHEMA_V3_BASE_DDL = (
     " mtime_ns INTEGER NOT NULL DEFAULT 0, size INTEGER NOT NULL DEFAULT 0,"
     " content_sha256 TEXT NOT NULL DEFAULT '', extra_json TEXT NOT NULL DEFAULT '{}');"
     "CREATE TABLE edges (src_id INTEGER NOT NULL, dst_id INTEGER NOT NULL, weight REAL NOT NULL, kind TEXT NOT NULL);"
+    "CREATE TABLE node_vectors (node_id INTEGER PRIMARY KEY, model TEXT NOT NULL, embed_hash TEXT NOT NULL, dim INTEGER NOT NULL, vec BLOB NOT NULL);"
+    "CREATE TABLE trace_files (file TEXT PRIMARY KEY, mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL, turn_count INTEGER NOT NULL DEFAULT 0);"
+    "CREATE TABLE raw_traces (id INTEGER PRIMARY KEY, file TEXT NOT NULL, turn_id TEXT NOT NULL, role TEXT NOT NULL, trust TEXT NOT NULL, sent_date TEXT NOT NULL, project_hint TEXT NOT NULL, snippet TEXT NOT NULL);"
 )
 _FTS5_TOKENIZER = "unicode61 tokenchars '_-.:/' remove_diacritics 0"
-_SCHEMA_V3_INDEXES = "CREATE INDEX idx_edges_src ON edges(src_id, weight DESC, dst_id);"
+_SCHEMA_V4_INDEXES = (
+    "CREATE INDEX idx_edges_src ON edges(src_id, weight DESC, dst_id);"
+    "CREATE INDEX idx_raw_traces_file ON raw_traces(file);"
+    "CREATE INDEX idx_raw_traces_date ON raw_traces(sent_date);"
+)
 
 
 def _detect_fts5() -> Tuple[bool, bool]:
@@ -150,17 +166,21 @@ def _has_fts5() -> bool:
     return _detect_fts5()[0]
 
 
-def _schema_v3_ddl() -> str:
+def _schema_v4_ddl() -> str:
     has_fts, has_cl_del = _detect_fts5()
     if not has_fts:
-        raise RuntimeError("SQLite FTS5 + fts5vocab extension is required for brain.db Schema v3")
+        raise RuntimeError("SQLite FTS5 + fts5vocab extension is required for brain.db Schema v4")
     cl_opt = "content='', contentless_delete=1, " if has_cl_del else ""
     return (
-        _SCHEMA_V3_BASE_DDL
+        _SCHEMA_V4_BASE_DDL
         + f"CREATE VIRTUAL TABLE notes_fts USING fts5(title_tok, desc_tok, body_tok, {cl_opt}tokenize=\"{_FTS5_TOKENIZER}\");"
         + "CREATE VIRTUAL TABLE notes_fts_vocab USING fts5vocab(notes_fts, 'row');"
         + "CREATE VIRTUAL TABLE notes_fts_inst USING fts5vocab(notes_fts, 'instance');"
+        + f"CREATE VIRTUAL TABLE raw_traces_fts USING fts5(snippet_tok, tokenize=\"{_FTS5_TOKENIZER}\");"
     )
+
+
+_schema_v3_ddl = _schema_v4_ddl
 
 
 def _fts5_tokens_str(counts: Dict[str, int]) -> str:
@@ -644,17 +664,240 @@ def _meta_rows(graph: dict, activity_sha: str) -> List[Tuple[str, str]]:
     ]
 
 
-def save_graph_sqlite(kb_dir: Path, graph: dict, extras: Optional[Dict[str, dict]] = None, activity_sha: str = "") -> Path:
-    ddl = _schema_v3_ddl()
-    dst = db_path(kb_dir)
+_MAX_RAW_TRACE_FILES_PER_SYNC = 400
+_EMBED_BATCH_SIZE = 32
+
+
+def _merged_brain_env(kb_dir: Optional[Path]) -> Dict[str, str]:
+    merged: Dict[str, str] = {}
+    if kb_dir is not None:
+        env_p = Path(kb_dir).expanduser() / ".dream" / "always-on.env"
+        if env_p.is_file():
+            merged.update(parse_env_file(env_p, env=os.environ))
+    for k, v in os.environ.items():
+        if k.startswith(("DREAM_", "ANALYZER_")):
+            merged[k] = v
+    return merged
+
+
+def get_embed_config(kb_dir: Optional[Path] = None) -> Dict[str, Any]:
+    env = _merged_brain_env(kb_dir)
+    prov = (env.get("DREAM_EMBED_PROVIDER") or "off").strip().lower()
+    if prov in ("", "0", "false", "none", "off"):
+        return {"provider": "off", "url": "", "api_key": "", "model": "", "timeout_ms": 400}
+    model = (env.get("DREAM_EMBED_MODEL") or ("bge-m3" if prov == "ollama" else "text-embedding-3-small")).strip()
+    url = (env.get("DREAM_EMBED_URL") or "").strip()
+    if not url:
+        url = "http://127.0.0.1:11434/api/embed" if prov == "ollama" else "https://api.openai.com/v1/embeddings"
+    elif prov == "openai" and url.rstrip("/").endswith("/v1"):
+        url = url.rstrip("/") + "/embeddings"
+    elif prov == "ollama" and url.rstrip("/").endswith("11434"):
+        url = url.rstrip("/") + "/api/embed"
+    return {
+        "provider": prov, "url": url,
+        "api_key": (env.get("DREAM_EMBED_API_KEY") or "").strip(),
+        "model": model,
+        "timeout_ms": max(50, safe_int(env.get("DREAM_EMBED_TIMEOUT_MS"), 400)),
+    }
+
+
+def get_rerank_config(kb_dir: Optional[Path] = None) -> Dict[str, Any]:
+    env = _merged_brain_env(kb_dir)
+    prov = (env.get("DREAM_RERANK_PROVIDER") or "off").strip().lower()
+    if prov in ("", "0", "false", "none", "off"):
+        return {"provider": "off", "url": "", "api_key": "", "model": "", "timeout_ms": 800}
+    url = (env.get("DREAM_RERANK_URL") or env.get("DREAM_HTTP_URL") or "http://127.0.0.1:3425/v1/chat/completions").strip()
+    key = (env.get("DREAM_RERANK_API_KEY") or env.get("DREAM_HTTP_KEY") or "").strip()
+    model = (env.get("DREAM_RERANK_MODEL") or env.get("ANALYZER_MODEL") or "auto/glm-5.3-flash").strip()
+    return {
+        "provider": prov, "url": url, "api_key": key, "model": model,
+        "timeout_ms": max(100, safe_int(env.get("DREAM_RERANK_TIMEOUT_MS"), 800)),
+    }
+
+
+def _pack_f32_norm(vec: Sequence[float]) -> Optional[Tuple[int, bytes]]:
+    if not vec:
+        return None
+    floats = [float(x) for x in vec]
+    norm = math.sqrt(sum(v * v for v in floats))
+    if norm <= 1e-12:
+        return None
+    arr = array("f", (v / norm for v in floats))
+    return len(floats), arr.tobytes()
+
+
+def embed_texts(texts: Sequence[str], cfg: Dict[str, Any], *, timeout_sec: float) -> List[List[float]]:
+    prov, url = str(cfg.get("provider") or "off"), str(cfg.get("url") or "")
+    if prov == "off" or not url or not texts:
+        return []
+    pu = urllib.error.urllib.parse.urlparse(url) if hasattr(urllib.error, "urllib") else None
+    _ = pu
+    import urllib.parse
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"unsupported embed URL: {url}")
+    payload: Dict[str, Any] = {"model": cfg["model"], "input": [str(t)[:6000] for t in texts]}
+    headers = {"Content-Type": "application/json", "User-Agent": "agent-dream/1.0"}
+    if cfg.get("api_key"):
+        headers["Authorization"] = f"Bearer {cfg['api_key']}"
+    req = urllib.request.Request(url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=max(0.05, float(timeout_sec))) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    if not isinstance(data, dict):
+        raise ValueError("embed response must be a JSON object")
+    if prov == "ollama":
+        vecs = data.get("embeddings")
+        if isinstance(vecs, list) and len(vecs) == len(texts):
+            return [[float(x) for x in v] for v in vecs]
+        raise ValueError("invalid ollama embeddings payload")
+    items = data.get("data")
+    if not isinstance(items, list):
+        raise ValueError("invalid openai embeddings payload")
+    items_sorted = sorted((it for it in items if isinstance(it, dict) and isinstance(it.get("embedding"), list)), key=lambda x: safe_int(x.get("index"), 0))
+    if len(items_sorted) != len(texts):
+        raise ValueError("embedding count mismatch")
+    return [[float(x) for x in it["embedding"]] for it in items_sorted]
+
+
+def _sync_raw_traces_sqlite(conn: sqlite3.Connection, kb_root: Path) -> int:
+    """Incrementally index .dream/transcripts/* into Z-Mem L0 raw_traces + raw_traces_fts (0 LLM tokens)."""
+    tx_map = _list_safe_transcripts(kb_root)
+    existing: Dict[str, Tuple[int, int]] = {}
+    try:
+        for fn, mt, sz in conn.execute("SELECT file, mtime_ns, size FROM trace_files"):
+            existing[str(fn)] = (int(mt), int(sz))
+    except sqlite3.Error:
+        return 0
+    removed = [fn for fn in existing if fn not in tx_map]
+    changed: List[Tuple[str, Path, os.stat_result]] = []
+    for fn, fp in list(tx_map.items())[:_MAX_RAW_TRACE_FILES_PER_SYNC]:
+        try:
+            st = fp.stat()
+        except OSError:
+            continue
+        prev = existing.get(fn)
+        if prev is None or prev[0] != st.st_mtime_ns or prev[1] != st.st_size:
+            changed.append((fn, fp, st))
+    if not removed and not changed:
+        row = conn.execute("SELECT COUNT(*) FROM raw_traces").fetchone()
+        return int(row[0]) if row else 0
+    to_del = removed + [fn for fn, _, _ in changed]
+    for fn_b in [to_del[i : i + SQL_CHUNK] for i in range(0, len(to_del), SQL_CHUNK)]:
+        ph = ",".join("?" for _ in fn_b)
+        rowids = [int(r[0]) for r in conn.execute(f"SELECT id FROM raw_traces WHERE file IN ({ph})", fn_b)]
+        for rb in [rowids[i : i + SQL_CHUNK] for i in range(0, len(rowids), SQL_CHUNK)]:
+            conn.execute(f"DELETE FROM raw_traces_fts WHERE rowid IN ({','.join('?' for _ in rb)})", rb)
+        conn.execute(f"DELETE FROM raw_traces WHERE file IN ({ph})", fn_b)
+        conn.execute(f"DELETE FROM trace_files WHERE file IN ({ph})", fn_b)
+    row = conn.execute("SELECT COALESCE(MAX(id), 0) FROM raw_traces").fetchone()
+    next_id = int(row[0]) + 1 if row else 1
+    for fn, fp, st in changed:
+        try:
+            raw_b = gzip.decompress(fp.read_bytes()) if fn.endswith(".gz") else fp.read_bytes()
+            text = raw_b[:MAX_EVIDENCE_FILE_BYTES].decode("utf-8", errors="replace")
+        except (OSError, EOFError, ValueError):
+            continue
+        phint = ""
+        for ln in text.splitlines()[:12]:
+            if ln.startswith("PROJECT_HINT:"):
+                phint = ln.split(":", 1)[1].strip()[:80]
+                break
+        turns = _split_transcript_turns(text)
+        trace_rows, fts_rows = [], []
+        fdate = fn[:10] if len(fn) >= 10 and ISO_DATE_RE.fullmatch(fn[:10]) else ""
+        for t in turns:
+            snip = redact_secrets(re.sub(r"\s+", " ", t["text"]).strip()[:MAX_EVIDENCE_SNIPPET_CHARS])
+            if len(snip) < 8:
+                continue
+            tid = next_id
+            next_id += 1
+            sdate = t["sent_at"] if ISO_DATE_RE.fullmatch(t["sent_at"]) else fdate
+            trace_rows.append((tid, fn, t["turn"], t["role"], t["trust"], sdate, phint, snip))
+            fts_rows.append((tid, _fts5_tokens_str(term_counts(snip, 140))))
+        if trace_rows:
+            conn.executemany("INSERT INTO raw_traces VALUES (?,?,?,?,?,?,?,?)", trace_rows)
+            conn.executemany("INSERT INTO raw_traces_fts (rowid, snippet_tok) VALUES (?, ?)", fts_rows)
+        conn.execute("INSERT OR REPLACE INTO trace_files VALUES (?, ?, ?, ?)", (fn, st.st_mtime_ns, st.st_size, len(trace_rows)))
+    row2 = conn.execute("SELECT COUNT(*) FROM raw_traces").fetchone()
+    return int(row2[0]) if row2 else 0
+
+
+def _sync_node_vectors_sqlite(
+    conn: sqlite3.Connection, kb_root: Path, living_items: Sequence[Tuple[int, str, str, str]],
+) -> int:
+    """Incrementally embed missing/changed living nodes into node_vectors; fail-open on error."""
+    cfg = get_embed_config(kb_root)
+    if cfg["provider"] == "off" or not cfg["model"]:
+        return 0
+    model = cfg["model"]
+    conn.execute("DELETE FROM node_vectors WHERE model != ?", (model,))
+    cached: Dict[int, str] = {
+        int(nid): str(eh)
+        for nid, eh in conn.execute("SELECT node_id, embed_hash FROM node_vectors WHERE model = ?", (model,))
+    }
+    valid_ids = {nid for nid, _, _, _ in living_items}
+    stale_ids = [nid for nid in cached if nid not in valid_ids]
+    for b in [stale_ids[i : i + SQL_CHUNK] for i in range(0, len(stale_ids), SQL_CHUNK)]:
+        conn.execute(f"DELETE FROM node_vectors WHERE node_id IN ({','.join('?' for _ in b)})", b)
+    todo = [(nid, slug, eh, txt) for nid, slug, eh, txt in living_items if eh and cached.get(nid) != eh and txt]
+    if todo:
+        tmo = max(5.0, cfg["timeout_ms"] / 1000.0)
+        for i in range(0, len(todo), _EMBED_BATCH_SIZE):
+            chunk = todo[i : i + _EMBED_BATCH_SIZE]
+            try:
+                vecs = embed_texts([x[3] for x in chunk], cfg, timeout_sec=tmo)
+            except Exception as exc:
+                print(f"[agent-dream-brain] warning: embedding skipped ({exc})", file=sys.stderr)
+                break
+            rows = []
+            for (nid, _slug, eh, _txt), vec in zip(chunk, vecs):
+                packed = _pack_f32_norm(vec)
+                if packed is not None:
+                    rows.append((nid, model, eh, packed[0], packed[1]))
+            if rows:
+                conn.executemany("INSERT OR REPLACE INTO node_vectors VALUES (?, ?, ?, ?, ?)", rows)
+    row = conn.execute("SELECT COUNT(*) FROM node_vectors WHERE model = ?", (model,)).fetchone()
+    return int(row[0]) if row else 0
+
+
+def save_graph_sqlite(
+    kb_dir: Path, graph: dict, extras: Optional[Dict[str, dict]] = None, activity_sha: str = "",
+    emb_texts: Optional[Dict[str, str]] = None,
+) -> Path:
+    ddl = _schema_v4_ddl()
+    kb_root = Path(kb_dir).expanduser().resolve()
+    dst = db_path(kb_root)
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
     if tmp.exists(): tmp.unlink()
-    extras, conn = extras or {}, sqlite3.connect(str(tmp))
+    extras, emb_texts = extras or {}, emb_texts or {}
+
+    # Preserve cached dense vectors & incremental trace file index across full rebuilds
+    prev_vecs: Dict[str, Tuple[str, str, int, bytes]] = {}
+    prev_trace_files: List[tuple] = []
+    prev_raw_traces: List[tuple] = []
+    prev_raw_fts: List[tuple] = []
+    if dst.is_file():
+        old_conn = _open_ro_db(dst)
+        if old_conn is not None:
+            try:
+                for slug, mod, eh, dim, blob in old_conn.execute(
+                    "SELECT n.slug, v.model, v.embed_hash, v.dim, v.vec FROM node_vectors v JOIN nodes n ON n.id = v.node_id"
+                ):
+                    prev_vecs[str(slug)] = (str(mod), str(eh), int(dim), bytes(blob))
+                if (_read_schema_meta(old_conn) is not None):
+                    prev_trace_files = list(old_conn.execute("SELECT file, mtime_ns, size, turn_count FROM trace_files"))
+                    prev_raw_traces = list(old_conn.execute("SELECT id, file, turn_id, role, trust, sent_date, project_hint, snippet FROM raw_traces"))
+                    prev_raw_fts = list(old_conn.execute("SELECT rowid, snippet_tok FROM raw_traces_fts"))
+            except sqlite3.Error:
+                pass
+            finally:
+                old_conn.close()
+
+    conn = sqlite3.connect(str(tmp))
     try:
         conn.execute("PRAGMA journal_mode=OFF"); conn.execute("PRAGMA synchronous=OFF")
         conn.executescript(ddl)
-        conn.executemany("INSERT INTO meta (k, v) VALUES (?, ?)", _meta_rows(graph, activity_sha))
         s2n = {s: i for i, s in enumerate(graph["nodes"], 1)}
         df_map = graph.get("bm25", {}).get("df") or None
         conn.executemany("INSERT INTO nodes VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [_node_db_tuple(s2n[s], s, n, extras.get(s, {}), df_map) for s, n in graph["nodes"].items()])
@@ -664,7 +907,29 @@ def save_graph_sqlite(kb_dir: Path, graph: dict, extras: Optional[Dict[str, dict
              for s, n in graph["nodes"].items() if not n.get("is_stub")],
         )
         conn.executemany("INSERT INTO edges (src_id, dst_id, weight, kind) VALUES (?, ?, ?, ?)", [(s2n[src], s2n[e["to"]], float(e["w"]), str(e["kind"])) for src, outs in graph["adj"].items() if src in s2n for e in outs if e["to"] in s2n])
-        conn.executescript(_SCHEMA_V3_INDEXES); conn.commit()
+        vec_seed = [
+            (s2n[s], prev_vecs[s][0], prev_vecs[s][1], prev_vecs[s][2], prev_vecs[s][3])
+            for s, ex in extras.items()
+            if s in s2n and not graph["nodes"][s].get("is_stub") and s in prev_vecs and prev_vecs[s][1] == ex.get("embed_hash", "")
+        ]
+        if vec_seed:
+            conn.executemany("INSERT INTO node_vectors VALUES (?, ?, ?, ?, ?)", vec_seed)
+        if prev_trace_files:
+            conn.executemany("INSERT INTO trace_files VALUES (?, ?, ?, ?)", prev_trace_files)
+            if prev_raw_traces:
+                conn.executemany("INSERT INTO raw_traces VALUES (?,?,?,?,?,?,?,?)", prev_raw_traces)
+            if prev_raw_fts:
+                conn.executemany("INSERT INTO raw_traces_fts (rowid, snippet_tok) VALUES (?, ?)", prev_raw_fts)
+        living_info = [
+            (s2n[s], s, str(extras.get(s, {}).get("embed_hash", "")), emb_texts.get(s, ""))
+            for s, n in graph["nodes"].items() if not n.get("is_stub") and s in s2n
+        ]
+        vec_cnt = _sync_node_vectors_sqlite(conn, kb_root, living_info)
+        raw_cnt = _sync_raw_traces_sqlite(conn, kb_root)
+        graph["stats"]["vectors_cached"] = vec_cnt
+        graph["stats"]["raw_traces_count"] = raw_cnt
+        conn.executemany("INSERT INTO meta (k, v) VALUES (?, ?)", _meta_rows(graph, activity_sha))
+        conn.executescript(_SCHEMA_V4_INDEXES); conn.commit()
     except Exception:
         conn.close()
         try: tmp.unlink()
@@ -711,7 +976,12 @@ def load_graph_from_sqlite(kb_dir: Path, include_postings: bool = False, conn: O
         if own: conn.close()
 
 
-def _apply_sqlite_delta(conn: sqlite3.Connection, removed_nids: List[int], replaced_nids: List[int], parsed_changed: List[Tuple[int, dict, dict]], unchanged_stubs: List[Tuple[str, int]], s2n: Dict[str, int], graph: dict, activity_sha: str) -> None:
+def _apply_sqlite_delta(
+    conn: sqlite3.Connection, removed_nids: List[int], replaced_nids: List[int],
+    parsed_changed: List[Tuple[int, dict, dict, str]], unchanged_stubs: List[Tuple[str, int]],
+    s2n: Dict[str, int], graph: dict, activity_sha: str, kb_root: Path,
+    living_items: Sequence[Tuple[int, str, str, str]],
+) -> None:
     if conn.in_transaction:
         conn.commit()
     conn.execute("PRAGMA journal_mode=DELETE"); conn.execute("PRAGMA synchronous=NORMAL")
@@ -720,20 +990,26 @@ def _apply_sqlite_delta(conn: sqlite3.Connection, removed_nids: List[int], repla
         for i in range(0, len(old_nids), SQL_CHUNK):
             b = old_nids[i : i + SQL_CHUNK]; conn.execute(f"DELETE FROM notes_fts WHERE rowid IN ({','.join('?' for _ in b)})", b)
         for i in range(0, len(removed_nids), SQL_CHUNK):
-            b = removed_nids[i : i + SQL_CHUNK]; conn.execute(f"DELETE FROM nodes WHERE id IN ({','.join('?' for _ in b)})", b)
+            b = removed_nids[i : i + SQL_CHUNK]
+            conn.execute(f"DELETE FROM nodes WHERE id IN ({','.join('?' for _ in b)})", b)
+            conn.execute(f"DELETE FROM node_vectors WHERE node_id IN ({','.join('?' for _ in b)})", b)
         if parsed_changed:
             fts_rows = [
                 (nid, _fts5_tokens_str(n["t_title"]), _fts5_tokens_str(n["t_desc"]), _fts5_tokens_str(n["t_body"]))
-                for nid, n, _ in parsed_changed if not n["is_stub"]
+                for nid, n, _, _ in parsed_changed if not n["is_stub"]
             ]
             if fts_rows:
                 conn.executemany("INSERT INTO notes_fts (rowid, title_tok, desc_tok, body_tok) VALUES (?, ?, ?, ?)", fts_rows)
-            bt_terms = {t for _, n, ex in parsed_changed if not n["is_stub"] for t in ex.get("bt", "").split()}
+            bt_terms = {t for _, n, ex, _ in parsed_changed if not n["is_stub"] for t in ex.get("bt", "").split()}
             df_sub = {term: int(dc) for term, dc in _query_batched(conn, "SELECT term, doc FROM notes_fts_vocab WHERE term IN ({ph})", list(bt_terms))} if bt_terms else None
-            conn.executemany("INSERT OR REPLACE INTO nodes VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [_node_db_tuple(nid, n["slug"], n, ex, df_sub) for nid, n, ex in parsed_changed])
+            conn.executemany("INSERT OR REPLACE INTO nodes VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [_node_db_tuple(nid, n["slug"], n, ex, df_sub) for nid, n, ex, _ in parsed_changed])
         if unchanged_stubs: conn.executemany("UPDATE nodes SET moved_to = ? WHERE id = ?", unchanged_stubs)
         conn.execute("DELETE FROM edges")
         conn.executemany("INSERT INTO edges (src_id, dst_id, weight, kind) VALUES (?, ?, ?, ?)", [(s2n[s], s2n[e["to"]], float(e["w"]), str(e["kind"])) for s, outs in graph["adj"].items() if s in s2n for e in outs if e["to"] in s2n])
+        vec_cnt = _sync_node_vectors_sqlite(conn, kb_root, living_items)
+        raw_cnt = _sync_raw_traces_sqlite(conn, kb_root)
+        graph["stats"]["vectors_cached"] = vec_cnt
+        graph["stats"]["raw_traces_count"] = raw_cnt
         conn.executemany("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)", _meta_rows(graph, activity_sha))
 
 
@@ -742,13 +1018,13 @@ def _assemble_graph(nodes: Dict[str, dict], adj: Dict[str, List[dict]], supersed
     n_liv = max(1, len(living))
     return {
         "version": 1, "built_at": now_iso(), "build_ms": round((time.perf_counter() - t0) * 1000, 1),
-        "stats": {"living_nodes": len(living), "stub_nodes": len(nodes) - len(living), "superseded_nodes": len(superseded), "edges_total": edges_total, "edges_by_kind": dict(kind_counts), "tree_branches": dict(Counter(n["tree_branch"] for n in living)), "pruned_activity_entries": pruned, "mined_transcripts_now": mined},
+        "stats": {"living_nodes": len(living), "stub_nodes": len(nodes) - len(living), "superseded_nodes": len(superseded), "edges_total": edges_total, "edges_by_kind": dict(kind_counts), "tree_branches": dict(Counter(n["tree_branch"] for n in living)), "pruned_activity_entries": pruned, "mined_transcripts_now": mined, "vectors_cached": 0, "raw_traces_count": 0},
         "bm25": {"n_docs": len(living), "avg_title": round(sum(n["len_title"] for n in living) / n_liv, 2), "avg_desc": round(sum(n["len_desc"] for n in living) / n_liv, 2), "avg_body": round(sum(n["len_body"] for n in living) / n_liv, 2), "df": df_map},
         "superseded": sorted(superseded), "nodes": nodes, "adj": adj,
     }
 
 
-def _open_existing_v3(dbp: Path) -> Tuple[Optional[sqlite3.Connection], Optional[Dict[str, str]], Dict[str, Tuple[int, dict, dict]], int]:
+def _open_existing_v4(dbp: Path) -> Tuple[Optional[sqlite3.Connection], Optional[Dict[str, str]], Dict[str, Tuple[int, dict, dict]], int]:
     if not dbp.is_file():
         return None, None, {}, 0
     conn: Optional[sqlite3.Connection] = None
@@ -770,8 +1046,28 @@ def _open_existing_v3(dbp: Path) -> Tuple[Optional[sqlite3.Connection], Optional
         return None, None, {}, 0
 
 
+_open_existing_v3 = _open_existing_v4
+
+
+def _collect_emb_texts_for_slugs(
+    kb_root: Path, paths_by_slug: Dict[str, Path], nodes: Dict[str, dict], extras: Dict[str, dict],
+    seed_texts: Optional[Dict[str, str]] = None,
+) -> Dict[str, str]:
+    out = dict(seed_texts or {})
+    for slug, nd in nodes.items():
+        if nd.get("is_stub") or slug in out:
+            continue
+        p = paths_by_slug.get(slug) or (kb_root / nd["rel"])
+        try:
+            _, _, emb_t = _parse_note_file(p, kb_root, p.read_bytes(), p.stat(), slug)
+            out[slug] = emb_t
+        except OSError:
+            continue
+    return out
+
+
 def build_brain_graph(kb_dir: Path, prune: bool = False, mine_transcripts: Optional[bool] = None) -> dict:
-    """Build or incrementally update .dream/brain.db (Schema v3 FTS5) from $KB_DIR markdown notes."""
+    """Build or incrementally update .dream/brain.db (Schema v4 FTS5 + vectors + L0 raw_traces) from $KB_DIR."""
     t0, kb_dir = time.perf_counter(), Path(kb_dir)
     kb_root = kb_dir.expanduser().resolve()
     seen_slugs, slug_paths = set(), []
@@ -802,9 +1098,10 @@ def build_brain_graph(kb_dir: Path, prune: bool = False, mine_transcripts: Optio
     dbp = db_path(kb_dir)
 
     with file_lock(dbp.with_name(f".{DB_FILENAME}.lock")):
-        conn, meta, db_by_slug, max_nid = _open_existing_v3(dbp)
+        conn, meta, db_by_slug, max_nid = _open_existing_v4(dbp)
         try:
             verify_sha, unchanged, changed_specs, cur_slugs = len(slug_paths) <= 200, [], [], set()
+            paths_by_slug = {slug: p for p, slug in slug_paths}
             if conn is not None:
                 for p, slug in slug_paths:
                     cur_slugs.add(slug)
@@ -828,26 +1125,40 @@ def build_brain_graph(kb_dir: Path, prune: bool = False, mine_transcripts: Optio
             use_inc = conn is not None and meta is not None and (len(changed_specs) + len(removed)) <= max(15, len(slug_paths) // 4)
 
             if use_inc and conn is not None and meta is not None:
-                if not changed_specs and not removed and meta.get("activity_sha256", "") == activity_sha:
+                emb_cfg = get_embed_config(kb_root)
+                need_vec = False
+                if emb_cfg["provider"] != "off":
+                    living_unchanged = [db_by_slug[s][0] for s in unchanged if not db_by_slug[s][1].get("is_stub")]
+                    try:
+                        cached_cnt = conn.execute("SELECT COUNT(*) FROM node_vectors WHERE model = ?", (emb_cfg["model"],)).fetchone()[0]
+                        need_vec = cached_cnt < len(living_unchanged)
+                    except sqlite3.Error:
+                        need_vec = True
+                if not changed_specs and not removed and meta.get("activity_sha256", "") == activity_sha and not need_vec:
+                    if conn.in_transaction:
+                        conn.commit()
+                    raw_cnt = _sync_raw_traces_sqlite(conn, kb_root)
                     if conn.in_transaction:
                         conn.commit()
                     hydrate = len(slug_paths) <= 200
                     if (g := load_graph_from_sqlite(kb_dir, include_postings=hydrate, conn=conn)) is not None:
                         g["build_ms"] = round((time.perf_counter() - t0) * 1000, 1)
-                        g["stats"].update({"pruned_activity_entries": pruned_count, "mined_transcripts_now": mined_now})
+                        g["stats"].update({"pruned_activity_entries": pruned_count, "mined_transcripts_now": mined_now, "raw_traces_count": raw_cnt})
                         return g
                 nodes = {s: db_by_slug[s][1] for s in unchanged}
                 extras = {s: db_by_slug[s][2] for s in unchanged}
                 s2n = {s: db_by_slug[s][0] for s in unchanged}
-                parsed_changed = []
+                parsed_changed, emb_seed = [], {}
                 for p, slug, raw_b, st in changed_specs:
-                    nd, ex, _ = _parse_note_file(p, kb_root, raw_b, st, slug)
+                    nd, ex, emb_t = _parse_note_file(p, kb_root, raw_b, st, slug)
                     nid = db_by_slug[slug][0] if slug in db_by_slug else (max_nid := max_nid + 1)
-                    nodes[slug], extras[slug], s2n[slug] = nd, ex, nid
-                    parsed_changed.append((nid, nd, ex))
+                    nodes[slug], extras[slug], s2n[slug], emb_seed[slug] = nd, ex, nid, emb_t
+                    parsed_changed.append((nid, nd, ex, emb_t))
                 adj, superseded, kind_counts, edges_total = _build_edges_and_superseded(nodes, extras, activity)
                 graph = _assemble_graph(nodes, adj, superseded, kind_counts, edges_total, {}, pruned_count, mined_now, t0)
-                _apply_sqlite_delta(conn, [db_by_slug[s][0] for s in removed], [db_by_slug[s][0] for _, s, _, _ in changed_specs if s in db_by_slug], parsed_changed, [(nodes[s]["moved_to"], s2n[s]) for s in unchanged if nodes[s]["is_stub"]], s2n, graph, activity_sha)
+                all_emb = _collect_emb_texts_for_slugs(kb_root, paths_by_slug, nodes, extras, emb_seed) if emb_cfg["provider"] != "off" else emb_seed
+                living_items = [(s2n[s], s, str(extras[s].get("embed_hash", "")), all_emb.get(s, "")) for s, n in nodes.items() if not n.get("is_stub") and s in s2n]
+                _apply_sqlite_delta(conn, [db_by_slug[s][0] for s in removed], [db_by_slug[s][0] for _, s, _, _ in changed_specs if s in db_by_slug], parsed_changed, [(nodes[s]["moved_to"], s2n[s]) for s in unchanged if nodes[s]["is_stub"]], s2n, graph, activity_sha, kb_root, living_items)
                 if len(slug_paths) <= 200 and (hyd := load_graph_from_sqlite(kb_dir, include_postings=True, conn=conn)) is not None:
                     hyd["build_ms"] = graph["build_ms"]
                     return hyd
@@ -855,15 +1166,15 @@ def build_brain_graph(kb_dir: Path, prune: bool = False, mine_transcripts: Optio
         finally:
             if conn is not None: conn.close()
 
-        nodes, extras = {}, {}
+        nodes, extras, emb_texts = {}, {}, {}
         for p, slug in slug_paths:
-            try: nd, ex, _ = _parse_note_file(p, kb_root, p.read_bytes(), p.stat(), slug)
+            try: nd, ex, emb_t = _parse_note_file(p, kb_root, p.read_bytes(), p.stat(), slug)
             except OSError: continue
-            nodes[slug], extras[slug] = nd, ex
+            nodes[slug], extras[slug], emb_texts[slug] = nd, ex, emb_t
         adj, superseded, kind_counts, edges_total = _build_edges_and_superseded(nodes, extras, activity)
         df = Counter(t for n in nodes.values() if not n["is_stub"] for t in (set(n["t_title"]) | set(n["t_desc"]) | set(n["t_body"])))
         graph = _assemble_graph(nodes, adj, superseded, kind_counts, edges_total, dict(df), pruned_count, mined_now, t0)
-        save_graph_sqlite(kb_dir, graph, extras=extras, activity_sha=activity_sha)
+        save_graph_sqlite(kb_dir, graph, extras=extras, activity_sha=activity_sha, emb_texts=emb_texts)
         legacy_gp = kb_dir / ".dream" / "brain_graph.json"
         if legacy_gp.is_file():
             try:
@@ -1082,13 +1393,81 @@ def _spread_and_score(top_seeds: List[Tuple[str, float]], nodes: Dict[str, dict]
     return scored
 
 
-def _recall_sqlite_seed_first(kb_dir: Path, query: str, q_low: str, unique_q: List[str], synonym_groups: Sequence[Sequence[str]], scope_branch: Optional[str], hops: int, alpha: float, activity: dict, now: datetime.datetime, conn: Optional[sqlite3.Connection] = None) -> Optional[Tuple[List[dict], int, Set[str]]]:
+def _search_dense_vectors_sqlite(
+    conn: sqlite3.Connection, kb_dir: Path, query: str, scope_branch: Optional[str], *, top_k: int = 12,
+) -> Tuple[Dict[str, float], Dict[str, float]]:
+    """Query cached float32 vectors in brain.db; strict timeout & fail-open to empty dicts."""
+    cfg = get_embed_config(kb_dir)
+    if cfg["provider"] == "off" or not cfg["model"]:
+        return {}, {}
+    try:
+        rows = conn.execute(
+            "SELECT n.slug, n.tree_branch, v.dim, v.vec FROM node_vectors v "
+            "JOIN nodes n ON n.id = v.node_id WHERE n.is_stub = 0 AND v.model = ?",
+            (cfg["model"],),
+        ).fetchall()
+    except sqlite3.Error:
+        return {}, {}
+    if not rows:
+        return {}, {}
+    try:
+        qvecs = embed_texts([query], cfg, timeout_sec=max(0.10, cfg["timeout_ms"] / 1000.0))
+        packed = _pack_f32_norm(qvecs[0]) if qvecs else None
+    except Exception as exc:
+        print(f"[agent-dream-brain] warning: dense query skipped ({exc})", file=sys.stderr)
+        return {}, {}
+    if packed is None:
+        return {}, {}
+    q_dim, q_bytes = packed
+    scored: List[Tuple[float, str, float]] = []
+    if _np is not None:
+        valid = [(str(sl), str(br), bytes(vb)) for sl, br, dm, vb in rows if int(dm) == q_dim]
+        if valid:
+            q_arr = _np.frombuffer(q_bytes, dtype="<f4")
+            mat = _np.vstack([_np.frombuffer(vb, dtype="<f4") for _, _, vb in valid])
+            sims = mat @ q_arr
+            for (sl, br, _), cos_raw in zip(valid, sims.tolist()):
+                cos = float(cos_raw)
+                if cos < 0.45:
+                    continue
+                eff = max(0.0, (cos - 0.35) / 0.65) * 1.8
+                if scope_branch:
+                    eff *= 1.08 if br == scope_branch else (0.90 if br.startswith("projects/") else 1.0)
+                scored.append((eff, sl, round(cos, 3)))
+    else:
+        q_arr = array("f")
+        q_arr.frombytes(q_bytes)
+        for sl, br, dm, vb in rows:
+            if int(dm) != q_dim:
+                continue
+            v_arr = array("f")
+            v_arr.frombytes(vb)
+            cos = sum(a * b for a, b in zip(v_arr, q_arr))
+            if cos < 0.45:
+                continue
+            eff = max(0.0, (cos - 0.35) / 0.65) * 1.8
+            if scope_branch:
+                eff *= 1.08 if br == scope_branch else (0.90 if br.startswith("projects/") else 1.0)
+            scored.append((eff, str(sl), round(cos, 3)))
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    top = scored[:top_k]
+    return {sl: round(eff, 4) for eff, sl, _ in top}, {sl: cos for _, sl, cos in top}
+
+
+def _recall_sqlite_seed_first(
+    kb_dir: Path, query: str, q_low: str, unique_q: List[str], synonym_groups: Sequence[Sequence[str]],
+    scope_branch: Optional[str], hops: int, alpha: float, activity: dict, now: datetime.datetime,
+    conn: Optional[sqlite3.Connection] = None,
+) -> Optional[Tuple[List[dict], int, Set[str], str]]:
     own, conn = conn is None, conn if conn is not None else _open_ro_db(db_path(kb_dir))
     if conn is None: return None
     try:
         if (meta := _read_schema_meta(conn)) is None: return None
         bm25_meta, superseded_set = json.loads(meta.get("bm25_meta", "{}")), set(json.loads(meta.get("superseded", "[]")))
         n_docs = max(1, safe_int(bm25_meta.get("n_docs"), 1))
+        dense_seeds, sem_cos = _search_dense_vectors_sqlite(conn, kb_dir, query, scope_branch, top_k=12)
+        hybrid_mode = "hybrid+bm25+dense" if dense_seeds else "bm25"
+
         q_set, cand_terms = set(unique_q), set(unique_q)
         for grp in synonym_groups:
             if any(_term_matches_query(t, query, q_low, q_set) for t in grp):
@@ -1098,32 +1477,32 @@ def _recall_sqlite_seed_first(kb_dir: Path, query: str, q_low: str, unique_q: Li
             if int(doc_cnt) > 0:
                 df_map[term] = int(doc_cnt)
         active_terms = sorted(df_map, key=lambda t: (df_map[t], t))
-        if not active_terms:
-            return [], n_docs, set(unique_q)
 
         cand_nids: Set[int] = set()
-        for i in range(0, len(active_terms), _FTS5_MATCH_CHUNK):
-            expr = _fts5_match_expr(active_terms[i : i + _FTS5_MATCH_CHUNK])
-            if not expr:
-                continue
-            for (rid,) in conn.execute(
-                "SELECT rowid FROM notes_fts WHERE notes_fts MATCH ? ORDER BY bm25(notes_fts, 3.2, 2.0, 1.0) LIMIT ?",
-                (expr, _FTS5_CANDIDATE_LIMIT),
-            ):
-                cand_nids.add(int(rid))
-        if not cand_nids:
-            return [], n_docs, set(unique_q)
+        if active_terms:
+            for i in range(0, len(active_terms), _FTS5_MATCH_CHUNK):
+                expr = _fts5_match_expr(active_terms[i : i + _FTS5_MATCH_CHUNK])
+                if not expr:
+                    continue
+                for (rid,) in conn.execute(
+                    "SELECT rowid FROM notes_fts WHERE notes_fts MATCH ? ORDER BY bm25(notes_fts, 3.2, 2.0, 1.0) LIMIT ?",
+                    (expr, _FTS5_CANDIDATE_LIMIT),
+                ):
+                    cand_nids.add(int(rid))
+        if not cand_nids and not dense_seeds:
+            return [], n_docs, set(unique_q), hybrid_mode
 
         posts_by_nid: Dict[int, Tuple[Dict[str, int], Dict[str, int], Dict[str, int]]] = {}
-        col_idx = {"title_tok": 0, "desc_tok": 1, "body_tok": 2}
-        for term, doc, col, cnt in _query_batched(
-            conn,
-            "SELECT term, doc, col, COUNT(*) FROM notes_fts_inst WHERE term IN ({ph}) GROUP BY term, doc, col",
-            active_terms,
-        ):
-            nid_i = int(doc)
-            if nid_i in cand_nids and (ci := col_idx.get(col)) is not None:
-                posts_by_nid.setdefault(nid_i, ({}, {}, {}))[ci][term] = int(cnt)
+        if active_terms and cand_nids:
+            col_idx = {"title_tok": 0, "desc_tok": 1, "body_tok": 2}
+            for term, doc, col, cnt in _query_batched(
+                conn,
+                "SELECT term, doc, col, COUNT(*) FROM notes_fts_inst WHERE term IN ({ph}) GROUP BY term, doc, col",
+                active_terms,
+            ):
+                nid_i = int(doc)
+                if nid_i in cand_nids and (ci := col_idx.get(col)) is not None:
+                    posts_by_nid.setdefault(nid_i, ({}, {}, {}))[ci][term] = int(cnt)
 
         seed_nodes, n2s, s2n = {}, {}, {}
         lite_sql = "SELECT id, slug, tree_branch, is_stub, len_title, len_desc, len_body FROM nodes"
@@ -1131,10 +1510,26 @@ def _recall_sqlite_seed_first(kb_dir: Path, query: str, q_low: str, unique_q: Li
             nid_i = int(nid); n2s[nid_i], s2n[slug] = slug, nid_i
             tt, td, tb = posts_by_nid.get(nid_i, ({}, {}, {}))
             seed_nodes[slug] = {"slug": slug, "tree_branch": br, "is_stub": bool(is_stub), "len_title": int(lt), "len_desc": int(ld), "len_body": int(lb), "t_title": tt, "t_desc": td, "t_body": tb}
+        if dense_seeds:
+            missing_dense = [s for s in dense_seeds if s not in s2n]
+            for nid, slug, br, is_stub, lt, ld, lb in _query_batched(conn, lite_sql + " WHERE slug IN ({ph})", missing_dense):
+                nid_i = int(nid); n2s[nid_i], s2n[slug] = slug, nid_i
 
         bm25 = {"n_docs": n_docs, "avg_title": safe_float(bm25_meta.get("avg_title"), 5.0), "avg_desc": safe_float(bm25_meta.get("avg_desc"), 20.0), "avg_body": safe_float(bm25_meta.get("avg_body"), 100.0), "df": df_map}
-        top_seeds, matched_terms, triggered_syn = _score_seeds(query, q_low, unique_q, seed_nodes, bm25, synonym_groups, scope_branch)
-        if not top_seeds: return [], n_docs, set(unique_q)
+        top_seeds, matched_terms, triggered_syn = _score_seeds(query, q_low, unique_q, seed_nodes, bm25, synonym_groups, scope_branch) if seed_nodes else ([], {}, [])
+        if dense_seeds:
+            seed_map = dict(top_seeds)
+            bm_rank = {s: idx for idx, (s, _) in enumerate(top_seeds, 1)}
+            dn_rank = {s: idx for idx, s in enumerate(dense_seeds, 1)}
+            for sl in set(seed_map) | set(dense_seeds):
+                if sl not in s2n:
+                    continue
+                bv, dv = seed_map.get(sl, 0.0), dense_seeds.get(sl, 0.0)
+                rrf = (1.0 / (20 + bm_rank[sl]) if sl in bm_rank else 0.0) + (1.0 / (20 + dn_rank[sl]) if sl in dn_rank else 0.0)
+                seed_map[sl] = max(bv, dv) + 0.25 * min(bv, dv) + 1.2 * rrf
+            top_seeds = sorted(seed_map.items(), key=lambda x: -x[1])[:12]
+        if not top_seeds:
+            return [], n_docs, set(unique_q), hybrid_mode
 
         seed_nids = [s2n[s] for s, _ in top_seeds if s in s2n]
         reached, frontier_nids, fetched, adj_by_id = set(seed_nids), set(seed_nids), set(), defaultdict(list)
@@ -1163,7 +1558,7 @@ def _recall_sqlite_seed_first(kb_dir: Path, query: str, q_low: str, unique_q: Li
         for r in _query_batched(conn, f"SELECT {_NODE_COLS} FROM nodes WHERE slug IN ({{ph}})", [s for s in stub_mt if s not in full_nodes]):
             nd = _row_to_node(r); n2s[int(r[0])], full_nodes[nd["slug"]] = nd["slug"], nd
         adj = {n2s[si]: [{"to": n2s[di], "w": w, "kind": k} for di, w, k in outs if di in n2s] for si, outs in adj_by_id.items() if si in n2s}
-        return _spread_and_score(top_seeds, full_nodes, _merge_hyperedges(adj, dyn_edges), superseded_set, activity, matched_terms, {}, q_low, alpha, hops, now), n_docs, q_exp
+        return _spread_and_score(top_seeds, full_nodes, _merge_hyperedges(adj, dyn_edges), superseded_set, activity, matched_terms, sem_cos, q_low, alpha, hops, now), n_docs, q_exp, hybrid_mode
     except (sqlite3.Error, json.JSONDecodeError, ValueError):
         return None
     finally:
@@ -1240,12 +1635,126 @@ def _collect_next_clues_sqlite(
         return []
 
 
+def search_raw_traces(
+    kb_dir: Path, query: str, *, top_k: int = 5, since: str = "", until: str = "",
+    conn: Optional[sqlite3.Connection] = None,
+) -> List[Dict[str, Any]]:
+    """Zero-token deterministic Z-Mem L0 search over indexed raw transcript turns."""
+    q_toks = list(dict.fromkeys(tokenize(query)))
+    expr = _fts5_match_expr(q_toks)
+    if not expr:
+        return []
+    since_d, until_d = _parse_iso_date_arg(since, "since"), _parse_iso_date_arg(until, "until")
+    own, conn = conn is None, conn if conn is not None else _open_ro_db(db_path(kb_dir))
+    if conn is None:
+        return []
+    try:
+        rows = conn.execute(
+            "SELECT r.id, r.file, r.turn_id, r.role, r.trust, r.sent_date, r.project_hint, r.snippet, "
+            "bm25(raw_traces_fts) AS rank "
+            "FROM raw_traces_fts JOIN raw_traces r ON r.id = raw_traces_fts.rowid "
+            "WHERE raw_traces_fts MATCH ? ORDER BY rank LIMIT ?",
+            (expr, max(10, top_k * 4)),
+        ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for _id, fn, turn, role, trust, sdate, _phint, snip, rank in rows:
+            if (since_d or until_d) and not _matches_date_window(str(sdate or ""), since_d, until_d):
+                continue
+            tw = _EVIDENCE_TRUST_WEIGHTS.get(str(trust), 0.85)
+            out.append({
+                "file": str(fn), "turn": str(turn), "role": str(role), "trust": str(trust),
+                "sent_at": str(sdate), "via_slug": "*", "score": round(max(0.1, -float(rank)) * tw, 3),
+                "text": str(snip),
+            })
+            if len(out) >= max(1, top_k):
+                break
+        return out
+    except sqlite3.Error:
+        return []
+    finally:
+        if own: conn.close()
+
+
+def _conditional_rerank(
+    kb_dir: Path, query: str, candidates: List[Dict[str, Any]], hybrid_mode: str, *, rerank: bool = False,
+) -> Tuple[List[Dict[str, Any]], str]:
+    if not rerank or len(candidates) < 3:
+        return candidates, hybrid_mode
+    cfg = get_rerank_config(kb_dir)
+    if cfg["provider"] not in ("llm", "http") or not cfg["url"]:
+        return candidates, hybrid_mode
+    close_gap = (candidates[0]["score"] - candidates[1]["score"]) < 0.25
+    zero_lex = candidates[0].get("seed_score", 0.0) == 0.0
+    if not (close_gap or zero_lex or hybrid_mode == "hybrid+bm25+dense"):
+        return candidates, hybrid_mode
+    top_slice = [dict(c) for c in candidates[:10]]
+    tail = candidates[10:]
+    tmo = max(0.2, min(3.0, cfg["timeout_ms"] / 1000.0))
+    headers = {"Content-Type": "application/json", "User-Agent": "agent-dream/1.0"}
+    if cfg["api_key"]:
+        headers["Authorization"] = f"Bearer {cfg['api_key']}"
+    try:
+        import urllib.parse
+        parsed = urllib.parse.urlparse(cfg["url"])
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return candidates, hybrid_mode
+        scores_by_idx: Dict[int, float] = {}
+        if cfg["provider"] == "http":
+            docs = [f"{c['slug']} ({c['type']}): {str(c.get('description') or '')[:160]}" for c in top_slice]
+            payload = {"model": cfg["model"], "query": query, "documents": docs}
+            req = urllib.request.Request(cfg["url"], data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=tmo) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            for r in (data.get("results") if isinstance(data, dict) else []) or []:
+                if isinstance(r, dict) and isinstance(r.get("index"), int):
+                    scores_by_idx[int(r["index"])] = max(0.0, min(1.0, float(r.get("relevance_score", 0.0))))
+        else:
+            listing = "\n".join(f"{i}. [{c['slug']}] ({c['type']}): {str(c.get('description') or '')[:140]}" for i, c in enumerate(top_slice))
+            prompt = (
+                "Score relevance (0.0 to 1.0) of each memory note to the user query. "
+                "Return ONLY JSON {\"scores\": {\"0\": 0.9, ...}}.\n"
+                f"Query: {query}\nNotes:\n{listing}"
+            )
+            payload = {
+                "model": cfg["model"],
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": False,
+                "max_tokens": 160,
+                "temperature": 0.0,
+            }
+            req = urllib.request.Request(cfg["url"], data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=tmo) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            txt = data["choices"][0]["message"]["content"]
+            m_obj = re.search(r"\{[\s\S]*\}", txt)
+            parsed_scores = json.loads(m_obj.group(0)) if m_obj else {}
+            raw_map = parsed_scores.get("scores", parsed_scores) if isinstance(parsed_scores, dict) else {}
+            if isinstance(raw_map, dict):
+                for k, v in raw_map.items():
+                    with __import__("contextlib").suppress(TypeError, ValueError):
+                        scores_by_idx[int(k)] = max(0.0, min(1.0, float(v)))
+        if not scores_by_idx:
+            return candidates, hybrid_mode
+        max_orig = max(1e-6, max(float(c["score"]) for c in top_slice))
+        for i, c in enumerate(top_slice):
+            if i in scores_by_idx:
+                orig_n = float(c["score"]) / max_orig
+                rr = scores_by_idx[i]
+                c["rerank_score"] = round(rr, 3)
+                c["score"] = round(max_orig * (0.55 * orig_n + 0.45 * rr), 3)
+        top_slice.sort(key=lambda x: (-x["score"], -x.get("seed_score", 0.0), x["slug"]))
+        return top_slice + tail, (f"{hybrid_mode}+rerank" if "+rerank" not in hybrid_mode else hybrid_mode)
+    except Exception:
+        return candidates, hybrid_mode
+
+
 def recall_memories(
     kb_dir: Path, query: str, cwd: str = "", top_k: int = DEFAULT_TOP_K, threshold: float = DEFAULT_THRESHOLD,
     alpha: float = DEFAULT_ALPHA, hops: int = DEFAULT_HOPS, graph: Optional[dict] = None, now: Optional[datetime.datetime] = None,
     auto_build: bool = True, conn: Optional[sqlite3.Connection] = None, activity: Optional[dict] = None,
     synonym_groups: Optional[List[List[str]]] = None, project_map: Optional[Dict[str, str]] = None,
     since: str = "", until: str = "", relative_prune: float = RELATIVE_PRUNE_RATIO,
+    rerank: bool = False, include_raw_fallback: bool = True,
 ) -> dict:
     _ = graph
     since_d = _parse_iso_date_arg(since, "since")
@@ -1256,10 +1765,10 @@ def recall_memories(
 
     t0, kb_dir = time.perf_counter(), Path(kb_dir)
     now, unique_q = now or datetime.datetime.now().astimezone(), list(dict.fromkeys(tokenize(query)))
-    empty = lambda scope=None, toks=None: {
-        "query": query, "tokens": toks or [], "scope_branch": scope, "hybrid_mode": "bm25", "threshold": threshold,
-        "date_filter": date_filter, "activated": [], "next_clues": [], "below_gate_top": None,
-        "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
+    empty = lambda scope=None, toks=None, mode="bm25", raw_hits=None: {
+        "query": query, "tokens": toks or [], "scope_branch": scope, "hybrid_mode": mode, "threshold": threshold,
+        "date_filter": date_filter, "activated": [], "next_clues": [], "raw_trace_hits": raw_hits or [],
+        "below_gate_top": None, "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
     }
     if not query or not query.strip(): return empty()
 
@@ -1271,13 +1780,17 @@ def recall_memories(
         if tdir.startswith("projects/"): scope_branch = f"projects/{proj}"
 
     scored: Optional[List[dict]] = None
-    sql_n_docs, sql_excluded = 0, set(unique_q)
+    sql_n_docs, sql_excluded, hybrid_mode = 0, set(unique_q), "bm25"
     own_conn, ro_conn = conn is None, conn
+    raw_trace_hits: List[Dict[str, Any]] = []
     try:
         if ro_conn is None and db_path(kb_dir).is_file():
             ro_conn = _open_ro_db(db_path(kb_dir))
         if ro_conn is not None and (sr := _recall_sqlite_seed_first(kb_dir, query, q_low, unique_q, syn_groups, scope_branch, hops, alpha, act, now, conn=ro_conn)) is not None:
-            scored, sql_n_docs, sql_excluded = sr
+            if len(sr) == 4:
+                scored, sql_n_docs, sql_excluded, hybrid_mode = sr
+            else:
+                scored, sql_n_docs, sql_excluded = sr
         if scored is None:
             if not auto_build:
                 return empty(scope=scope_branch, toks=unique_q)
@@ -1290,13 +1803,20 @@ def recall_memories(
                     own_conn = True
                 ro_conn = _open_ro_db(db_path(kb_dir))
             if ro_conn is not None and (sr := _recall_sqlite_seed_first(kb_dir, query, q_low, unique_q, syn_groups, scope_branch, hops, alpha, act, now, conn=ro_conn)) is not None:
-                scored, sql_n_docs, sql_excluded = sr
+                if len(sr) == 4:
+                    scored, sql_n_docs, sql_excluded, hybrid_mode = sr
+                else:
+                    scored, sql_n_docs, sql_excluded = sr
         if not scored:
-            return empty(scope=scope_branch, toks=unique_q)
+            if include_raw_fallback and ro_conn is not None:
+                raw_trace_hits = search_raw_traces(kb_dir, query, top_k=3, since=since, until=until, conn=ro_conn)
+            return empty(scope=scope_branch, toks=unique_q, mode=hybrid_mode, raw_hits=raw_trace_hits)
 
         if date_filter:
             scored = [it for it in scored if _matches_date_window(str(it.get("valid_from") or ""), since_d, until_d)]
         passed = [it for it in scored if it["score"] >= threshold]
+        if passed:
+            passed, hybrid_mode = _conditional_rerank(kb_dir, query, passed, hybrid_mode, rerank=rerank)
         if passed and relative_prune > 0:
             cutoff = passed[0]["score"] * relative_prune
             activated = [
@@ -1306,6 +1826,8 @@ def recall_memories(
         else:
             activated = passed[:top_k]
         below = scored[0] if (not activated and scored) else None
+        if not activated and include_raw_fallback and ro_conn is not None:
+            raw_trace_hits = search_raw_traces(kb_dir, query, top_k=3, since=since, until=until, conn=ro_conn)
         act_slugs = [str(it["slug"]) for it in activated]
         next_clues = _collect_next_clues_sqlite(ro_conn, act_slugs, sql_excluded, sql_n_docs) if (act_slugs and ro_conn is not None and sql_n_docs >= 2) else []
     finally:
@@ -1313,9 +1835,9 @@ def recall_memories(
             ro_conn.close()
 
     return {
-        "query": query, "tokens": unique_q, "scope_branch": scope_branch, "hybrid_mode": "bm25",
+        "query": query, "tokens": unique_q, "scope_branch": scope_branch, "hybrid_mode": hybrid_mode,
         "threshold": threshold, "date_filter": date_filter, "activated": activated,
-        "next_clues": next_clues,
+        "next_clues": next_clues, "raw_trace_hits": raw_trace_hits,
         "below_gate_top": ({"slug": below["slug"], "score": below["score"]} if below else None),
         "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
     }
@@ -1503,10 +2025,37 @@ def recall_evidence(
     max_snippets: int = DEFAULT_EVIDENCE_SNIPPETS,
     max_chars: int = DEFAULT_EVIDENCE_MAX_CHARS,
     conn: Optional[sqlite3.Connection] = None,
+    since: str = "",
+    until: str = "",
 ) -> dict:
-    """Scoped lexical drill-down into sanitized archived transcripts linked by a note (and optional 1-hop neighbors)."""
+    """Scoped lexical drill-down into archived transcripts linked by a note, or L0 global trace search if slug is empty/'*'."""
     t0 = time.perf_counter()
     kb_root = Path(kb_dir).expanduser().resolve()
+    limit_n = max(1, min(MAX_EVIDENCE_SNIPPETS, int(max_snippets)))
+    if not isinstance(slug, str) or "\x00" in slug:
+        raise ValueError("Invalid slug: must be a string.")
+    if slug.strip() in ("", "*"):
+        q_clean = query.strip() if isinstance(query, str) else ""
+        if not q_clean:
+            raise ValueError("query is required for cross-transcript L0 evidence search (slug='' or '*').")
+        if conn is None and not db_path(kb_root).is_file():
+            build_brain_graph(kb_root)
+        raw_hits = search_raw_traces(kb_root, q_clean, top_k=limit_n, since=since, until=until, conn=conn)
+        chosen: List[Dict[str, Any]] = []
+        used = 0
+        char_budget = max(500, min(6000, int(max_chars)))
+        for h in raw_hits:
+            tl = len(h["text"])
+            if chosen and used + tl > char_budget:
+                continue
+            chosen.append(h)
+            used += tl
+        scanned = [{"file": fn, "via_slug": "*", "primary": True} for fn in sorted({str(h["file"]) for h in chosen})]
+        return {
+            "slug": "*", "query": q_clean, "include_neighbors": False, "l0_mode": True,
+            "transcripts_scanned": scanned, "snippets": chosen,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
+        }
     graph = load_or_build_graph(kb_root, conn=conn) if (conn is not None or db_path(kb_root).is_file()) else {"nodes": {}, "adj": {}}
     nodes, adj = graph.get("nodes") or {}, graph.get("adj") or {}
     resolved_slug, note_path = _resolve_kb_note_safe(kb_root, slug, nodes)
@@ -1660,7 +2209,7 @@ def run_claude_hook(kb_dir: Path, payload: dict, top_k: int = DEFAULT_TOP_K, pri
     if len(prompt) < 4 or prompt.startswith("/") or any(m in prompt for m in _SELF_DISTILL_MARKERS): return None
     if not db_path(kb_dir).is_file(): return None
 
-    res = recall_memories(kb_dir, prompt, cwd=str(payload.get("cwd") or ""), top_k=top_k, threshold=neighbor_threshold, auto_build=False)
+    res = recall_memories(kb_dir, prompt, cwd=str(payload.get("cwd") or ""), top_k=top_k, threshold=neighbor_threshold, auto_build=False, rerank=False, include_raw_fallback=False)
     items = res.get("activated") or []
     if not items or items[0]["score"] < primary_threshold: return None
     try: kb_disp = "~/" + Path(kb_dir).expanduser().resolve().relative_to(Path.home().resolve()).as_posix()
@@ -1680,7 +2229,7 @@ def run_claude_hook(kb_dir: Path, payload: dict, top_k: int = DEFAULT_TOP_K, pri
 
 
 # --- Offline Evaluation & CLI ---
-def eval_recall(kb_dir: Path, eval_file: Optional[Path] = None, default_top_k: int = 5, threshold: float = DEFAULT_THRESHOLD, alpha: float = DEFAULT_ALPHA, hops: int = DEFAULT_HOPS) -> Dict[str, Any]:
+def eval_recall(kb_dir: Path, eval_file: Optional[Path] = None, default_top_k: int = 5, threshold: float = DEFAULT_THRESHOLD, alpha: float = DEFAULT_ALPHA, hops: int = DEFAULT_HOPS, rerank: bool = False) -> Dict[str, Any]:
     ef = eval_file if eval_file is not None else (Path(kb_dir) / ".dream" / "eval" / "recall.jsonl")
     if not ef.is_file(): return {"cases": 0, "skipped": "no-eval-file", "eval_file": str(ef)}
     try: raw_text = ef.read_text(encoding="utf-8", errors="replace")
@@ -1698,22 +2247,26 @@ def eval_recall(kb_dir: Path, eval_file: Optional[Path] = None, default_top_k: i
             cases.append({"query": q, "expected": exp, "cwd": str(obj.get("cwd") or ""), "top_k": max(1, default_top_k if (tk_r is None or isinstance(tk_r, bool)) else safe_int(tk_r, default_top_k))})
     if not cases: return {"cases": 0, "skipped": "empty-eval-file", "eval_file": str(ef)}
 
-    conn, act, syns, pmap = _open_ro_db(db_path(kb_dir)), load_activity(kb_dir), load_synonyms(kb_dir), load_project_map(kb_dir)
+    conn, act, syns, pmap = _open_ro_db(db_path(kb_dir)), load_activity(kb_dir, readonly=True), load_synonyms(kb_dir), load_project_map(kb_dir)
     hit1 = hit3 = hit5 = misses_count = 0
-    rr_sum, misses = 0.0, []
+    rr_sum, misses, non_top1 = 0.0, [], []
     try:
         for c in cases:
-            res = recall_memories(kb_dir, c["query"], c["cwd"], c["top_k"], threshold, alpha, hops, conn=conn, activity=act, synonym_groups=syns, project_map=pmap)
+            res = recall_memories(kb_dir, c["query"], c["cwd"], c["top_k"], threshold, alpha, hops, conn=conn, activity=act, synonym_groups=syns, project_map=pmap, rerank=rerank, include_raw_fallback=False)
             got = [str(it.get("slug") or "") for it in (res.get("activated") or [])]
             if (rank := next((idx for idx, slug in enumerate(got, 1) if slug in set(c["expected"])), 0)) > 0:
                 rr_sum += 1.0 / rank; hit1 += rank <= 1; hit3 += rank <= 3; hit5 += rank <= 5
+                if rank > 1 and len(non_top1) < 20:
+                    non_top1.append({"rank": rank, "query": c["query"], "expected": c["expected"], "got_top3": got[:3]})
             else:
                 misses_count += 1
-                if len(misses) < 20: misses.append({"query": c["query"], "expected": c["expected"], "got_top3": got[:3]})
+                item = {"query": c["query"], "expected": c["expected"], "got_top3": got[:3], "below_gate_top": res.get("below_gate_top")}
+                if len(misses) < 20: misses.append(item)
+                if len(non_top1) < 20: non_top1.append({"rank": 0, **item})
     finally:
         if conn is not None: conn.close()
     n = len(cases)
-    return {"eval_file": str(ef), "cases": n, "hit_at_1": round(hit1 / n, 4), "hit_at_3": round(hit3 / n, 4), "hit_at_5": round(hit5 / n, 4), "mrr": round(rr_sum / n, 4), "misses_count": misses_count, "misses": misses}
+    return {"eval_file": str(ef), "cases": n, "hit_at_1": round(hit1 / n, 4), "hit_at_3": round(hit3 / n, 4), "hit_at_5": round(hit5 / n, 4), "mrr": round(rr_sum / n, 4), "misses_count": misses_count, "misses": misses, "non_top1": non_top1}
 
 
 def print_recall_human(res: dict, explain: bool = False) -> None:
@@ -1767,10 +2320,10 @@ def parse_args(argv: Sequence[str]) -> Any:
     p_b = sub.add_parser("build")
     p_b.add_argument("--prune", action="store_true"); p_b.add_argument("--mine-transcripts", action="store_true", default=None)
     p_r = sub.add_parser("recall"); p_r.add_argument("query")
-    for flag, kw in (("--cwd", {"default": ""}), ("--top-k", {"type": int, "default": DEFAULT_TOP_K}), ("--threshold", {"type": float, "default": DEFAULT_THRESHOLD}), ("--alpha", {"type": float, "default": DEFAULT_ALPHA}), ("--hops", {"type": int, "default": DEFAULT_HOPS}), ("--since", {"default": ""}), ("--until", {"default": ""}), ("--explain", {"action": "store_true"}), ("--json", {"action": "store_true"})):
+    for flag, kw in (("--cwd", {"default": ""}), ("--top-k", {"type": int, "default": DEFAULT_TOP_K}), ("--threshold", {"type": float, "default": DEFAULT_THRESHOLD}), ("--alpha", {"type": float, "default": DEFAULT_ALPHA}), ("--hops", {"type": int, "default": DEFAULT_HOPS}), ("--since", {"default": ""}), ("--until", {"default": ""}), ("--rerank", {"action": "store_true"}), ("--explain", {"action": "store_true"}), ("--json", {"action": "store_true"})):
         p_r.add_argument(flag, **kw)
     p_ev = sub.add_parser("evidence"); p_ev.add_argument("slug")
-    for flag, kw in (("--query", {"default": ""}), ("--include-neighbors", {"action": "store_true"}), ("--max-snippets", {"type": int, "default": DEFAULT_EVIDENCE_SNIPPETS}), ("--json", {"action": "store_true"})):
+    for flag, kw in (("--query", {"default": ""}), ("--since", {"default": ""}), ("--until", {"default": ""}), ("--include-neighbors", {"action": "store_true"}), ("--max-snippets", {"type": int, "default": DEFAULT_EVIDENCE_SNIPPETS}), ("--json", {"action": "store_true"})):
         p_ev.add_argument(flag, **kw)
     p_rf = sub.add_parser("reinforce"); p_rf.add_argument("slugs", nargs="+"); p_rf.add_argument("--rebuild", action="store_true")
     p_h = sub.add_parser("hook")
@@ -1778,7 +2331,7 @@ def parse_args(argv: Sequence[str]) -> Any:
         p_h.add_argument(flag, **kw)
     sub.add_parser("hook-read"); sub.add_parser("stats")
     p_e = sub.add_parser("eval")
-    for flag, kw in (("--file", {"default": ""}), ("--top-k", {"type": int, "default": 5}), ("--threshold", {"type": float, "default": DEFAULT_THRESHOLD}), ("--alpha", {"type": float, "default": DEFAULT_ALPHA}), ("--hops", {"type": int, "default": DEFAULT_HOPS}), ("--json", {"action": "store_true"})):
+    for flag, kw in (("--file", {"default": ""}), ("--top-k", {"type": int, "default": 5}), ("--threshold", {"type": float, "default": DEFAULT_THRESHOLD}), ("--alpha", {"type": float, "default": DEFAULT_ALPHA}), ("--hops", {"type": int, "default": DEFAULT_HOPS}), ("--rerank", {"action": "store_true"}), ("--json", {"action": "store_true"})):
         p_e.add_argument(flag, **kw)
     return ap.parse_args(argv)
 
@@ -1811,12 +2364,13 @@ def main(argv: Sequence[str]) -> int:
     if args.cmd == "build":
         g = build_brain_graph(kb_dir, prune=args.prune, mine_transcripts=args.mine_transcripts)
         st = g["stats"]
+        v_str = f"\n  vectors: {st.get('vectors_cached', 0)} | raw_traces: {st.get('raw_traces_count', 0)}"
         extra = f"\n  mined: {st['mined_transcripts_now']} transcript(s)" if st.get("mined_transcripts_now") else ""
-        print(f"Built brain graph in {g['build_ms']}ms -> {db_path(kb_dir)}\n  nodes: {st['living_nodes']} living + {st['stub_nodes']} stubs ({st['superseded_nodes']} superseded)\n  edges: {st['edges_total']} total {st['edges_by_kind']}\n  trees: {st['tree_branches']}{extra}")
+        print(f"Built brain graph in {g['build_ms']}ms -> {db_path(kb_dir)}\n  nodes: {st['living_nodes']} living + {st['stub_nodes']} stubs ({st['superseded_nodes']} superseded)\n  edges: {st['edges_total']} total {st['edges_by_kind']}\n  trees: {st['tree_branches']}{v_str}{extra}")
         return 0
     if args.cmd == "recall":
         try:
-            res = recall_memories(kb_dir, args.query, args.cwd, args.top_k, args.threshold, args.alpha, args.hops, since=args.since, until=args.until)
+            res = recall_memories(kb_dir, args.query, args.cwd, args.top_k, args.threshold, args.alpha, args.hops, since=args.since, until=args.until, rerank=args.rerank)
         except ValueError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
@@ -1824,7 +2378,7 @@ def main(argv: Sequence[str]) -> int:
         return 0
     if args.cmd == "evidence":
         try:
-            res = recall_evidence(kb_dir, args.slug, query=args.query, include_neighbors=args.include_neighbors, max_snippets=args.max_snippets)
+            res = recall_evidence(kb_dir, args.slug, query=args.query, include_neighbors=args.include_neighbors, max_snippets=args.max_snippets, since=args.since, until=args.until)
         except ValueError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
@@ -1840,18 +2394,25 @@ def main(argv: Sequence[str]) -> int:
     if args.cmd == "stats":
         g = load_or_build_graph(kb_dir)
         st, act = g["stats"], load_activity(kb_dir, readonly=True)
-        print(f"=== Brain Graph Stats ({g['built_at']}) ===\nNodes: {st['living_nodes']} living, {st['stub_nodes']} stubs, {st['superseded_nodes']} superseded\nEdges: {st['edges_total']} total | {st['edges_by_kind']}\nTrees: {st['tree_branches']}\nHebbian activity: {len(act.get('nodes', {}))} reinforced nodes, {len(act.get('coactivations', {}))} co-activation pairs, {len(act.get('mined_transcripts', []))} mined transcripts")
+        print(f"=== Brain Graph Stats ({g['built_at']}) ===\nNodes: {st['living_nodes']} living, {st['stub_nodes']} stubs, {st['superseded_nodes']} superseded\nEdges: {st['edges_total']} total | {st['edges_by_kind']}\nVectors: {st.get('vectors_cached', 0)} | L0 raw traces: {st.get('raw_traces_count', 0)}\nTrees: {st['tree_branches']}\nHebbian activity: {len(act.get('nodes', {}))} reinforced nodes, {len(act.get('coactivations', {}))} co-activation pairs, {len(act.get('mined_transcripts', []))} mined transcripts")
         print("Top hub nodes (out-degree):")
         for deg, slug in sorted(((len(v), k) for k, v in g["adj"].items()), reverse=True)[:10]:
             print(f"  - [[{slug}]] (deg={deg})")
         return 0
     if args.cmd == "eval":
-        ev = eval_recall(kb_dir, Path(args.file).expanduser() if args.file else None, max(1, args.top_k), args.threshold, args.alpha, args.hops)
+        ev = eval_recall(kb_dir, Path(args.file).expanduser() if args.file else None, max(1, args.top_k), args.threshold, args.alpha, args.hops, rerank=args.rerank)
         if args.json: print(json.dumps(ev, ensure_ascii=False, indent=2))
         elif ev.get("skipped"): print(f"eval skipped ({ev['skipped']}): {ev.get('eval_file', '')}")
         else:
             print(f"Recall Eval ({ev['cases']} cases): Hit@1={ev['hit_at_1']:.3f} Hit@3={ev['hit_at_3']:.3f} Hit@5={ev['hit_at_5']:.3f} MRR={ev['mrr']:.3f}")
-            for m in ev.get("misses") or []: print(f"  MISS: {m['query']!r} expected={m['expected']} got={m['got_top3']}")
+            for m in ev.get("non_top1") or ev.get("misses") or []:
+                rk = m.get("rank", 0)
+                if rk == 0:
+                    bg = m.get("below_gate_top")
+                    b_s = f" below={bg['slug']}({bg['score']})" if isinstance(bg, dict) else ""
+                    print(f"  MISS: {m['query']!r} expected={m['expected']} got={m['got_top3']}{b_s}")
+                else:
+                    print(f"  RANK={rk}: {m['query']!r} expected={m['expected']} got={m['got_top3']}")
         return 0
     return 2
 

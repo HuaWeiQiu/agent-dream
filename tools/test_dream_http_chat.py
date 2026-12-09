@@ -558,6 +558,83 @@ class DreamHttpChatSandboxTestCase(unittest.TestCase):
             self.assertEqual(seen_tools[0], ["glob", "grep", "read_file"])
             self.assertFalse((self.kb / "projects" / "demo" / "forbidden.md").exists())
 
+    def test_p0_sse_streaming_tool_calls_user_agent_and_524_retry(self) -> None:
+        from unittest import mock
+
+        seen_uas: List[str] = []
+        attempt_counter = {"n": 0}
+
+        class _SSERetryHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args: Any) -> None:
+                pass
+
+            def do_POST(self) -> None:  # noqa: N802
+                n = int(self.headers.get("Content-Length", "0"))
+                _payload = json.loads(self.rfile.read(n).decode("utf-8"))
+                seen_uas.append(self.headers.get("User-Agent", ""))
+                attempt_counter["n"] += 1
+                step = attempt_counter["n"]
+                if step == 1:
+                    body = b"cloudflare timeout"
+                    self.send_response(524)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if step == 2:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    chunks = [
+                        {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_sse_1", "function": {"name": "read_file", "arguments": '{"path": ".dream/'}}]}}]},
+                        {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": 'transcripts/t1.txt"}'}}]}}]},
+                        {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+                    ]
+                    for ch in chunks:
+                        self.wfile.write(f"data: {json.dumps(ch)}\n\n".encode("utf-8"))
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                for part in ('{"version": 1, ', '"patches": []}'):
+                    self.wfile.write(f"data: {json.dumps({'choices': [{'delta': {'content': part}}]})}\n\n".encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+
+        srv = HTTPServer(("127.0.0.1", 0), _SSERetryHandler)
+        url = f"http://127.0.0.1:{srv.server_address[1]}/v1/chat/completions"
+        th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        th.start()
+        try:
+            with mock.patch("time.sleep"):
+                rc, out, err = dhc.run_agent_loop(
+                    url=url, key="", model="test-model", prompt="stream test",
+                    kb_dir=self.kb, timeout=10.0, max_turns=4, read_only=True, stream=True,
+                )
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(json.loads(out), {"version": 1, "patches": []})
+            self.assertGreaterEqual(attempt_counter["n"], 3)
+            self.assertTrue(all(ua == dhc.DEFAULT_USER_AGENT for ua in seen_uas), seen_uas)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_fold_old_reads_preserves_transcripts_and_folds_kb_notes(self) -> None:
+        tx_content = "[file: .dream/transcripts/s1.txt (lines 1-50 of 50)]\n" + ("transcript line\n" * 80)
+        kb_content = "[file: projects/demo/big.md (lines 1-50 of 50)]\n" + ("kb note line\n" * 80)
+        messages = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c1"}, {"id": "c2"}]},
+            {"role": "tool", "tool_call_id": "c1", "content": tx_content},
+            {"role": "tool", "tool_call_id": "c2", "content": kb_content},
+        ]
+        tool_meta = {3: (1, "read_file"), 4: (1, "read_file")}
+        out, folded = dhc._fold_old_reads(messages, tool_meta, turn=4, enabled=True)
+        self.assertEqual(folded, 1)
+        self.assertEqual(out[3]["content"], tx_content)
+        self.assertTrue(out[4]["content"].startswith("[folded earlier read_file"))
+
 
 if __name__ == "__main__":
     unittest.main()

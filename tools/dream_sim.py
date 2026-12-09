@@ -6,11 +6,12 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import gzip
 import json
 from pathlib import Path
 import re
 import sys
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -36,6 +37,7 @@ _NEG_LINE_RE = re.compile(
 _ASCII_TOK_RE = re.compile(r"[a-z0-9][a-z0-9_.\-/]{1,39}")
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
 _WS_RE = re.compile(r"\s+")
+_TX_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
 
 
 def is_placeholder_outcome(value: Optional[str]) -> bool:
@@ -383,6 +385,113 @@ def decide_sim_proposal(
     }
 
 
+def _parse_iso_date(value: Optional[str]) -> Optional[datetime.date]:
+    s = (value or "").strip()
+    if not s:
+        return None
+    try:
+        return datetime.date.fromisoformat(s[:10])
+    except ValueError:
+        return None
+
+
+def _transcript_date(path: Path) -> datetime.date:
+    m = _TX_DATE_RE.search(path.name)
+    if m:
+        d = _parse_iso_date(m.group(1))
+        if d is not None:
+            return d
+    try:
+        return datetime.date.fromtimestamp(path.stat().st_mtime)
+    except OSError:
+        return datetime.date.min
+
+
+def _read_transcript_head(path: Path, max_bytes: int = 262144) -> str:
+    try:
+        if path.name.endswith(".gz"):
+            with gzip.open(path, "rt", encoding="utf-8", errors="replace") as fh:
+                return fh.read(max_bytes)
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            return fh.read(max_bytes)
+    except OSError:
+        return ""
+
+
+def audit_open_proposals(
+    kb_root: Path,
+    *,
+    min_observe_days: int = 7,
+    min_scanned: int = 3,
+    today: Optional[datetime.date] = None,
+) -> Dict[str, Any]:
+    """Audit open SIM proposals against post-adoption transcripts for recurrence or verification readiness."""
+    kb = Path(kb_root)
+    ref_today = today or datetime.date.today()
+    min_days = max(1, int(min_observe_days))
+    min_sc = max(1, int(min_scanned))
+    open_props = open_sim_proposals(kb)
+
+    tx_dir = kb / ".dream" / "transcripts"
+    tx_docs: List[Tuple[datetime.date, str, Set[str]]] = []
+    if tx_dir.is_dir():
+        paths = sorted(
+            [p for p in tx_dir.iterdir() if p.is_file() and (p.name.endswith(".txt") or p.name.endswith(".txt.gz"))],
+            key=lambda p: p.name,
+        )
+        for p in paths:
+            raw = _read_transcript_head(p)
+            if raw:
+                tx_docs.append((_transcript_date(p), p.name, _sim_tokens(raw)))
+
+    summary = {"recommend_verify": 0, "recurrence_detected": 0, "observing": 0}
+    items: List[Dict[str, Any]] = []
+    for prop in open_props:
+        prop_date = _parse_iso_date(prop.get("date"))
+        observe_days = max(0, (ref_today - prop_date).days) if prop_date is not None else 0
+        sig_toks = _sim_tokens(f"{prop.get('title') or ''} {prop.get('problem_pattern') or ''}")
+        scanned = 0
+        hits: List[str] = []
+        if prop_date is not None:
+            for t_date, t_name, doc_toks in tx_docs:
+                if t_date <= prop_date:
+                    continue
+                scanned += 1
+                if len(sig_toks) >= 2:
+                    overlap = len(sig_toks & doc_toks)
+                    if overlap >= 2 and (overlap / float(len(sig_toks))) >= 0.55:
+                        hits.append(t_name)
+
+        if hits:
+            audit_status = "recurrence_detected"
+        elif observe_days >= min_days and scanned >= min_sc:
+            audit_status = "recommend_verify"
+        else:
+            audit_status = "observing"
+        summary[audit_status] += 1
+        items.append({
+            "id": str(prop.get("id") or ""),
+            "title": str(prop.get("title") or ""),
+            "status": str(prop.get("status") or ""),
+            "date": str(prop.get("date") or ""),
+            "target_harness": str(prop.get("target_harness") or ""),
+            "observe_days": observe_days,
+            "scanned_transcripts": scanned,
+            "recurrence_hits": len(hits),
+            "matched_transcripts": hits[:5],
+            "audit_status": audit_status,
+        })
+
+    return {
+        "today": ref_today.isoformat(),
+        "open_count": len(items),
+        "min_observe_days": min_days,
+        "min_scanned": min_sc,
+        "summary": summary,
+        "items": items,
+    }
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="SIM 提案与负知识账本工具")
     ap.add_argument("--kb-dir", required=True)
@@ -406,6 +515,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_neg = sub.add_parser("negative-context", help="输出可注入蒸馏 Prompt 的负知识摘要")
     p_neg.add_argument("--max-entries", type=int, default=12)
     p_neg.add_argument("--max-chars", type=int, default=2000)
+
+    p_aud = sub.add_parser("audit", help="对长期悬置的 SIM 提案做事后复发与验证审计")
+    p_aud.add_argument("--days", type=int, default=7)
+    p_aud.add_argument("--min-scanned", type=int, default=3)
+    p_aud.add_argument("--json", action="store_true")
 
     a = ap.parse_args(argv)
     kb = Path(a.kb_dir)
@@ -462,6 +576,29 @@ def main(argv: Optional[List[str]] = None) -> int:
         txt = render_negative_knowledge_prompt(kb, max_entries=a.max_entries, max_chars=a.max_chars)
         if txt:
             sys.stdout.write(txt)
+        return 0
+
+    if a.cmd == "audit":
+        rep = audit_open_proposals(kb, min_observe_days=a.days, min_scanned=a.min_scanned)
+        if a.json:
+            print(json.dumps(rep, ensure_ascii=False, indent=2))
+            return 0
+        s = rep["summary"]
+        print(
+            f"SIM Open Audit ({rep['today']}): open={rep['open_count']} | "
+            f"recommend_verify={s['recommend_verify']} recurrence_detected={s['recurrence_detected']} observing={s['observing']}"
+        )
+        for it in rep["items"]:
+            tag = {
+                "recommend_verify": "[建议验证]",
+                "recurrence_detected": "[检测到复发]",
+                "observing": "[观察中]",
+            }.get(it["audit_status"], it["audit_status"])
+            extra = f" | matched={','.join(it['matched_transcripts'])}" if it["matched_transcripts"] else ""
+            print(
+                f"  - {tag} {it['id']} ({it['date'] or 'n/a'}, {it['observe_days']}d, "
+                f"scanned={it['scanned_transcripts']}, hits={it['recurrence_hits']}) {it['title']}{extra}"
+            )
         return 0
 
     return 2

@@ -28,8 +28,9 @@ from dream_brain import (  # noqa: E402
 )
 from dream_io import (  # noqa: E402
     _has_path_boundary_match, collect_md_files, infer_project_and_target,
-    is_within, load_project_map, safe_slug,
+    is_within, load_project_map, redact_secrets, safe_slug,
 )
+import dream_store  # noqa: E402
 from dream_sim import (  # noqa: E402,F401
     SIM_OPEN_STATUSES, SIM_PLACEHOLDER_RE,
     is_placeholder_outcome as _is_placeholder_outcome,
@@ -92,10 +93,10 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     ),
     _mcp_tool(
         "brain_evidence",
-        "Scoped lexical drill-down into sanitized archived transcripts linked by a note (use only when brain_read lacks raw details).",
+        "Scoped lexical drill-down into sanitized archived transcripts linked by a note, or Z-Mem L0 cross-transcript search when slug is '*' or empty.",
         {
-            "slug": {"type": "string", "description": "Note slug or relative Markdown path inside the KB."},
-            "query": {"type": "string", "description": "Optional keyword/phrase query within linked transcripts (defaults to note title/summary)."},
+            "slug": {"type": "string", "description": "Note slug/path inside the KB, or '*' / '' for L0 cross-transcript search."},
+            "query": {"type": "string", "description": "Keyword/phrase query within linked transcripts (required when slug is '*' or '')."},
             "include_neighbors": {"type": "boolean", "description": "Also scan transcripts linked by 1-hop graph neighbors (default false).", "default": False},
             "max_snippets": {"type": "integer", "description": "Max snippets to return (default 4, max 8).", "default": 4, "minimum": 1, "maximum": 8},
         },
@@ -348,18 +349,38 @@ class DreamBrainMCPServer:
                 self.kb_dir, query.strip(), cwd=cwd, top_k=min(20, raw_top_k),
                 conn=self._get_ro_conn(), activity=self._cached("_cached_activity", load_activity),
                 synonym_groups=self._cached("_cached_synonyms", load_synonyms), project_map=self._cached("_cached_proj_map", load_project_map),
-                since=since, until=until,
+                since=since, until=until, rerank=True,
             )
         except ValueError as exc:
             return _tool_result(str(exc), is_error=True)
         self._sync_cache()
         activated, threshold, elapsed_ms = res.get("activated") or [], res.get("threshold", 0.28), res.get("elapsed_ms", 0.0)
+        raw_hits = res.get("raw_trace_hits") or []
+        hmode = str(res.get("hybrid_mode") or "bm25")
+        dream_store.record_recall_event(
+            self.kb_dir,
+            source="mcp",
+            query_preview=redact_secrets(query.strip())[:120],
+            cwd_branch=str(res.get("scope_branch") or ""),
+            hybrid_mode=hmode,
+            recalled_slugs=[str(it.get("slug") or "") for it in activated if it.get("slug")],
+            top1_score=float(activated[0]["score"]) if activated else 0.0,
+            elapsed_ms=float(elapsed_ms or 0.0),
+        )
         df_info = res.get("date_filter")
         date_s = f" | date={df_info.get('since') or '*'}..{df_info.get('until') or '*'}" if isinstance(df_info, dict) else ""
         if not activated:
             below = res.get("below_gate_top")
             suffix = f" (best below gate: [[{below['slug']}]] score={below.get('score')})" if (explain and isinstance(below, dict) and below.get("slug")) else ""
-            return _tool_result(f"[SILENT] No memories passed the thalamic gate (threshold={threshold}{date_s}){suffix} [{elapsed_ms}ms].")
+            silent_lines = [f"[SILENT] No memories passed the thalamic gate (threshold={threshold}{date_s}){suffix} [{elapsed_ms}ms]."]
+            if raw_hits:
+                silent_lines.append("L0 raw transcript fallback (Z-Mem 0-token index; call brain_evidence(slug='*', query=...) for more):")
+                for idx, rh in enumerate(raw_hits[:3], 1):
+                    dt = f" {rh['sent_at']}" if rh.get("sent_at") else ""
+                    silent_lines.append(f"{idx}. [{rh['file']}#{rh['turn']}] ({rh['trust']}{dt} | score={rh['score']})")
+                    silent_lines.append(wrap_untrusted_snippet(rh["text"], source=f"transcript:{rh['file']}#{rh['turn']}", trust="raw-transcript-evidence", inline=True))
+            silent_lines.append(f"[meter: {elapsed_ms}ms | mode={hmode} | l1_hits=0 | l0_hits={len(raw_hits)}]")
+            return _tool_result("\n".join(silent_lines))
 
         scope_s = f" | scope={res['scope_branch']}" if res.get("scope_branch") else ""
         lines = [
@@ -381,12 +402,17 @@ class DreamBrainMCPServer:
                 else:
                     lines.append(f"   Summary: {wrap_untrusted_snippet(desc, source='[[' + str(it['slug']) + ']]', trust=trust_code, inline=True)}")
             if explain:
-                lines.append(f"   Energy: seed={it.get('seed_score', 0):.3f} spread={it.get('spread_score', 0):.3f} | matched: {', '.join(it.get('matched_terms') or []) or '(graph propagation only)'}")
+                sem_s = f" sem={it['semantic_score']}" if it.get("semantic_score") else ""
+                rr_s = f" rerank={it['rerank_score']}" if it.get("rerank_score") is not None else ""
+                lines.append(f"   Energy: seed={it.get('seed_score', 0):.3f}{sem_s}{rr_s} spread={it.get('spread_score', 0):.3f} | matched: {', '.join(it.get('matched_terms') or []) or '(graph propagation only)'}")
                 if it.get("via"):
                     lines.append("   Path: " + " ; ".join(f"<- [[{v['from']}]] ({v['kind']}, hop{v['hop']}, +{v['delta']})" for v in it["via"]))
         if explain and res.get("next_clues"):
             clues_s = ", ".join(f"{c['term']} (+{c['unseen_notes']} unseen)" for c in res["next_clues"])
             lines.append(f"Next clues (for 2nd-hop brain_recall): {clues_s}")
+        body_out = "\n".join(lines)
+        approx_tok = max(1, len(body_out) // 3)
+        lines.append(f"[meter: {elapsed_ms}ms | ~{approx_tok} tok | mode={hmode} | l0_hits={len(raw_hits)}]")
         lines.append("Tip: call brain_read(slug) to load a full note and reinforce Hebbian links.")
         return _tool_result("\n".join(lines))
 
@@ -407,6 +433,7 @@ class DreamBrainMCPServer:
             prev = [s for s in self.session_slugs if s != resolved_slug]
             try:
                 reinforce_memories(self.kb_dir, [resolved_slug] + prev)
+                dream_store.mark_recall_read(self.kb_dir, resolved_slug)
                 self._cached_activity = None
             except (OSError, sqlite3.Error) as exc:
                 print(f"[agent-dream-brain] warning: reinforce failed: {exc}", file=sys.stderr)
@@ -448,12 +475,20 @@ class DreamBrainMCPServer:
             f"Brain Graph Stats (built_at={graph.get('built_at', 'unknown')}):",
             f"- Nodes: {stats.get('living_nodes', 0)} living, {stats.get('stub_nodes', 0)} stubs, {stats.get('superseded_nodes', 0)} superseded",
             f"- Edges: {stats.get('edges_total', 0)} total | by kind: {json.dumps(stats.get('edges_by_kind') or {}, ensure_ascii=False, sort_keys=True)}",
+            f"- Vectors cached: {stats.get('vectors_cached', 0)} | L0 raw traces indexed: {stats.get('raw_traces_count', 0)}",
             f"- Tree branches: {json.dumps(stats.get('tree_branches') or {}, ensure_ascii=False, sort_keys=True)}",
             f"- Hebbian activity: {len(activity.get('nodes') or {})} reinforced nodes, {len(activity.get('coactivations') or {})} co-activation pairs",
             health,
         ]
         if top_hubs:
             lines.append("- Top hubs: " + ", ".join(f"[[{slug}]] (deg={deg})" for deg, slug in top_hubs))
+        tel = dream_store.summarize_recall_telemetry(self.kb_dir, days=7, readonly=True)
+        lines.append(
+            f"- Online telemetry (7d): recalls={tel['total_recalls']}, zero_hit_rate={tel['zero_hit_rate']:.1%}, "
+            f"read_conversion={tel['conversion_rate']:.1%}, avg_ms={tel['avg_elapsed_ms']}"
+        )
+        if tel.get("zero_hit_queries"):
+            lines.append("- Top zero-hit queries: " + ", ".join(f"{q['query']!r}({q['count']})" for q in tel["zero_hit_queries"]))
         try:
             gh = importlib.import_module("validate").graph_health_summary(self.kb_dir, include_mentions=False, drift_days=7)
             lines.append(
@@ -562,12 +597,17 @@ class DreamBrainMCPServer:
         return _tool_result(f"{header}\n{fenced}")
 
     def _tool_brain_evidence(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        cleaned, err = _validate_slug_syntax(args.get("slug"))
-        if err or cleaned is None:
-            return _tool_result(err or "Invalid slug.", is_error=True)
-        resolved_slug, _, resolve_err = self._resolve_note_path(cleaned)
-        if resolve_err or resolved_slug is None:
-            return _tool_result(resolve_err or f"Note not found: {cleaned}", is_error=True)
+        raw_slug = "" if args.get("slug") is None else str(args.get("slug"))
+        l0_req = raw_slug.strip() in ("", "*")
+        if l0_req:
+            resolved_slug = "*"
+        else:
+            cleaned, err = _validate_slug_syntax(raw_slug)
+            if err or cleaned is None:
+                return _tool_result(err or "Invalid slug.", is_error=True)
+            resolved_slug, _, resolve_err = self._resolve_note_path(cleaned)
+            if resolve_err or resolved_slug is None:
+                return _tool_result(resolve_err or f"Note not found: {cleaned}", is_error=True)
         query = "" if args.get("query") is None else args.get("query")
         if not isinstance(query, str):
             return _tool_result("Invalid argument 'query': must be a string.", is_error=True)
@@ -592,8 +632,9 @@ class DreamBrainMCPServer:
         self._sync_cache()
         txs = res.get("transcripts_scanned") or []
         snippets = res.get("snippets") or []
-        if not txs:
-            return _tool_result(f"[EMPTY] Note [[{resolved_slug}]] has no linked sanitized transcripts in .dream/transcripts/ [{res['elapsed_ms']}ms].")
+        if not txs and not snippets:
+            label = "Z-Mem L0 raw trace index" if l0_req else f"[[{resolved_slug}]]"
+            return _tool_result(f"[EMPTY] {label} found no matching sanitized transcripts in .dream/transcripts/ [{res['elapsed_ms']}ms].")
         if not snippets:
             return _tool_result(f"[EMPTY] Scanned {len(txs)} linked transcript(s) for [[{resolved_slug}]], no matching turns found [{res['elapsed_ms']}ms].")
 

@@ -897,6 +897,69 @@ class DreamCompilerTestCase(unittest.TestCase):
             rp = dream_compiler.replay_quarantine(kb, "dup-q", indices=[1], dry_run=True)
             self.assertEqual(rp["still_quarantined"], 1)
 
+    def test_p2_fuzzy_source_quote_repair_and_ambiguity_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            kb = Path(tmp)
+            tx = kb / ".dream" / "transcripts"
+            tx.mkdir(parents=True)
+            (kb / "_index.md").write_text("# 索引\n", encoding="utf-8")
+            (tx / "s-repair.txt").write_text(
+                "[src-1] assistant\n"
+                "We enabled SSE streaming mode with custom User-Agent agent-dream/1.0 to avoid Cloudflare 524 timeouts.\n"
+                "---\n"
+                "Alpha service timeout retry parameter limit value equal 10.\n"
+                "---\n"
+                "Alpha service timeout retry parameter limit value equal 20.\n",
+                encoding="utf-8",
+            )
+
+            # 1) Slightly drifted single unique quote is deterministically auto-repaired
+            b_ok = {
+                "version": 1,
+                "patches": [
+                    {
+                        "op": "upsert_note",
+                        "target": "projects/demo/sse-fix.md",
+                        "name": "sse-fix",
+                        "description": "SSE 超时修复",
+                        "type": "decision",
+                        "confidence": "high",
+                        "valid_from": "2026-12-08",
+                        "source_document": "s-repair.txt",
+                        "source_quote": "enabled SSE streaming mode with User-Agent agent-dream/1.0 to prevent Cloudflare 524 timeouts",
+                        "body": "## Fix\nUse SSE.\n",
+                    }
+                ],
+            }
+            rep_ok = dream_compiler.compile_patch_batch(kb, b_ok, run_id="p2-rep-1")
+            self.assertEqual(rep_ok["applied"], 1, rep_ok)
+            self.assertEqual(rep_ok["repaired_quotes"], 1, rep_ok)
+            note_txt = (kb / "projects/demo/sse-fix.md").read_text(encoding="utf-8")
+            self.assertIn("to avoid Cloudflare 524 timeouts.", note_txt)
+
+            # 2) Ambiguous near-tie quotes (gap < 0.10) stay quarantined
+            b_amb = {
+                "version": 1,
+                "patches": [
+                    {
+                        "op": "upsert_note",
+                        "target": "projects/demo/ambig.md",
+                        "name": "ambig",
+                        "description": "歧义引文拦截",
+                        "type": "pitfall",
+                        "confidence": "high",
+                        "valid_from": "2026-12-08",
+                        "source_document": "s-repair.txt",
+                        "source_quote": "Alpha service timeout retry limit value equals",
+                        "body": "## Ambiguous\nShould quarantine.\n",
+                    }
+                ],
+            }
+            rep_amb = dream_compiler.compile_patch_batch(kb, b_amb, run_id="p2-rep-2")
+            self.assertEqual(rep_amb["applied"], 0, rep_amb)
+            self.assertEqual(rep_amb["repaired_quotes"], 0, rep_amb)
+            self.assertEqual(rep_amb["quarantined"], 1, rep_amb)
+
 
 if __name__ == "__main__":
     unittest.main()

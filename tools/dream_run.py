@@ -99,6 +99,13 @@ def _budget_is_nonzero(budget: str) -> bool:
     except ValueError: return s not in ("0", "0.0", "0.00")
 
 
+_TURN_HDR_LINE_RE = re.compile(r"^\[[^\]]+\]\s+(?:user|assistant|tool|tool_result)\b", re.I)
+_SIGNAL_KW_RE = re.compile(
+    r"(?:决定|根因|军规|踩坑|弯路|基线|回滚|权限|报错|超时|性能|架构|迁移|修复|bug|fix|error|timeout|rollback|baseline|config|migrate|decision)",
+    re.I,
+)
+
+
 def _read_project_hint(tpath: Path) -> str:
     with contextlib.suppress(OSError):
         with tpath.open("r", encoding="utf-8", errors="replace") as fh:
@@ -108,6 +115,65 @@ def _read_project_hint(tpath: Path) -> str:
                 if ln.startswith("PROJECT_HINT:"):
                     return ln.split(":", 1)[1].strip() or "general"
     return "general"
+
+
+def _assess_transcript_signal(tpath: Path) -> Tuple[bool, str]:
+    """Zero-token deterministic filter: skip trivial <=2-turn short chats with no engineering signal."""
+    try:
+        raw = dream_io.read_transcript_text(tpath)
+    except OSError:
+        return True, "unreadable"
+    turns, body_chars, samples = 0, 0, []
+    in_body = False
+    for ln in raw.splitlines():
+        st = ln.strip()
+        if not in_body and (not st or re.match(r"^(?:SOURCE|PROJECT_HINT|TARGET_DIR|UPDATED_AT|SESSION_ID|CWD)\s*:", st)):
+            continue
+        in_body = True
+        if _TURN_HDR_LINE_RE.match(st):
+            turns += 1
+            continue
+        if st:
+            samples.append(st)
+            body_chars += len(re.sub(r"\s+", "", st))
+    if turns == 0 or turns > 2 or body_chars >= 400:
+        return True, "substantive"
+    if _SIGNAL_KW_RE.search("\n".join(samples)):
+        return True, "keyword-hit"
+    return False, f"low-signal short QA (turns={turns}, chars={body_chars})"
+
+
+def _build_pre_recalled_context(kb_dir: Path, tpath: Path, *, top_k: int = 6) -> str:
+    """15ms local SQLite pre-recall of relevant KB notes to eliminate blind glob/grep turns."""
+    try:
+        import dream_brain
+        raw = dream_io.read_transcript_text(tpath)
+    except Exception:
+        return ""
+    if not raw:
+        return ""
+    hint = _read_project_hint(tpath)
+    head_lines = [ln.strip() for ln in raw[:2400].splitlines() if ln.strip() and not ln.startswith(("SOURCE:", "UPDATED_AT:", "SESSION_ID:"))][:18]
+    tail_lines = [ln.strip() for ln in raw[-1400:].splitlines() if ln.strip()][:10]
+    q_text = " ".join(([hint] if hint and hint != "general" else []) + head_lines + tail_lines)[:600]
+    try:
+        res = dream_brain.recall_memories(kb_dir, q_text, top_k=top_k, auto_build=False, rerank=False)
+    except Exception:
+        return ""
+    items = res.get("activated") or []
+    if not items:
+        return ""
+    lines = ["## 本地预召回参考笔记（15ms 初筛命中 — 优先核对，按需再 Read/Grep）"]
+    total = len(lines[0])
+    for it in items:
+        nt = it.get("type") or "note"
+        desc = re.sub(r"\s+", " ", str(it.get("description") or "")).strip()[:100]
+        row = f"- [[{it['slug']}]] ({it['rel']}) [{nt}]: {desc}"
+        if total + len(row) + 1 > 1800:
+            break
+        lines.append(row)
+        total += len(row) + 1
+    return "\n".join(lines) + "\n"
 
 
 def _kill_proc_group(proc: subprocess.Popen, sig: int) -> None:
@@ -145,6 +211,8 @@ class RunConfig:
     http_url: str = "http://127.0.0.1:3425/v1/chat/completions"
     http_key: str = ""
     http_max_turns: int = 36
+    http_stream: bool = True
+    skip_low_signal: bool = False
     analyzer_max_budget_usd: str = "10.00"
     analyzer_timeout_sec: int = 900
     analyzer_concurrency: int = 2
@@ -169,7 +237,8 @@ class RunConfig:
         g = lambda k, dv="": env[k] if env.get(k) else dv
         gi = lambda k, dv, lo=0: max(lo, dream_io.safe_int(g(k, d.get(k, str(dv))), dv))
         dr = g("DREAM_RUNNER", "auto")
-        child_env = {k: v for k, v in env.items() if k != "DREAM_HTTP_KEY"}
+        _secret_keys = {"DREAM_HTTP_KEY", "DREAM_EMBED_API_KEY", "DREAM_RERANK_API_KEY"}
+        child_env = {k: v for k, v in env.items() if k not in _secret_keys}
         child_env["KB_DIR"] = str(kb_dir)
         return cls(
             kb_dir=kb_dir, script_dir=script_dir, repo_dir=script_dir.parent, env=child_env, dry_run=dry_run, force=force, mode=mode, preview_transcript=preview_transcript,
@@ -182,6 +251,8 @@ class RunConfig:
             analyzer_runner=g("ANALYZER_RUNNER", dr), analyzer_model=env.get("ANALYZER_MODEL") or "",
             http_url=g("DREAM_HTTP_URL", "http://127.0.0.1:3425/v1/chat/completions"), http_key=env.get("DREAM_HTTP_KEY") or "",
             http_max_turns=gi("DREAM_HTTP_MAX_TURNS", 36, 1),
+            http_stream=g("DREAM_HTTP_STREAM", "1").strip().lower() not in ("0", "false", "no", "off"),
+            skip_low_signal=g("DREAM_SKIP_LOW_SIGNAL", "0").strip().lower() in ("1", "true", "on", "yes"),
             analyzer_max_budget_usd=g("ANALYZER_MAX_BUDGET_USD", "10.00"),
             analyzer_timeout_sec=gi("ANALYZER_TIMEOUT_SEC", 900, 1),
             analyzer_concurrency=gi("ANALYZER_CONCURRENCY", 2, 1), max_consecutive_failures=gi("MAX_CONSECUTIVE_FAILURES", 5),
@@ -496,6 +567,8 @@ class DreamOrchestrator:
         if runner == "http":
             if not model: return None, None, env, None, tmo, "http runner requires model"
             extra = ["--probe-tools"] if probe else ["--kb-dir", str(self.cfg.kb_dir), "--max-turns", str(self.cfg.http_max_turns), "--read-only"]
+            if not probe and not self.cfg.http_stream:
+                extra.append("--no-stream")
             if not probe and self.run_tmp_dir and self.run_tmp_dir.is_dir():
                 extra += ["--usage-file", str(self.run_tmp_dir / f"usage-{role}-{job_idx}-{os.getpid()}.json")]
             cmd, http_env = self._build_http_cmd(model, int(tmo), extra)
@@ -769,10 +842,6 @@ class DreamOrchestrator:
         tmpl = (c.repo_dir / "prompts" / "extractor_ir.zh.md").read_text(encoding="utf-8")
         self._last_analyzer_outputs = {}
         self.log.info(f"analyzer_concurrency={c.analyzer_concurrency} pending_files={len(pending_files)} distill_mode=compiler")
-        groups: Dict[str, List[Tuple[int, str, Path]]] = {}
-        for idx, fn in enumerate(pending_files, 1):
-            tpath = c.dream_dir / "transcripts" / fn
-            groups.setdefault(_read_project_hint(tpath), []).append((idx, fn, tpath))
 
         neg_sim_ctx = ""
         try:
@@ -782,11 +851,21 @@ class DreamOrchestrator:
             neg_sim_ctx = ""
 
         def _exec_one(jidx: int, fn: str, tpath: Path, stream: bool) -> Tuple[int, str, int, str, str]:
+            if c.skip_low_signal and tpath.is_file():
+                keep, sig_reason = _assess_transcript_signal(tpath)
+                if not keep:
+                    skip_msg = f"SKIP low-signal transcript (0 LLM tokens): {fn} ({sig_reason})\n"
+                    if stream:
+                        self.log.info(skip_msg.strip())
+                    empty_ir = json.dumps({"version": 1, "patches": []})
+                    return jidx, fn, 0, ("" if stream else f"--- Analyzer [{jidx}/{len(pending_files)}]: {fn} ---\n" + skip_msg), empty_ir
+            pre_ctx = _build_pre_recalled_context(c.kb_dir, tpath) if tpath.is_file() else ""
             suffix = f"\n\n现在开始执行：只读分析 {tpath}，共享记忆目录在 {c.kb_dir}。严禁直接修改任何文件，仅输出 PatchBatch v1 JSON。\n"
             prompt = (
                 tmpl.replace("{transcript_path}", str(tpath))
                 .replace("{mem_dir}", str(c.kb_dir))
                 .replace("{sim_negative_knowledge}", neg_sim_ctx)
+                .replace("{pre_recalled_context}", pre_ctx)
                 + suffix
             )
             if stream: self.log.info(f"--- Analyzer: {fn} ---")
@@ -797,21 +876,22 @@ class DreamOrchestrator:
                 else: log_out += f"ERROR: Analyzer failed on {fn}\n"
             return jidx, fn, rc_a, ("" if stream else f"--- Analyzer [{jidx}/{len(pending_files)}]: {fn} ---\n" + log_out), combined
 
-        analyzed_ok, analyzed_fail, group_list = [], [], list(groups.values())
-        if c.analyzer_concurrency <= 1 or len(group_list) <= 1:
-            for grp in group_list:
-                for jidx, fn, tpath in grp:
-                    _, _, rc_a, _, raw_out = _exec_one(jidx, fn, tpath, True)
-                    if rc_a == 0:
-                        analyzed_ok.append(fn)
-                        self._last_analyzer_outputs[fn] = raw_out
-                    else:
-                        analyzed_fail.append(fn)
+        jobs = [(idx, fn, c.dream_dir / "transcripts" / fn) for idx, fn in enumerate(pending_files, 1)]
+        analyzed_ok, analyzed_fail = [], []
+        if c.analyzer_concurrency <= 1 or len(jobs) <= 1:
+            for jidx, fn, tpath in jobs:
+                _, _, rc_a, _, raw_out = _exec_one(jidx, fn, tpath, True)
+                if rc_a == 0:
+                    analyzed_ok.append(fn)
+                    self._last_analyzer_outputs[fn] = raw_out
+                else:
+                    analyzed_fail.append(fn)
         else:
             results: Dict[int, Tuple[str, int, str, str]] = {}
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(c.analyzer_concurrency, len(group_list))) as pool:
-                for fut in concurrent.futures.as_completed([pool.submit(lambda g: [_exec_one(i, f, p, False) for i, f, p in g], grp) for grp in group_list]):
-                    for jidx, fn, rc_a, output, raw_out in fut.result(): results[jidx] = (fn, rc_a, output, raw_out)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(c.analyzer_concurrency, len(jobs))) as pool:
+                for fut in concurrent.futures.as_completed([pool.submit(_exec_one, i, f, p, False) for i, f, p in jobs]):
+                    jidx, fn, rc_a, output, raw_out = fut.result()
+                    results[jidx] = (fn, rc_a, output, raw_out)
             for jidx in sorted(results):
                 fn, rc_a, output, raw_out = results[jidx]
                 self.log.raw(output, err=False)

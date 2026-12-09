@@ -22,10 +22,11 @@
    - `links` 与 `superseded_by` 只能引用已存在或同批次新建的合法 `[[slug]]`，禁止断链。
 
 {sim_negative_knowledge}
+{pre_recalled_context}
 ## 工作步骤
 
 1. 完整阅读 `{transcript_path}`（大文件分页读完）。
-2. 用 `Glob` / `Grep` / `Read` 查阅 `{mem_dir}` 中相关既有笔记，决定是 `upsert_note`（新建/整篇更新）、`append_section`（向已有笔记追加章节）、`supersede_note`（标记旧笔记已被取代）还是 `propose_sim`（高信号 Harness 提案）。
+2. 先参考上方「本地预召回参考笔记」定位可能要更新或关联的笔记；仅当需要核对正文细节或查遗漏时再用 `Read` / `Glob` / `Grep` 查阅 `{mem_dir}`，决定是 `upsert_note`、`append_section`、`supersede_note` 还是 `propose_sim`。
 3. 仅沉淀“屏幕读不出的长期事实”（决策理由、取舍、踩坑根因、军规、基线、弯路）。无新长期事实时输出空批次 `{"version": 1, "patches": []}`。
 
 ## 唯一输出格式
