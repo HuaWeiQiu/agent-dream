@@ -329,6 +329,7 @@ def _parse_sse_lines(raw_lines: Iterable[bytes]) -> Tuple[Optional[Dict[str, Any
     tool_calls_by_idx: Dict[int, Dict[str, Any]] = {}
     last_usage: Optional[Dict[str, Any]] = None
     saw_chunk = False
+    stream_err: Optional[str] = None
     for raw in raw_lines:
         line = raw.decode("utf-8", errors="replace").strip()
         if not line or line.startswith(":") or not line.startswith("data:"):
@@ -343,6 +344,9 @@ def _parse_sse_lines(raw_lines: Iterable[bytes]) -> Tuple[Optional[Dict[str, Any
         if not isinstance(chunk, dict):
             continue
         saw_chunk = True
+        if isinstance(chunk.get("error"), dict):
+            err_obj = chunk["error"]
+            stream_err = str(err_obj.get("message") or json.dumps(err_obj, ensure_ascii=False))[:240]
         if isinstance(chunk.get("usage"), dict):
             last_usage = chunk["usage"]
         choices = chunk.get("choices")
@@ -376,6 +380,8 @@ def _parse_sse_lines(raw_lines: Iterable[bytes]) -> Tuple[Optional[Dict[str, Any
                         entry["function"]["arguments"] += str(fn["arguments"])
     if not saw_chunk:
         return None, None, "http runner: empty SSE stream response"
+    if not content_parts and not tool_calls_by_idx and stream_err:
+        return None, None, f"http error: stream error: {stream_err}"
     msg: Dict[str, Any] = {"role": "assistant", "content": "".join(content_parts)}
     if tool_calls_by_idx:
         msg["tool_calls"] = [tool_calls_by_idx[k] for k in sorted(tool_calls_by_idx)]
@@ -429,7 +435,23 @@ def _post_and_parse(
         retryable = False
         try:
             with urllib.request.urlopen(req, timeout=req_timeout) as resp:
-                return _parse_http_response(resp)
+                data, msg, err = _parse_http_response(resp)
+            if err == "http runner: empty SSE stream response" or (
+                isinstance(err, str) and err.startswith("http error: stream error:")
+            ):
+                last_err = err
+                retryable = True
+            elif (
+                err is None
+                and msg is not None
+                and payload.get("stream")
+                and not _extract_text(msg.get("content")).strip()
+                and not msg.get("tool_calls")
+            ):
+                last_err = "http agent: empty content and no tool_calls in response"
+                retryable = True
+            else:
+                return data, msg, err
         except urllib.error.HTTPError as exc:
             try:
                 last_err = f"HTTP {exc.code}: {exc.read(300)!r}"

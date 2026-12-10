@@ -635,6 +635,55 @@ class DreamHttpChatSandboxTestCase(unittest.TestCase):
         self.assertEqual(out[3]["content"], tx_content)
         self.assertTrue(out[4]["content"].startswith("[folded earlier read_file"))
 
+    def test_p0_retry_on_empty_sse_reasoning_and_stream_error(self) -> None:
+        from unittest import mock
+
+        attempts = {"n": 0}
+
+        class _EmptySSEHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args: Any) -> None:
+                pass
+
+            def do_POST(self) -> None:  # noqa: N802
+                n = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(n)
+                attempts["n"] += 1
+                step = attempts["n"]
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                if step == 1:
+                    # Reasoning-only delta with empty content & no tool_calls
+                    ch = {"choices": [{"delta": {"reasoning_content": "thinking..."}, "finish_reason": "stop"}]}
+                    self.wfile.write(f"data: {json.dumps(ch)}\n\n".encode("utf-8"))
+                    self.wfile.write(b"data: [DONE]\n\n")
+                elif step == 2:
+                    # Inline SSE error chunk with no content
+                    ch = {"error": {"message": "upstream stream reset"}}
+                    self.wfile.write(f"data: {json.dumps(ch)}\n\n".encode("utf-8"))
+                    self.wfile.write(b"data: [DONE]\n\n")
+                else:
+                    ch = {"choices": [{"delta": {"content": '{"version": 1, "patches": []}'}, "finish_reason": "stop"}]}
+                    self.wfile.write(f"data: {json.dumps(ch)}\n\n".encode("utf-8"))
+                    self.wfile.write(b"data: [DONE]\n\n")
+
+        srv = HTTPServer(("127.0.0.1", 0), _EmptySSEHandler)
+        url = f"http://127.0.0.1:{srv.server_address[1]}/v1/chat/completions"
+        th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        th.start()
+        try:
+            with mock.patch("time.sleep"):
+                rc, out, err = dhc.run_agent_loop(
+                    url=url, key="", model="test-model", prompt="retry empty sse",
+                    kb_dir=self.kb, timeout=10.0, max_turns=3, read_only=True, stream=True,
+                )
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(json.loads(out), {"version": 1, "patches": []})
+            self.assertEqual(attempts["n"], 3)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
